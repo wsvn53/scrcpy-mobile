@@ -37,6 +37,12 @@ typedef void (^ADBClientCallback)(NSString * _Nullable output, int returnCode);
 @property (nonatomic, strong, readonly) NSArray <ADBDevice *> *adbDevices;
 @property (nonatomic, assign, readonly) BOOL isADBLaunched;
 @property (nonatomic, assign, readonly) int listenPort;
+@property (atomic, copy, nullable) NSString *activeScrcpySerial;
+
+/// Wake the device and open its lock-screen PIN keypad. The callback gets 0 once the
+/// device PIN keypad is confirmed on screen, 1 when it is not (nothing to type into),
+/// -1 when ADB is not usable. The PIN itself never goes through ADB.
+- (void)openPINPadOnDevice:(NSString *)serial callback:(ADBClientCallback)callback;
 
 + (instancetype)shared;
 
