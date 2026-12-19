@@ -18,6 +18,7 @@ extern NSString * const kIconHomeButton;
 extern NSString * const kIconSwitchButton;
 extern NSString * const kIconKeyboardButton;
 extern NSString * const kIconActionsButton;
+extern NSString * const kIconCameraButton;
 extern NSString * const kIconDisconnectButton;
 extern NSString * const kIconClipboardSyncButton;
 
@@ -41,6 +42,8 @@ extern NSString * const kNotificationVNCClearCandidateModifiers;
 extern NSString * const kNotificationVNCModifierStateUpdated;
 /// 通知：下一次按键已经在 Toolbar 侧完成组合（UI -> VNC），VNC 不再进行修饰键增强（一次性）
 extern NSString * const kNotificationVNCNextKeyAlreadyCombined;
+/// 通知：远程摄像头推流状态变更（userInfo[@"active"] = @(BOOL)）
+extern NSString * const kNotificationRemoteCameraStateChanged;
 
 // Device Types
 extern NSString * const kDeviceTypeVNC;
@@ -88,6 +91,7 @@ extern NSString * const kButtonTypeHome;
 extern NSString * const kButtonTypeSwitch;
 extern NSString * const kButtonTypeKeyboard;
 extern NSString * const kButtonTypeActions;
+extern NSString * const kButtonTypeCamera;
 extern NSString * const kButtonTypeDisconnect;
 extern NSString * const kButtonTypeUnknown;
 

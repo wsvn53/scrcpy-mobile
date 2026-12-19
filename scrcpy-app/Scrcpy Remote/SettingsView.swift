@@ -312,6 +312,15 @@ struct SettingsView: View {
                     NavigationLink(destination: TailscaleAuthSettingsView()) {
                         Text("Tailscale Auth Setting")
                     }
+                    NavigationLink(destination: RemoteCameraSettingsView()) {
+                        HStack {
+                            Text("Remote Camera")
+                            Spacer()
+                            Text("\(RemoteCameraSettings.preferredCodec.displayName) · :\(RemoteCameraSettings.defaultPort)")
+                                .foregroundColor(.secondary)
+                                .font(.caption)
+                        }
+                    }
                 }
                 // Only show ADB management options when there are ADB type sessions
                 if hasADBSessions {
@@ -2366,6 +2375,75 @@ struct SendFilesSettingsView: View {
 #Preview {
     SettingsView()
         .environmentObject(AppSettings())
+}
+
+// MARK: - RemoteCameraSettingsView
+struct RemoteCameraSettingsView: View {
+    @State private var portText: String = "\(RemoteCameraSettings.defaultPort)"
+    @State private var selectedCodec: RemoteCameraCodec = RemoteCameraSettings.preferredCodec
+    @State private var selectedRotation: RemoteCameraRotation = RemoteCameraSettings.defaultRotation
+    @State private var mirrorFront: Bool = RemoteCameraSettings.mirrorFrontCamera
+
+    var body: some View {
+        Form {
+            Section(
+                header: Text("SCAM v1 Endpoint"),
+                footer: Text("Default TCP port on the Android virtual camera receiver (default: 19527). The target host is auto-filled from your active Scrcpy session.")
+            ) {
+                HStack {
+                    Text("Default Port")
+                    Spacer()
+                    TextField("19527", text: $portText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 100)
+                }
+            }
+
+            Section(
+                header: Text("Video Encoding"),
+                footer: Text("H.264 uses VideoToolbox hardware encoding (~2 Mbps) for smooth streaming. JPEG (~15 fps) is an ultra-compatible fallback for Android QR scanners.")
+            ) {
+                Picker("Preferred Codec", selection: $selectedCodec) {
+                    ForEach(RemoteCameraCodec.selectableVideoCodecs, id: \.rawValue) { codec in
+                        Text(codec.displayName).tag(codec)
+                    }
+                }
+
+                Picker("Default Rotation", selection: $selectedRotation) {
+                    ForEach(RemoteCameraRotation.allCases, id: \.rawValue) { rot in
+                        Text(rot.label).tag(rot)
+                    }
+                }
+
+                Toggle("Mirror Front Camera", isOn: $mirrorFront)
+            }
+
+            Section {
+                Button("Reset to Defaults") {
+                    portText = "\(RemoteCameraHeader.defaultPort)"
+                    selectedCodec = .h264
+                    selectedRotation = .deg0
+                    mirrorFront = true
+                    persistSettings()
+                }
+            }
+        }
+        .navigationBarTitle("Remote Camera", displayMode: .inline)
+        .onChange(of: portText) { _ in persistSettings() }
+        .onChange(of: selectedCodec) { _ in persistSettings() }
+        .onChange(of: selectedRotation) { _ in persistSettings() }
+        .onChange(of: mirrorFront) { _ in persistSettings() }
+    }
+
+    private func persistSettings() {
+        if let parsed = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
+            RemoteCameraSettings.defaultPort = parsed
+        }
+        RemoteCameraSettings.preferredCodec = selectedCodec
+        RemoteCameraSettings.defaultRotation = selectedRotation
+        RemoteCameraSettings.mirrorFrontCamera = mirrorFront
+    }
 }
 
 // MARK: - SafariView

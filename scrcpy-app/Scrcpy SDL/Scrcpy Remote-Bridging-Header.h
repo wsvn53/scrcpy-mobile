@@ -13,6 +13,7 @@
 #import "TCPLatencyTester.h"
 #import "ADBClient.h"
 #import "ScrcpyCommon.h"
+#import "ScrcpyConstants.h"
 #import "ScrcpyRuntime.h"
 #import "ADBMediaDetector.h"
 

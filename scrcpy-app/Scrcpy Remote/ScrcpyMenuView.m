@@ -107,6 +107,11 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
                                                  selector:@selector(orientationDidChange:)
                                                      name:UIDeviceOrientationDidChangeNotification
                                                    object:nil];
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleRemoteCameraStateChanged:)
+                                                     name:kNotificationRemoteCameraStateChanged
+                                                   object:nil];
     }
     return self;
 }
@@ -384,6 +389,11 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     [self.menuView addSubview:self.actionsButton];
 
+    // Remote Camera button (ADB only)
+    self.cameraButton = [self createButtonWithIcon:kIconCameraButton position:tempButtonFrame];
+    [self.menuView addSubview:self.cameraButton];
+    [self updateCameraButtonAppearance:[[RemoteCameraOverlayController shared] isActive]];
+
     // Clipboard Sync button (VNC only)
     self.clipboardSyncButton = [self createButtonWithIcon:kIconClipboardSyncButton position:tempButtonFrame];
     [self.menuView addSubview:self.clipboardSyncButton];
@@ -558,7 +568,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     CGFloat totalButtonsWidth = visibleButtonCount * kButtonWidth + (visibleButtonCount - 1) * kButtonSpacing;
     CGFloat menuWidth = totalButtonsWidth + kMenuHorizontalPadding * 2;
 
-    CGFloat maxMenuWidth = 400.0f;
+    CGFloat maxMenuWidth = 440.0f;
     CGFloat availableWidth = screenBounds.size.width - (kMenuHorizontalPadding * 2);
     menuWidth = MIN(MIN(maxMenuWidth, availableWidth), menuWidth);
 
@@ -700,6 +710,29 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     [self showActionsMenu];
 }
 
+- (void)cameraButtonTapped:(UIButton *)sender {
+    SDL_StopTextInput(SDL_GetKeyboardFocus());
+    [[RemoteCameraOverlayController shared] toggleOverlayIn:[self activeWindow]];
+    if (self.isExpanded) {
+        [self toggleMenuExpansion];
+    }
+}
+
+- (void)handleRemoteCameraStateChanged:(NSNotification *)notification {
+    BOOL active = [notification.userInfo[@"active"] boolValue];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateCameraButtonAppearance:active];
+    });
+}
+
+- (void)updateCameraButtonAppearance:(BOOL)active {
+    if (!self.cameraButton) return;
+    NSString *iconName = active ? @"video.fill" : kIconCameraButton;
+    UIImage *icon = [UIImage systemImageNamed:iconName];
+    [self.cameraButton setImage:icon forState:UIControlStateNormal];
+    self.cameraButton.tintColor = active ? [UIColor systemGreenColor] : [UIColor whiteColor];
+}
+
 - (void)disconnectButtonTapped:(UIButton *)sender {
     SDL_StopTextInput(SDL_GetKeyboardFocus());
     if ([self.delegate respondsToSelector:@selector(didTapDisconnectButton)]) {
@@ -827,6 +860,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     if (!self.switchButton.hidden) count++;
     if (!self.keyboardButton.hidden) count++;
     if (!self.actionsButton.hidden) count++;
+    if (!self.cameraButton.hidden) count++;
     if (!self.clipboardSyncButton.hidden) count++;
     if (!self.disconnectButton.hidden) count++;
     return count;
@@ -851,6 +885,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.switchButton.hidden = NO;
         self.keyboardButton.hidden = NO;
         self.actionsButton.hidden = NO;
+        self.cameraButton.hidden = NO;
         self.clipboardSyncButton.hidden = YES;
         self.disconnectButton.hidden = NO;
 
@@ -865,6 +900,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.switchButton.hidden = YES;
         self.keyboardButton.hidden = NO;
         self.actionsButton.hidden = NO;
+        self.cameraButton.hidden = YES;
         self.clipboardSyncButton.hidden = NO;
         self.disconnectButton.hidden = NO;
 
@@ -892,6 +928,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     if (!self.switchButton.hidden) [visibleButtons addObject:self.switchButton];
     if (!self.keyboardButton.hidden) [visibleButtons addObject:self.keyboardButton];
     if (!self.actionsButton.hidden) [visibleButtons addObject:self.actionsButton];
+    if (!self.cameraButton.hidden) [visibleButtons addObject:self.cameraButton];
     if (!self.clipboardSyncButton.hidden) [visibleButtons addObject:self.clipboardSyncButton];
     if (!self.disconnectButton.hidden) [visibleButtons addObject:self.disconnectButton];
 
@@ -922,8 +959,16 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     CGFloat buttonHeight = kButtonHeight;
     CGFloat spacing = kButtonSpacing;
 
+    UIWindow *window = [self activeWindow];
+    CGFloat maxAvailableWidth = window ? (window.bounds.size.width - kMenuHorizontalPadding * 2) : 440.0f;
+    CGFloat maxMenuWidth = MIN(440.0f, maxAvailableWidth);
     CGFloat totalButtonsWidth = visibleButtons.count * buttonWidth + (visibleButtons.count - 1) * spacing;
     CGFloat idealMenuWidth = totalButtonsWidth + kMenuHorizontalPadding * 2;
+    if (idealMenuWidth > maxMenuWidth && visibleButtons.count > 0) {
+        idealMenuWidth = maxMenuWidth;
+        buttonWidth = floor((idealMenuWidth - kMenuHorizontalPadding * 2 - (visibleButtons.count - 1) * spacing) / visibleButtons.count);
+        totalButtonsWidth = visibleButtons.count * buttonWidth + (visibleButtons.count - 1) * spacing;
+    }
 
     CGRect currentFrame = self.menuView.frame;
     CGFloat menuHeight = currentFrame.size.height;
@@ -1085,6 +1130,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         [self keyboardButtonTapped:nil];
     } else if ([buttonType isEqualToString:kIconClipboardSyncButton]) {
         [[NSNotificationCenter defaultCenter] postNotificationName:kNotificationVNCSyncClipboardRequest object:nil];
+    } else if ([buttonType isEqualToString:kIconCameraButton]) {
+        [self cameraButtonTapped:nil];
     } else if ([buttonType isEqualToString:kIconDisconnectButton]) {
         [self disconnectButtonTapped:nil];
     }

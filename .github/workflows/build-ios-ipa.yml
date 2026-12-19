@@ -1,0 +1,158 @@
+name: Build iOS SideStore IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'scrcpy-app/**'
+      - 'porting/**'
+      - 'scripts/ci-build-porting-libs.sh'
+      - '.github/workflows/build-ios-ipa.yml'
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build Unsigned SideStore IPA & Unit Tests
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Show Xcode & Runner environment
+        run: |
+          uname -a
+          xcodebuild -version
+          xcrun --show-sdk-path --sdk iphoneos
+          xcrun --show-sdk-path --sdk iphonesimulator
+
+      - name: Install build tools & gas-preprocessor
+        run: |
+          brew install cmake meson ninja pkg-config nasm autoconf automake libtool go
+          curl -fsSL https://raw.githubusercontent.com/libav/gas-preprocessor/master/gas-preprocessor.pl \
+            -o /tmp/gas-preprocessor.pl
+          chmod +x /tmp/gas-preprocessor.pl
+          sudo mv /tmp/gas-preprocessor.pl /usr/local/bin/gas-preprocessor.pl
+
+      - name: Compute porting cache key
+        id: cache-key
+        run: |
+          SUBMODULE_HASH=$(git submodule status | shasum -a 256 | awk '{print $1}')
+          PORTING_HASH=$(git ls-files -s porting/ scripts/ci-build-porting-libs.sh | shasum -a 256 | awk '{print $1}')
+          echo "key=porting-libs-v1-${SUBMODULE_HASH:0:12}-${PORTING_HASH:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached porting static libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            porting/libs/iphoneos/arm64
+            porting/libs/iphonesimulator/arm64
+            porting/libs/include
+            porting/libs/lib
+            scrcpy/x
+          key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: |
+            porting-libs-v1-
+
+      - name: Build native porting libraries
+        run: |
+          chmod +x scripts/ci-build-porting-libs.sh
+          bash scripts/ci-build-porting-libs.sh
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "scrcpy-app/Scrcpy Remote.xcodeproj" \
+            -scheme "Scrcpy Remote" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"
+
+      - name: Run RemoteCameraProtocolTests on iOS Simulator
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in sorted(data["devices"].items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Using iOS Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project "scrcpy-app/Scrcpy Remote.xcodeproj" \
+            -scheme "Scrcpy Remote" \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$PWD/build/DerivedData-Sim" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            -only-testing:"Scrcpy Remote Tests/RemoteCameraProtocolTests" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Build Scrcpy Remote.app for iOS device (unsigned)
+        run: |
+          xcodebuild build \
+            -project "scrcpy-app/Scrcpy Remote.xcodeproj" \
+            -scheme "Scrcpy Remote" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$PWD/build/DerivedData-Device" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package SideStore-friendly unsigned IPA (strip PlugIns)
+        run: |
+          APP_PATH="$PWD/build/DerivedData-Device/Build/Products/Release-iphoneos/Scrcpy Remote.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "ERROR: Built .app not found at $APP_PATH"
+            exit 1
+          fi
+
+          STAGE_DIR="$PWD/build/ipa-stage"
+          OUT_DIR="$PWD/build/artifacts"
+          rm -rf "$STAGE_DIR" "$OUT_DIR"
+          mkdir -p "$STAGE_DIR/Payload" "$OUT_DIR"
+
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/Scrcpy Remote.app"
+
+          # Strip PlugIns (ScrcpyLiveActivityWidgetExtension.appex) so SideStore/AltStore
+          # free Apple IDs do not hit the 3 App ID limit or extension signing errors.
+          rm -rf "$STAGE_DIR/Payload/Scrcpy Remote.app/PlugIns"
+          rm -rf "$STAGE_DIR/Payload/Scrcpy Remote.app/_CodeSignature"
+          rm -f "$STAGE_DIR/Payload/Scrcpy Remote.app/embedded.mobileprovision"
+
+          pushd "$STAGE_DIR" >/dev/null
+          zip -r -q "$OUT_DIR/Scrcpy-Remote-SideStore.ipa" Payload
+          popd >/dev/null
+
+          echo "=== IPA Verification ==="
+          ls -lh "$OUT_DIR/Scrcpy-Remote-SideStore.ipa"
+          unzip -l "$OUT_DIR/Scrcpy-Remote-SideStore.ipa" | grep -E "Payload/Scrcpy Remote.app/(Scrcpy Remote|Info.plist|PlugIns)" || true
+          if unzip -l "$OUT_DIR/Scrcpy-Remote-SideStore.ipa" | grep -q "PlugIns/"; then
+            echo "ERROR: PlugIns was not stripped!"
+            exit 1
+          fi
+          echo "SideStore IPA verified successfully."
+
+      - name: Upload Scrcpy-Remote-SideStore.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scrcpy-Remote-SideStore-ipa
+          path: build/artifacts/Scrcpy-Remote-SideStore.ipa
+          if-no-files-found: error
+          retention-days: 30

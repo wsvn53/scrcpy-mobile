@@ -723,6 +723,8 @@ static char orientationLockEnabledKey;
 }
 
 - (void)didTapDisconnectButton {
+    // Ensure remote camera stream and overlay are cleanly torn down on disconnect
+    [[RemoteCameraOverlayController shared] stopAndDismiss];
     // Post notification to disconnect
     [[NSNotificationCenter defaultCenter] postNotificationName:ScrcpyRequestDisconnectNotification object:nil];
 }

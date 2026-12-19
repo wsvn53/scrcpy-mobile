@@ -16,6 +16,7 @@ NSString * const kIconHomeButton = @"house.circle";
 NSString * const kIconSwitchButton = @"square.circle";
 NSString * const kIconKeyboardButton = @"keyboard";
 NSString * const kIconActionsButton = @"ellipsis.circle";
+NSString * const kIconCameraButton = @"video";
 NSString * const kIconDisconnectButton = @"xmark.circle";
 NSString * const kIconClipboardSyncButton = @"square.and.arrow.up.on.square";
 
@@ -34,6 +35,7 @@ NSString * const kNotificationVNCSyncClipboardRequest = @"ScrcpyVNCSyncClipboard
 NSString * const kNotificationVNCClearCandidateModifiers = @"ScrcpyVNCClearCandidateModifiersNotification";
 NSString * const kNotificationVNCModifierStateUpdated = @"ScrcpyVNCModifierStateUpdatedNotification";
 NSString * const kNotificationVNCNextKeyAlreadyCombined = @"ScrcpyVNCNextKeyAlreadyCombinedNotification";
+NSString * const kNotificationRemoteCameraStateChanged = @"ScrcpyRemoteCameraStateChangedNotification";
 
 // Device Types
 NSString * const kDeviceTypeVNC = @"vnc";
@@ -80,6 +82,7 @@ NSString * const kButtonTypeHome = @"home";
 NSString * const kButtonTypeSwitch = @"switch";
 NSString * const kButtonTypeKeyboard = @"keyboard";
 NSString * const kButtonTypeActions = @"actions";
+NSString * const kButtonTypeCamera = @"camera";
 NSString * const kButtonTypeDisconnect = @"disconnect";
 NSString * const kButtonTypeUnknown = @"unknown";
 

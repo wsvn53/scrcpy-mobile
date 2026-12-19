@@ -740,6 +740,26 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         }
     }
     
+    /// 返回远程摄像头推流的默认目标主机地址（优先使用当前活跃 Scrcpy 会话的 Android 主机地址）
+    @objc func defaultRemoteCameraHost() -> String? {
+        if let actual = actualHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !actual.isEmpty,
+           actual != "127.0.0.1",
+           actual != "localhost",
+           actual != "::1" {
+            return actual
+        }
+        if let hostReal = currentSession?.hostReal.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hostReal.isEmpty {
+            return hostReal
+        }
+        if let host = currentSession?.host.trimmingCharacters(in: .whitespacesAndNewlines),
+           !host.isEmpty {
+            return host
+        }
+        return nil
+    }
+
     /// 清除当前会话信息
     func clearCurrentSession(clearPendingAction: Bool = true) {
         let wasConnected = currentSession != nil
@@ -754,6 +774,9 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         connectionStatus = ScrcpyStatusDisconnected
         isConnecting = false
         connectionStartTime = nil
+
+        // Stop remote camera streaming and dismiss PiP overlay cleanly when session disconnects.
+        RemoteCameraOverlayController.shared.stopAndDismiss()
 
         // Stop the silent-audio keep-alive engine if it was running —
         // there is nothing left to keep alive once the session is gone.

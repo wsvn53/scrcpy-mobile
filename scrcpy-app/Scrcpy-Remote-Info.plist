@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Scrcpy Remote uses the camera to stream live video to your connected Android device as a remote virtual camera.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>DEBUG builds expose a local HTTP log server on port 4321 for live debugging from a host machine. Release builds do not.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>

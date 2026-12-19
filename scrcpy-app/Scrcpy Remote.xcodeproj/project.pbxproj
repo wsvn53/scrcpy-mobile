@@ -799,7 +799,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "Screen Remote";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "This app does not use Bluetooth. Bluetooth permission is required by linked frameworks but no Bluetooth functionality is accessed.";
-				INFOPLIST_KEY_NSCameraUsageDescription = "This app does not access the camera. Camera permission is required by underlying frameworks for video processing and display of remote device screens.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Scrcpy Remote uses the camera to stream live video to your connected Android device as a remote virtual camera.";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_NSSupportsLiveActivitiesFrequentUpdates = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -860,7 +860,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "Screen Remote";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "This app does not use Bluetooth. Bluetooth permission is required by linked frameworks but no Bluetooth functionality is accessed.";
-				INFOPLIST_KEY_NSCameraUsageDescription = "This app does not access the camera. Camera permission is required by underlying frameworks for video processing and display of remote device screens.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Scrcpy Remote uses the camera to stream live video to your connected Android device as a remote virtual camera.";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_NSSupportsLiveActivitiesFrequentUpdates = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
