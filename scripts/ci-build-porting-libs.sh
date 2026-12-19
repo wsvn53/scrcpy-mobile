@@ -339,6 +339,11 @@ fi
 if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libtsnet-forwarder.a" || ! -f "$LIBS_DIR/iphonesimulator/arm64/libtsnet-forwarder.a" ]]; then
     log "Building libtsnet-forwarder (iphoneos/arm64 + iphonesimulator/arm64)"
     pushd "$PORTING_DIR/libtsnet" >/dev/null
+    if [[ ! -f go.mod ]]; then
+        go mod init me.wsen.scrcpy-tsnet
+        go get tailscale.com@v1.84.1
+        go mod tidy
+    fi
     make build-iphoneos-arm64
     make build-iphonesimulator-arm64
     cp -av build/iphoneos/arm64/libtsnet-forwarder.a "$LIBS_DIR/iphoneos/arm64/"
