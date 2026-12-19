@@ -50,16 +50,18 @@ if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesim
     HOST_PB_PREFIX="$PORTING_DIR/build/host-protobuf-28.3"
     HOST_PB_BUILD="$PORTING_DIR/build/host-protobuf-build"
 
-    if [[ ! -x "$HOST_PB_PREFIX/bin/protoc" ]]; then
-        pushd "$ADB_DIR/external/protobuf" >/dev/null
-        git checkout -- .
-        git clean -fd
-        git fetch --depth 1 origin refs/tags/v28.3:refs/tags/v28.3
-        git checkout v28.3
-        git submodule update --init --recursive --depth 1
-        (cd third_party/abseil-cpp && git fetch --depth 1 origin refs/tags/20240722.0:refs/tags/20240722.0 && git checkout 20240722.0)
-        popd >/dev/null
+    # Always ensure protobuf v28.3 and abseil 20240722.0 tags exist in shallow submodule
+    # (needed by both host protobuf build and adb-mobile's make-protobuf.sh).
+    pushd "$ADB_DIR/external/protobuf" >/dev/null
+    git checkout -- .
+    git clean -fd
+    git fetch --depth 1 origin refs/tags/v28.3:refs/tags/v28.3
+    git checkout v28.3
+    git submodule update --init --recursive --depth 1
+    (cd third_party/abseil-cpp && git fetch --depth 1 origin refs/tags/20240722.0:refs/tags/20240722.0 && git checkout 20240722.0)
+    popd >/dev/null
 
+    if [[ ! -x "$HOST_PB_PREFIX/bin/protoc" ]]; then
         rm -rf "$HOST_PB_BUILD" "$HOST_PB_PREFIX"
         cmake -S "$ADB_DIR/external/protobuf" -B "$HOST_PB_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
