@@ -51,9 +51,10 @@ if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesim
         pushd "$ADB_DIR/external/protobuf" >/dev/null
         git checkout -- .
         git clean -fd
+        git fetch --depth 1 origin refs/tags/v28.3:refs/tags/v28.3
         git checkout v28.3
-        git submodule update --init --recursive
-        (cd third_party/abseil-cpp && git checkout 20240722.0)
+        git submodule update --init --recursive --depth 1
+        (cd third_party/abseil-cpp && git fetch --depth 1 origin refs/tags/20240722.0:refs/tags/20240722.0 && git checkout 20240722.0)
         popd >/dev/null
 
         rm -rf "$HOST_PB_BUILD" "$HOST_PB_PREFIX"
