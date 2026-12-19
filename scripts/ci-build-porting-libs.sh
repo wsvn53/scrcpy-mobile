@@ -80,15 +80,41 @@ if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesim
     log "Building adb-mobile (iphoneos/arm64 + iphonesimulator/arm64)"
     mkdir -p "$ADB_DIR/output/iphoneos/arm64" "$ADB_DIR/output/iphonesimulator/arm64" "$ADB_DIR/output/include"
     make -C "$ADB_DIR" check-protobuf-version
+
+    # Build zstd static lib directly with ZSTD_BUILD_PROGRAMS=OFF to avoid
+    # CMake MACOSX_BUNDLE install error on iOS toolchain.
+    build_zstd_ios() {
+        local platform=$1
+        local sdk=$2
+        local arch=$3
+        local zbuild="$PORTING_DIR/build/zstd-$platform"
+        rm -rf "$zbuild"
+        mkdir -p "$zbuild"
+        cmake -S "$ADB_DIR/external/zstd/build/cmake" -B "$zbuild" -G "Unix Makefiles" \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DPLATFORM="$platform" \
+            -DDEPLOYMENT_TARGET=15.0 \
+            -DARCHS="$arch" \
+            -DENABLE_BITCODE=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZSTD_BUILD_PROGRAMS=OFF \
+            -DZSTD_BUILD_TESTS=OFF \
+            -DZSTD_BUILD_SHARED=OFF \
+            -DZSTD_BUILD_STATIC=ON
+        cmake --build "$zbuild" --target libzstd_static -j"$JOBS"
+        cp -av "$zbuild/lib/libzstd.a" "$ADB_DIR/output/$sdk/$arch/"
+    }
+    build_zstd_ios OS64 iphoneos arm64
+    build_zstd_ios SIMULATORARM64 iphonesimulator arm64
+
     CPATH="$HOST_PB_PREFIX/include:/opt/homebrew/include" \
     make -C "$ADB_DIR/porting" \
         lz4/iphoneos/arm64 lz4/iphonesimulator/arm64 \
-        zstd/iphoneos/arm64 zstd/iphonesimulator/arm64 \
         brotli/iphoneos/arm64 brotli/iphonesimulator/arm64 \
         protobuf/iphoneos/arm64 protobuf/iphonesimulator/arm64 \
         adb/iphoneos/arm64 adb/iphonesimulator/arm64
     for sdk in iphoneos iphonesimulator; do
-        for required in liblz4.a libzstd.a libbrotlidec.a libprotobuf.a libadb.a; do
+        for required in liblz4.a libzstd.a libbrotlidec-static.a libprotobuf.a liblibadb.a; do
             if [[ ! -f "$ADB_DIR/output/$sdk/arm64/$required" ]]; then
                 echo "ERROR: Missing $ADB_DIR/output/$sdk/arm64/$required after adb-mobile build"
                 ls -la "$ADB_DIR/output/$sdk/arm64/" || true
