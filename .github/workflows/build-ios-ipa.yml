@@ -57,7 +57,7 @@ jobs:
             porting/libs/lib
             porting/build/host-protobuf-28.3
             scrcpy/x
-          key: ${{ steps.cache-key.outputs.prefix }}-complete
+          key: ${{ steps.cache-key.outputs.prefix }}-vncfix-complete
           restore-keys: |
             ${{ steps.cache-key.outputs.prefix }}-
 
@@ -78,7 +78,7 @@ jobs:
             porting/libs/lib
             porting/build/host-protobuf-28.3
             scrcpy/x
-          key: ${{ steps.cache-key.outputs.prefix }}-${{ steps.build-libs.outcome == 'success' && 'complete' || github.run_id }}
+          key: ${{ steps.cache-key.outputs.prefix }}-${{ steps.build-libs.outcome == 'success' && 'vncfix-complete' || github.run_id }}
 
       - name: Resolve Swift Package dependencies
         run: |

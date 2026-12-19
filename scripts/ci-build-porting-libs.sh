@@ -320,17 +320,63 @@ else
 fi
 
 # ----------------------------------------------------------------------------
-# 5. libvncclient (libvncclient.a)
+# 5. libvncclient (libvncclient.a — disable host gcrypt/jpeg/lzo auto-detect)
 # ----------------------------------------------------------------------------
-if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libvncclient.a" || ! -f "$LIBS_DIR/iphonesimulator/arm64/libvncclient.a" ]]; then
-    log "Building libvncclient (iphoneos/arm64 + iphonesimulator/arm64)"
-    pushd "$PORTING_DIR" >/dev/null
-    for target in iphoneos/arm64:OS64 iphonesimulator/arm64:SIMULATORARM64; do
-        target="$target" output_dir="$LIBS_DIR" bash scripts/make-vncclient.sh
+need_vnc_rebuild=0
+for sdk in iphoneos iphonesimulator; do
+    vnc_a="$LIBS_DIR/$sdk/arm64/libvncclient.a"
+    if [[ ! -f "$vnc_a" ]]; then
+        need_vnc_rebuild=1
+    elif nm -u "$vnc_a" 2>/dev/null | grep -Eq "_(gcry_cipher_close|jpeg_CreateDecompress|lzo1x_decompress_safe)"; then
+        echo "Cached $vnc_a references unavailable host libs (gcrypt/jpeg/lzo); rebuilding cleanly..."
+        need_vnc_rebuild=1
+    fi
+done
+
+if [[ "$need_vnc_rebuild" -eq 1 ]]; then
+    log "Building libvncclient (iphoneos/arm64 + iphonesimulator/arm64, OpenSSL + bundled miniLZO)"
+    VNC_SRC="$REPO_ROOT/external/libvncserver"
+    cp -av "$PORTING_DIR/cmake/CMakeLists.vncserver.txt" "$VNC_SRC/CMakeLists.txt"
+    for entry in iphoneos/arm64:OS64 iphonesimulator/arm64:SIMULATORARM64; do
+        target_name="${entry%%:*}"
+        platform="${entry##*:}"
+        vbuild="$VNC_SRC/build-$platform"
+        rm -rf "$vbuild"
+        mkdir -p "$vbuild"
+        pushd "$vbuild" >/dev/null
+        cmake "$VNC_SRC" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DPLATFORM="$platform" \
+            -DDEPLOYMENT_TARGET=15.0 \
+            -DENABLE_BITCODE=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DWITH_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR="$LIBS_DIR" \
+            -DOPENSSL_INCLUDE_DIR="$LIBS_DIR/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$LIBS_DIR/$target_name/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$LIBS_DIR/$target_name/libssl.a" \
+            -DWITH_GNUTLS=OFF \
+            -DWITH_GCRYPT=OFF \
+            -DWITH_JPEG=OFF \
+            -DWITH_LZO=OFF \
+            -DWITH_PNG=OFF \
+            -DWITH_SDL=OFF \
+            -DWITH_GTK=OFF \
+            -DWITH_LIBSSH2=OFF \
+            -DWITH_SYSTEMD=OFF \
+            -DWITH_FFMPEG=OFF \
+            -DWITH_SASL=OFF \
+            -DWITH_EXAMPLES=OFF \
+            -DWITH_TESTS=OFF
+        cmake --build . --target vncclient -j"$JOBS"
+        cp -av rfb "$LIBS_DIR/include/"
+        cp -av "$VNC_SRC/rfb" "$LIBS_DIR/include/"
+        cp -av libvncclient.a "$LIBS_DIR/$target_name/"
+        popd >/dev/null
     done
-    popd >/dev/null
 else
-    log "libvncclient already cached, skipping"
+    log "libvncclient already cached and clean, skipping"
 fi
 
 # ----------------------------------------------------------------------------
