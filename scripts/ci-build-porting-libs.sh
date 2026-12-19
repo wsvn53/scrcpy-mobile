@@ -14,6 +14,9 @@ LIBS_DIR="$PORTING_DIR/libs"
 TOOLCHAIN="$REPO_ROOT/ios-cmake/ios.toolchain.cmake"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
+# CMake 4.x compatibility for older submodule CMakeLists.txt (lz4/zstd/brotli/protobuf/libvncserver)
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
+
 mkdir -p "$LIBS_DIR/iphoneos/arm64" "$LIBS_DIR/iphonesimulator/arm64" "$LIBS_DIR/include" "$LIBS_DIR/lib/pkgconfig"
 
 log() {
@@ -77,12 +80,22 @@ if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesim
     log "Building adb-mobile (iphoneos/arm64 + iphonesimulator/arm64)"
     mkdir -p "$ADB_DIR/output/iphoneos/arm64" "$ADB_DIR/output/iphonesimulator/arm64" "$ADB_DIR/output/include"
     make -C "$ADB_DIR" check-protobuf-version
+    CPATH="$HOST_PB_PREFIX/include:/opt/homebrew/include" \
     make -C "$ADB_DIR/porting" \
         lz4/iphoneos/arm64 lz4/iphonesimulator/arm64 \
         zstd/iphoneos/arm64 zstd/iphonesimulator/arm64 \
         brotli/iphoneos/arm64 brotli/iphonesimulator/arm64 \
         protobuf/iphoneos/arm64 protobuf/iphonesimulator/arm64 \
         adb/iphoneos/arm64 adb/iphonesimulator/arm64
+    for sdk in iphoneos iphonesimulator; do
+        for required in liblz4.a libzstd.a libbrotlidec.a libprotobuf.a libadb.a; do
+            if [[ ! -f "$ADB_DIR/output/$sdk/arm64/$required" ]]; then
+                echo "ERROR: Missing $ADB_DIR/output/$sdk/arm64/$required after adb-mobile build"
+                ls -la "$ADB_DIR/output/$sdk/arm64/" || true
+                exit 1
+            fi
+        done
+    done
     rm -f "$ADB_DIR/output/iphoneos/arm64/libadb-full.a" "$ADB_DIR/output/iphonesimulator/arm64/libadb-full.a"
     libtool -static -o "$ADB_DIR/output/iphoneos/arm64/libadb-full.a" "$ADB_DIR/output/iphoneos/arm64/"*.a
     libtool -static -o "$ADB_DIR/output/iphonesimulator/arm64/libadb-full.a" "$ADB_DIR/output/iphonesimulator/arm64/"*.a

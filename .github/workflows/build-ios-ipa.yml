@@ -34,7 +34,7 @@ jobs:
 
       - name: Install build tools & gas-preprocessor
         run: |
-          brew install cmake meson ninja pkg-config nasm autoconf automake libtool go fmt googletest
+          brew install cmake meson ninja pkg-config nasm autoconf automake libtool go fmt googletest lz4 brotli zstd
           curl -fsSL https://raw.githubusercontent.com/libav/gas-preprocessor/master/gas-preprocessor.pl \
             -o /tmp/gas-preprocessor.pl
           chmod +x /tmp/gas-preprocessor.pl
@@ -55,6 +55,7 @@ jobs:
             porting/libs/iphonesimulator/arm64
             porting/libs/include
             porting/libs/lib
+            porting/build/host-protobuf-28.3
             scrcpy/x
           key: ${{ steps.cache-key.outputs.prefix }}-complete
           restore-keys: |
@@ -75,6 +76,7 @@ jobs:
             porting/libs/iphonesimulator/arm64
             porting/libs/include
             porting/libs/lib
+            porting/build/host-protobuf-28.3
             scrcpy/x
           key: ${{ steps.cache-key.outputs.prefix }}-${{ steps.build-libs.outcome == 'success' && 'complete' || github.run_id }}
 
