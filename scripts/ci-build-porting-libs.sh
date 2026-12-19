@@ -39,14 +39,56 @@ else
 fi
 
 # ----------------------------------------------------------------------------
-# 2. adb-mobile (libadb-full.a)
+# 2. adb-mobile (libadb-full.a — iphoneos/arm64 + iphonesimulator/arm64)
 # ----------------------------------------------------------------------------
 if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesimulator/arm64/libadb-full.a" ]]; then
-    log "Building adb-mobile"
-    make -C "$REPO_ROOT/external/adb-mobile"
-    cp -av "$REPO_ROOT/external/adb-mobile/output/iphoneos/arm64/libadb-full.a" "$LIBS_DIR/iphoneos/arm64/"
-    cp -av "$REPO_ROOT/external/adb-mobile/output/iphonesimulator/arm64/libadb-full.a" "$LIBS_DIR/iphonesimulator/arm64/"
-    cp -av "$REPO_ROOT/external/adb-mobile/output/include/adb_public.h" "$LIBS_DIR/include/"
+    log "Building host protobuf 28.3 (with bundled abseil 20240722.0) for adb-mobile"
+    ADB_DIR="$REPO_ROOT/external/adb-mobile"
+    HOST_PB_PREFIX="$PORTING_DIR/build/host-protobuf-28.3"
+    HOST_PB_BUILD="$PORTING_DIR/build/host-protobuf-build"
+
+    if [[ ! -x "$HOST_PB_PREFIX/bin/protoc" ]]; then
+        pushd "$ADB_DIR/external/protobuf" >/dev/null
+        git checkout -- .
+        git clean -fd
+        git checkout v28.3
+        git submodule update --init --recursive
+        (cd third_party/abseil-cpp && git checkout 20240722.0)
+        popd >/dev/null
+
+        rm -rf "$HOST_PB_BUILD" "$HOST_PB_PREFIX"
+        cmake -S "$ADB_DIR/external/protobuf" -B "$HOST_PB_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$HOST_PB_PREFIX" \
+            -Dprotobuf_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_CONFORMANCE=OFF \
+            -Dprotobuf_BUILD_EXAMPLES=OFF \
+            -Dprotobuf_ABSL_PROVIDER=module \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        cmake --build "$HOST_PB_BUILD" -j"$JOBS"
+        cmake --install "$HOST_PB_BUILD"
+    fi
+
+    export PATH="$HOST_PB_PREFIX/bin:$PATH"
+    export CMAKE_PREFIX_PATH="$HOST_PB_PREFIX:${CMAKE_PREFIX_PATH:-}"
+    protoc --version
+
+    log "Building adb-mobile (iphoneos/arm64 + iphonesimulator/arm64)"
+    mkdir -p "$ADB_DIR/output/iphoneos/arm64" "$ADB_DIR/output/iphonesimulator/arm64" "$ADB_DIR/output/include"
+    make -C "$ADB_DIR" check-protobuf-version
+    make -C "$ADB_DIR/porting" \
+        lz4/iphoneos/arm64 lz4/iphonesimulator/arm64 \
+        zstd/iphoneos/arm64 zstd/iphonesimulator/arm64 \
+        brotli/iphoneos/arm64 brotli/iphonesimulator/arm64 \
+        protobuf/iphoneos/arm64 protobuf/iphonesimulator/arm64 \
+        adb/iphoneos/arm64 adb/iphonesimulator/arm64
+    rm -f "$ADB_DIR/output/iphoneos/arm64/libadb-full.a" "$ADB_DIR/output/iphonesimulator/arm64/libadb-full.a"
+    libtool -static -o "$ADB_DIR/output/iphoneos/arm64/libadb-full.a" "$ADB_DIR/output/iphoneos/arm64/"*.a
+    libtool -static -o "$ADB_DIR/output/iphonesimulator/arm64/libadb-full.a" "$ADB_DIR/output/iphonesimulator/arm64/"*.a
+    cp -av "$ADB_DIR/porting/adb/include/"*.h "$ADB_DIR/output/include/"
+    cp -av "$ADB_DIR/output/iphoneos/arm64/libadb-full.a" "$LIBS_DIR/iphoneos/arm64/"
+    cp -av "$ADB_DIR/output/iphonesimulator/arm64/libadb-full.a" "$LIBS_DIR/iphonesimulator/arm64/"
+    cp -av "$ADB_DIR/output/include/adb_public.h" "$LIBS_DIR/include/"
 else
     log "adb-mobile already cached, skipping"
 fi

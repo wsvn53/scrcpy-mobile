@@ -34,21 +34,21 @@ jobs:
 
       - name: Install build tools & gas-preprocessor
         run: |
-          brew install cmake meson ninja pkg-config nasm autoconf automake libtool go
+          brew install cmake meson ninja pkg-config nasm autoconf automake libtool go fmt googletest
           curl -fsSL https://raw.githubusercontent.com/libav/gas-preprocessor/master/gas-preprocessor.pl \
             -o /tmp/gas-preprocessor.pl
           chmod +x /tmp/gas-preprocessor.pl
           sudo mv /tmp/gas-preprocessor.pl /usr/local/bin/gas-preprocessor.pl
 
-      - name: Compute porting cache key
+      - name: Compute porting cache prefix
         id: cache-key
         run: |
           SUBMODULE_HASH=$(git submodule status | shasum -a 256 | awk '{print $1}')
-          PORTING_HASH=$(git ls-files -s porting/ scripts/ci-build-porting-libs.sh | shasum -a 256 | awk '{print $1}')
-          echo "key=porting-libs-v1-${SUBMODULE_HASH:0:12}-${PORTING_HASH:0:12}" >> "$GITHUB_OUTPUT"
+          echo "prefix=porting-libs-v2-${SUBMODULE_HASH:0:12}" >> "$GITHUB_OUTPUT"
 
       - name: Restore cached porting static libraries
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
+        id: cache-restore
         with:
           path: |
             porting/libs/iphoneos/arm64
@@ -56,14 +56,27 @@ jobs:
             porting/libs/include
             porting/libs/lib
             scrcpy/x
-          key: ${{ steps.cache-key.outputs.key }}
+          key: ${{ steps.cache-key.outputs.prefix }}-complete
           restore-keys: |
-            porting-libs-v1-
+            ${{ steps.cache-key.outputs.prefix }}-
 
       - name: Build native porting libraries
+        id: build-libs
         run: |
           chmod +x scripts/ci-build-porting-libs.sh
           bash scripts/ci-build-porting-libs.sh
+
+      - name: Save porting static libraries cache (incremental or complete)
+        if: always() && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            porting/libs/iphoneos/arm64
+            porting/libs/iphonesimulator/arm64
+            porting/libs/include
+            porting/libs/lib
+            scrcpy/x
+          key: ${{ steps.cache-key.outputs.prefix }}-${{ steps.build-libs.outcome == 'success' && 'complete' || github.run_id }}
 
       - name: Resolve Swift Package dependencies
         run: |
