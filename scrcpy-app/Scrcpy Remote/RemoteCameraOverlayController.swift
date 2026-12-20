@@ -122,6 +122,26 @@ import Combine
         }
     }
 
+    /// Synchronizes settings changed from SwiftUI SettingsView to an active streamer session.
+    public func applyLiveSettings(
+        transferMode: RemoteCameraTransferMode,
+        resolution: RemoteCameraResolution,
+        rotation: RemoteCameraRotation
+    ) {
+        runOnMain {
+            guard self.isActive else { return }
+            if self.streamer.transferMode != transferMode {
+                self.streamer.setTransferMode(transferMode)
+            }
+            if self.streamer.resolution != resolution {
+                self.streamer.setResolution(resolution)
+            }
+            if self.streamer.rotation != rotation {
+                self.streamer.setRotation(rotation)
+            }
+        }
+    }
+
     // MARK: - Endpoint Resolution & Editor
 
     private func resolveInitialHost() -> String {
@@ -247,8 +267,8 @@ import Combine
 // MARK: - Draggable & Collapsible PiP Overlay View
 
 private final class RemoteCameraPiPView: UIView {
-    private static let expandedSize = CGSize(width: 196, height: 262)
-    private static let collapsedSize = CGSize(width: 146, height: 34)
+    private static let expandedSize = CGSize(width: 224, height: 298)
+    private static let collapsedSize = CGSize(width: 156, height: 34)
     private static let edgePadding: CGFloat = 12
 
     var onStopTapped: (() -> Void)?
@@ -273,8 +293,10 @@ private final class RemoteCameraPiPView: UIView {
 
     // Controls section
     private let controlsContainer = UIView()
-    private let codecButton = UIButton(type: .system)
+    private let modeButton = UIButton(type: .system)
+    private let resolutionButton = UIButton(type: .system)
     private let flipButton = UIButton(type: .system)
+    private let mirrorButton = UIButton(type: .system)
     private let torchButton = UIButton(type: .system)
     private let rotateButton = UIButton(type: .system)
     private let endpointButton = UIButton(type: .system)
@@ -287,6 +309,7 @@ private final class RemoteCameraPiPView: UIView {
         setupGestures()
         bindStreamer()
         updatePreviewOrientation()
+        updatePreviewMirroring()
     }
 
     required init?(coder: NSCoder) {
@@ -370,19 +393,34 @@ private final class RemoteCameraPiPView: UIView {
         controlsContainer.backgroundColor = UIColor(white: 0.12, alpha: 0.94)
         cardView.addSubview(controlsContainer)
 
-        configureCompactPillButton(codecButton, title: "H.264", imageName: nil)
-        codecButton.addTarget(self, action: #selector(handleToggleCodec), for: .touchUpInside)
-        controlsContainer.addSubview(codecButton)
+        configureCompactPillButton(modeButton, title: "I-264 ▾", imageName: nil)
+        modeButton.showsMenuAsPrimaryAction = true
+        modeButton.accessibilityLabel = "Transfer Mode"
+        rebuildModeMenu(selected: streamer.transferMode)
+        controlsContainer.addSubview(modeButton)
+
+        configureCompactPillButton(resolutionButton, title: streamer.resolution.shortLabel, imageName: nil)
+        resolutionButton.accessibilityLabel = "Resolution"
+        resolutionButton.addTarget(self, action: #selector(handleToggleResolution), for: .touchUpInside)
+        controlsContainer.addSubview(resolutionButton)
 
         configureCompactPillButton(flipButton, title: nil, imageName: "arrow.triangle.2.circlepath.camera")
+        flipButton.accessibilityLabel = "Switch Camera"
         flipButton.addTarget(self, action: #selector(handleFlipCamera), for: .touchUpInside)
         controlsContainer.addSubview(flipButton)
 
+        configureCompactPillButton(mirrorButton, title: nil, imageName: nil)
+        mirrorButton.accessibilityLabel = "Horizontal Mirror"
+        mirrorButton.addTarget(self, action: #selector(handleToggleMirror), for: .touchUpInside)
+        controlsContainer.addSubview(mirrorButton)
+
         configureCompactPillButton(torchButton, title: nil, imageName: "flashlight.off.fill")
+        torchButton.accessibilityLabel = "Torch"
         torchButton.addTarget(self, action: #selector(handleToggleTorch), for: .touchUpInside)
         controlsContainer.addSubview(torchButton)
 
         configureCompactPillButton(rotateButton, title: "0°", imageName: nil)
+        rotateButton.accessibilityLabel = "Rotation"
         rotateButton.addTarget(self, action: #selector(handleCycleRotation), for: .touchUpInside)
         controlsContainer.addSubview(rotateButton)
 
@@ -402,6 +440,28 @@ private final class RemoteCameraPiPView: UIView {
         stopButton.setImage(UIImage(systemName: "stop.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)), for: .normal)
         stopButton.addTarget(self, action: #selector(handleStop), for: .touchUpInside)
         controlsContainer.addSubview(stopButton)
+    }
+
+    private func rebuildModeMenu(selected: RemoteCameraTransferMode) {
+        let actions: [UIAction] = RemoteCameraTransferMode.allCases.map { mode in
+            UIAction(
+                title: mode.displayName,
+                subtitle: mode.detailDescription,
+                state: (mode == selected) ? .on : .off
+            ) { [weak self] _ in
+                self?.streamer.setTransferMode(mode)
+            }
+        }
+        modeButton.menu = UIMenu(title: "Encoding Mode", children: actions)
+    }
+
+    private func mirrorButtonImage(isMirrored: Bool) -> UIImage? {
+        let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        let primaryName = isMirrored
+            ? "arrow.left.and.right.righttriangle.left.righttriangle.right.fill"
+            : "arrow.left.and.right.righttriangle.left.righttriangle.right"
+        return UIImage(systemName: primaryName, withConfiguration: cfg)
+            ?? UIImage(systemName: "arrow.left.and.right", withConfiguration: cfg)
     }
 
     private func configureCompactPillButton(_ button: UIButton, title: String?, imageName: String?) {
@@ -436,7 +496,7 @@ private final class RemoteCameraPiPView: UIView {
         }
 
         let headerH: CGFloat = 28
-        let controlsH: CGFloat = 68
+        let controlsH: CGFloat = 100
         let previewH = max(40, h - headerH - controlsH)
 
         headerBar.frame = CGRect(x: 0, y: 0, width: w, height: headerH)
@@ -460,28 +520,32 @@ private final class RemoteCameraPiPView: UIView {
         let pad: CGFloat = 6
         let gap: CGFloat = 5
         let rowH: CGFloat = 26
+        let innerW = w - pad * 2
 
-        // Row 1: Codec | Flip | Torch | Rotate
-        let codecW: CGFloat = 52
-        let rotateW: CGFloat = 38
-        let remainingW = w - pad * 2 - gap * 3 - codecW - rotateW
-        let iconW = max(28, floor(remainingW / 2))
+        // Row 1: Transfer Mode (menu) | Resolution (720p/1080p)
+        let resW: CGFloat = 62
+        let modeW = innerW - gap - resW
+        modeButton.frame = CGRect(x: pad, y: pad, width: modeW, height: rowH)
+        resolutionButton.frame = CGRect(x: pad + modeW + gap, y: pad, width: resW, height: rowH)
 
-        var x = pad
-        codecButton.frame = CGRect(x: x, y: pad, width: codecW, height: rowH)
-        x += codecW + gap
-        flipButton.frame = CGRect(x: x, y: pad, width: iconW, height: rowH)
-        x += iconW + gap
-        torchButton.frame = CGRect(x: x, y: pad, width: iconW, height: rowH)
-        x += iconW + gap
-        rotateButton.frame = CGRect(x: x, y: pad, width: w - pad - x, height: rowH)
-
-        // Row 2: Host:Port button + Stop button
+        // Row 2: Flip Camera | Horizontal Mirror | Torch | Rotate
         let row2Y = pad + rowH + gap
-        let stopW: CGFloat = 36
-        let endpointW = w - pad * 2 - gap - stopW
-        endpointButton.frame = CGRect(x: pad, y: row2Y, width: endpointW, height: rowH)
-        stopButton.frame = CGRect(x: pad + endpointW + gap, y: row2Y, width: stopW, height: rowH)
+        let btnW = floor((innerW - gap * 3) / 4)
+        var x = pad
+        flipButton.frame = CGRect(x: x, y: row2Y, width: btnW, height: rowH)
+        x += btnW + gap
+        mirrorButton.frame = CGRect(x: x, y: row2Y, width: btnW, height: rowH)
+        x += btnW + gap
+        torchButton.frame = CGRect(x: x, y: row2Y, width: btnW, height: rowH)
+        x += btnW + gap
+        rotateButton.frame = CGRect(x: x, y: row2Y, width: w - pad - x, height: rowH)
+
+        // Row 3: Host:Port button + Stop button
+        let row3Y = row2Y + rowH + gap
+        let stopW: CGFloat = 38
+        let endpointW = innerW - gap - stopW
+        endpointButton.frame = CGRect(x: pad, y: row3Y, width: endpointW, height: rowH)
+        stopButton.frame = CGRect(x: pad + endpointW + gap, y: row3Y, width: stopW, height: rowH)
     }
 
     // MARK: Gestures
@@ -589,6 +653,16 @@ private final class RemoteCameraPiPView: UIView {
         default:
             connection.videoOrientation = .portrait
         }
+        updatePreviewMirroring()
+    }
+
+    func updatePreviewMirroring() {
+        guard let connection = streamer.previewLayer.connection,
+              connection.isVideoMirroringSupported else {
+            return
+        }
+        connection.automaticallyAdjustsVideoMirroring = false
+        connection.isVideoMirrored = streamer.mirrorHorizontal
     }
 
     // MARK: Actions
@@ -611,12 +685,16 @@ private final class RemoteCameraPiPView: UIView {
         })
     }
 
-    @objc private func handleToggleCodec() {
-        streamer.toggleCodec()
+    @objc private func handleToggleResolution() {
+        streamer.toggleResolution()
     }
 
     @objc private func handleFlipCamera() {
         streamer.flipCamera()
+    }
+
+    @objc private func handleToggleMirror() {
+        streamer.toggleMirror()
     }
 
     @objc private func handleToggleTorch() {
@@ -646,13 +724,55 @@ private final class RemoteCameraPiPView: UIView {
             }
             .store(in: &cancellables)
 
-        streamer.$codec
+        streamer.$transferMode
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] codec in
-                self?.codecButton.setTitle(codec.displayName, for: .normal)
-                self?.codecButton.backgroundColor = (codec == .jpeg)
-                    ? UIColor.systemBlue.withAlphaComponent(0.65)
-                    : UIColor(white: 1.0, alpha: 0.14)
+            .sink { [weak self] mode in
+                guard let self = self else { return }
+                self.modeButton.setTitle("\(mode.shortLabel) ▾", for: .normal)
+                self.rebuildModeMenu(selected: mode)
+                switch mode {
+                case .h264AllIntra:
+                    self.modeButton.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.32)
+                case .h264HighBitrate:
+                    self.modeButton.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.38)
+                case .rawNV12:
+                    self.modeButton.backgroundColor = UIColor.systemPurple.withAlphaComponent(0.42)
+                case .jpeg:
+                    self.modeButton.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.38)
+                }
+            }
+            .store(in: &cancellables)
+
+        streamer.$resolution
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] res in
+                guard let self = self else { return }
+                self.resolutionButton.setTitle(res.shortLabel, for: .normal)
+                self.resolutionButton.backgroundColor = (res == .p1080)
+                    ? UIColor.systemTeal.withAlphaComponent(0.36)
+                    : UIColor(white: 1.0, alpha: 0.12)
+            }
+            .store(in: &cancellables)
+
+        streamer.$mirrorHorizontal
+            .combineLatest(streamer.$cameraPosition, streamer.$state)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isMirrored, _, _ in
+                guard let self = self else { return }
+                self.mirrorButton.setImage(self.mirrorButtonImage(isMirrored: isMirrored), for: .normal)
+                self.mirrorButton.tintColor = isMirrored ? .systemCyan : .white
+                self.mirrorButton.backgroundColor = isMirrored
+                    ? UIColor.systemCyan.withAlphaComponent(0.28)
+                    : UIColor(white: 1.0, alpha: 0.12)
+                self.mirrorButton.layer.borderWidth = isMirrored ? 1.0 : 0.0
+                self.mirrorButton.layer.borderColor = isMirrored
+                    ? UIColor.systemCyan.withAlphaComponent(0.75).cgColor
+                    : nil
+                self.updatePreviewMirroring()
+                // Re-apply shortly after camera input swap in case AVCaptureSession resets connection flags.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.updatePreviewMirroring()
+                }
             }
             .store(in: &cancellables)
 
@@ -712,6 +832,8 @@ private final class RemoteCameraPiPView: UIView {
             statusDot.backgroundColor = .systemGreen
             if isCollapsed {
                 statusLabel.text = String(format: "CAM %.0ffps", fps)
+            } else if kbps >= 1000 {
+                statusLabel.text = String(format: "LIVE · %.0ffps · %.1fMb/s", fps, kbps / 1000.0)
             } else {
                 statusLabel.text = String(format: "LIVE · %.0ffps · %.0fkb/s", fps, kbps)
             }

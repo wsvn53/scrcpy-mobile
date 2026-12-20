@@ -62,6 +62,15 @@ struct RemoteCameraProtocolTests {
                 payloadLength: RemoteCameraHeader.maxPayloadLength
             ),
             try RemoteCameraHeader(
+                codec: .rawNV12,
+                flags: [.keyframe, .mirrorHorizontal],
+                rotationQuarters: .deg0,
+                width: 1920,
+                height: 1080,
+                ptsMs: 12_345,
+                payloadLength: UInt32(RemoteCameraNV12Packer.expectedPayloadLength(width: 1920, height: 1080))
+            ),
+            try RemoteCameraHeader(
                 codec: .jpeg,
                 flags: [.keyframe],
                 rotationQuarters: .deg180,
@@ -152,7 +161,8 @@ struct RemoteCameraProtocolTests {
             _ = try RemoteCameraHeader.decode(Data(badRotation))
         }
 
-        // Payload length > 8_388_608
+        // Payload length > 16 MiB
+        #expect(RemoteCameraHeader.maxPayloadLength >= 16_777_216)
         var oversized = validBytes
         oversized[5] = RemoteCameraCodec.h264.rawValue
         let overLen: UInt32 = RemoteCameraHeader.maxPayloadLength + 1
@@ -259,5 +269,193 @@ struct RemoteCameraProtocolTests {
         #expect(throws: RemoteCameraProtocolError.malformedAVCCData) {
             _ = try RemoteCameraH264Converter.convertAVCCDataToAnnexB(truncated, lengthSize: 4)
         }
+    }
+
+    // MARK: - RAW NV12 (0x03) Tight Stride Packing
+
+    @Test func rawNV12_stripsRowStridePaddingExactly() throws {
+        let width = 6
+        let height = 4
+        let yStride = 16 // 10 bytes of trailing padding per Y row
+        let uvStride = 16 // 10 bytes of trailing padding per UV row
+        let sentinel: UInt8 = 0xEE
+
+        var yPlane = Data(repeating: sentinel, count: height * yStride)
+        var expectedY = Data()
+        for row in 0..<height {
+            for col in 0..<width {
+                let val = UInt8(row * 16 + col + 1)
+                yPlane[row * yStride + col] = val
+                expectedY.append(val)
+            }
+        }
+
+        let uvHeight = height / 2
+        var uvPlane = Data(repeating: sentinel, count: uvHeight * uvStride)
+        var expectedUV = Data()
+        for row in 0..<uvHeight {
+            for col in 0..<width {
+                let val = UInt8(0x80 + row * 16 + col)
+                uvPlane[row * uvStride + col] = val
+                expectedUV.append(val)
+            }
+        }
+
+        let packed = RemoteCameraNV12Packer.packNV12(
+            yPlane: yPlane,
+            yBytesPerRow: yStride,
+            uvPlane: uvPlane,
+            uvBytesPerRow: uvStride,
+            width: width,
+            height: height
+        )
+
+        let expectedLen = width * height * 3 / 2
+        #expect(expectedLen == 36)
+        #expect(packed?.count == expectedLen)
+
+        var expectedFull = Data()
+        expectedFull.append(expectedY)
+        expectedFull.append(expectedUV)
+        #expect(packed == expectedFull)
+        #expect(packed?.contains(sentinel) == false)
+
+        // Wrap in SCAM v1 packet with codec 0x03 + mirror flag
+        let packet = try RemoteCameraHeader.makePacket(
+            codec: .rawNV12,
+            flags: [.keyframe, .mirrorHorizontal],
+            rotationQuarters: .deg0,
+            width: UInt16(width),
+            height: UInt16(height),
+            ptsMs: 555,
+            payload: try #require(packed)
+        )
+        let header = try RemoteCameraHeader.decode(packet)
+        #expect(header.codec == .rawNV12)
+        #expect(header.codec.rawValue == 0x03)
+        #expect(header.flags.contains(.mirrorHorizontal))
+        #expect(header.payloadLength == UInt32(expectedLen))
+    }
+
+    @Test func rawNV12_rejectsOddDimensionsAndInvalidStrides() {
+        let dummy = Data(repeating: 0x10, count: 128)
+        #expect(RemoteCameraNV12Packer.packNV12(yPlane: dummy, yBytesPerRow: 16, uvPlane: dummy, uvBytesPerRow: 16, width: 5, height: 4) == nil)
+        #expect(RemoteCameraNV12Packer.packNV12(yPlane: dummy, yBytesPerRow: 16, uvPlane: dummy, uvBytesPerRow: 16, width: 4, height: 3) == nil)
+        #expect(RemoteCameraNV12Packer.packNV12(yPlane: dummy, yBytesPerRow: 2, uvPlane: dummy, uvBytesPerRow: 4, width: 4, height: 4) == nil)
+        #expect(RemoteCameraNV12Packer.expectedPayloadLength(width: 1280, height: 720) == 1_382_400)
+        #expect(RemoteCameraNV12Packer.expectedPayloadLength(width: 1920, height: 1080) == 3_110_400)
+    }
+
+    // MARK: - Transfer Modes & Resolution Metadata
+
+    @Test func transferModes_propertiesAndBitrates() {
+        #expect(RemoteCameraTransferMode.h264AllIntra.wireCodec == .h264)
+        #expect(RemoteCameraTransferMode.h264AllIntra.isAllIndependentFrames == true)
+        #expect(RemoteCameraTransferMode.h264AllIntra.targetBitrateBps(for: .p720) == 20_000_000)
+
+        #expect(RemoteCameraTransferMode.h264HighBitrate.wireCodec == .h264)
+        #expect(RemoteCameraTransferMode.h264HighBitrate.isAllIndependentFrames == false)
+        #expect(RemoteCameraTransferMode.h264HighBitrate.targetBitrateBps(for: .p720) == 12_000_000)
+        #expect(RemoteCameraTransferMode.h264HighBitrate.targetBitrateBps(for: .p1080) == 16_000_000)
+
+        #expect(RemoteCameraTransferMode.rawNV12.wireCodec == .rawNV12)
+        #expect(RemoteCameraTransferMode.rawNV12.isAllIndependentFrames == true)
+
+        #expect(RemoteCameraTransferMode.jpeg.wireCodec == .jpeg)
+        #expect(RemoteCameraTransferMode.jpeg.isAllIndependentFrames == true)
+    }
+
+    // MARK: - Reference-Safe Send Backpressure State Machine
+
+    @Test func backpressureQueue_independentFramesOverwriteSafely() {
+        var q = RemoteCameraBackpressureQueue(maxInterFrameQueueDepth: 2)
+        let f1 = RemoteCameraQueuedPacket(data: Data([1]), isKeyframe: true, isIndependentFrame: true)
+        let f2 = RemoteCameraQueuedPacket(data: Data([2]), isKeyframe: true, isIndependentFrame: true)
+        let f3 = RemoteCameraQueuedPacket(data: Data([3]), isKeyframe: true, isIndependentFrame: true)
+
+        let r1 = q.enqueueVideo(f1)
+        #expect(r1.packetToSendImmediately == f1)
+        #expect(r1.requestImmediateKeyframe == false)
+
+        let r2 = q.enqueueVideo(f2)
+        #expect(r2.packetToSendImmediately == nil)
+        #expect(q.awaitingKeyframe == false)
+
+        // Overwrites f2 with f3 (drop-oldest) without triggering keyframe wait
+        let r3 = q.enqueueVideo(f3)
+        #expect(r3.packetToSendImmediately == nil)
+        #expect(r3.requestImmediateKeyframe == false)
+        #expect(q.awaitingKeyframe == false)
+
+        let next = q.onSendCompleted()
+        #expect(next == f3)
+        #expect(q.onSendCompleted() == nil)
+        #expect(q.isSending == false)
+    }
+
+    @Test func backpressureQueue_interFrameCongestionForcesIDRAndBlocksBrokenPFrames() {
+        var q = RemoteCameraBackpressureQueue(maxInterFrameQueueDepth: 1)
+        let i0 = RemoteCameraQueuedPacket(data: Data([0x10]), isKeyframe: true, isIndependentFrame: false)
+        let p1 = RemoteCameraQueuedPacket(data: Data([0x11]), isKeyframe: false, isIndependentFrame: false)
+        let p2 = RemoteCameraQueuedPacket(data: Data([0x12]), isKeyframe: false, isIndependentFrame: false)
+        let p3 = RemoteCameraQueuedPacket(data: Data([0x13]), isKeyframe: false, isIndependentFrame: false)
+        let i1 = RemoteCameraQueuedPacket(data: Data([0x20]), isKeyframe: true, isIndependentFrame: false)
+        let p4 = RemoteCameraQueuedPacket(data: Data([0x21]), isKeyframe: false, isIndependentFrame: false)
+
+        // Start sending I0 immediately
+        #expect(q.enqueueVideo(i0).packetToSendImmediately == i0)
+        // P1 queues cleanly (depth 1, no drop)
+        let rp1 = q.enqueueVideo(p1)
+        #expect(rp1.packetToSendImmediately == nil)
+        #expect(rp1.droppedNonKeyframe == false)
+        #expect(rp1.requestImmediateKeyframe == false)
+
+        // P2 hits congestion -> drops queued P1 & incoming P2, enters awaitingKeyframe, requests immediate IDR
+        let rp2 = q.enqueueVideo(p2)
+        #expect(rp2.packetToSendImmediately == nil)
+        #expect(rp2.droppedNonKeyframe == true)
+        #expect(rp2.requestImmediateKeyframe == true)
+        #expect(q.awaitingKeyframe == true)
+        #expect(q.pendingCount == 0)
+
+        // I0 completes sending -> queue is empty, still awaiting IDR
+        #expect(q.onSendCompleted() == nil)
+        #expect(q.isSending == false)
+        #expect(q.awaitingKeyframe == true)
+
+        // Subsequent P3 MUST be dropped silently while awaiting IDR
+        let rp3 = q.enqueueVideo(p3)
+        #expect(rp3.packetToSendImmediately == nil)
+        #expect(rp3.droppedNonKeyframe == true)
+        #expect(q.awaitingKeyframe == true)
+
+        // Fresh IDR I1 arrives -> clears awaitingKeyframe and sends immediately
+        let ri1 = q.enqueueVideo(i1)
+        #expect(ri1.packetToSendImmediately == i1)
+        #expect(ri1.droppedNonKeyframe == false)
+        #expect(q.awaitingKeyframe == false)
+
+        // Subsequent P4 queues normally on the clean GOP
+        let rp4 = q.enqueueVideo(p4)
+        #expect(rp4.packetToSendImmediately == nil)
+        #expect(rp4.droppedNonKeyframe == false)
+        #expect(q.onSendCompleted() == p4)
+    }
+
+    @Test func backpressureQueue_encoderDropForcesKeyframeRecovery() {
+        var q = RemoteCameraBackpressureQueue(maxInterFrameQueueDepth: 2)
+        let p1 = RemoteCameraQueuedPacket(data: Data([1]), isKeyframe: false, isIndependentFrame: false)
+        let i1 = RemoteCameraQueuedPacket(data: Data([2]), isKeyframe: true, isIndependentFrame: false)
+
+        #expect(q.noteEncoderDroppedFrame(isIndependentMode: true) == false)
+        #expect(q.awaitingKeyframe == false)
+
+        #expect(q.noteEncoderDroppedFrame(isIndependentMode: false) == true)
+        #expect(q.awaitingKeyframe == true)
+
+        // P-frame rejected until IDR arrives
+        #expect(q.enqueueVideo(p1).droppedNonKeyframe == true)
+        #expect(q.enqueueVideo(i1).packetToSendImmediately == i1)
+        #expect(q.awaitingKeyframe == false)
     }
 }

@@ -7,28 +7,145 @@
 
 import Foundation
 import CoreMedia
+import CoreVideo
 
 // MARK: - Protocol Types
 
-public enum RemoteCameraCodec: UInt8, Codable, CaseIterable, Equatable {
+public enum RemoteCameraCodec: UInt8, Codable, CaseIterable, Equatable, Sendable {
     case h264 = 0x01
     case jpeg = 0x02
+    case rawNV12 = 0x03
     case heartbeat = 0x7F
 
     public var displayName: String {
         switch self {
         case .h264: return "H.264"
         case .jpeg: return "JPEG"
+        case .rawNV12: return "RAW NV12"
         case .heartbeat: return "Heartbeat"
         }
     }
 
     public static var selectableVideoCodecs: [RemoteCameraCodec] {
-        [.h264, .jpeg]
+        [.h264, .rawNV12, .jpeg]
     }
 }
 
-public struct RemoteCameraFlags: OptionSet, Equatable, Hashable {
+public enum RemoteCameraResolution: String, Codable, CaseIterable, Equatable, Sendable {
+    case p720 = "720p"
+    case p1080 = "1080p"
+
+    public var displayName: String {
+        switch self {
+        case .p720: return "720p (1280×720)"
+        case .p1080: return "1080p (1920×1080)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .p720: return "720p"
+        case .p1080: return "1080p"
+        }
+    }
+
+    public var width: Int32 {
+        switch self {
+        case .p720: return 1280
+        case .p1080: return 1920
+        }
+    }
+
+    public var height: Int32 {
+        switch self {
+        case .p720: return 720
+        case .p1080: return 1080
+        }
+    }
+
+    public func toggled() -> RemoteCameraResolution {
+        switch self {
+        case .p720: return .p1080
+        case .p1080: return .p720
+        }
+    }
+}
+
+public enum RemoteCameraTransferMode: String, Codable, CaseIterable, Equatable, Sendable {
+    /// Default: H.264 All-Intra (~20 Mbps @ 720p, ~28 Mbps @ 1080p), every frame is an IDR keyframe.
+    case h264AllIntra = "h264_all_intra"
+    /// High-bitrate low-latency H.264 (12-16 Mbps, short 15-frame GOP, no B-frames).
+    case h264HighBitrate = "h264_high_bitrate"
+    /// Uncompressed tightly-packed RAW NV12 (SCAM codec 0x03).
+    case rawNV12 = "raw_nv12"
+    /// Legacy JPEG fallback (SCAM codec 0x02).
+    case jpeg = "jpeg"
+
+    public static var primaryModes: [RemoteCameraTransferMode] {
+        [.h264AllIntra, .h264HighBitrate, .rawNV12]
+    }
+
+    public var wireCodec: RemoteCameraCodec {
+        switch self {
+        case .h264AllIntra, .h264HighBitrate: return .h264
+        case .rawNV12: return .rawNV12
+        case .jpeg: return .jpeg
+        }
+    }
+
+    /// True when every transmitted frame is self-contained with no inter-frame reference chain.
+    public var isAllIndependentFrames: Bool {
+        switch self {
+        case .h264AllIntra, .rawNV12, .jpeg: return true
+        case .h264HighBitrate: return false
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .h264AllIntra: return "H.264 All-Intra (~20 Mbps)"
+        case .h264HighBitrate: return "H.264 HD Low-Latency (12–16 Mbps)"
+        case .rawNV12: return "RAW NV12 (Uncompressed)"
+        case .jpeg: return "JPEG (Legacy)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .h264AllIntra: return "I-264"
+        case .h264HighBitrate: return "H264"
+        case .rawNV12: return "NV12"
+        case .jpeg: return "JPEG"
+        }
+    }
+
+    public var detailDescription: String {
+        switch self {
+        case .h264AllIntra:
+            return "Every frame is an IDR keyframe (~20 Mbps). Visually near-lossless with zero P-frame drag."
+        case .h264HighBitrate:
+            return "High-bitrate H.264 (12–16 Mbps, 15-frame GOP, no B-frames) with clean IDR recovery."
+        case .rawNV12:
+            return "Uncompressed tightly-packed NV12 (codec 0x03). Zero encoding artifacts on fast LAN."
+        case .jpeg:
+            return "Legacy ~15 fps JPEG fallback for maximum compatibility."
+        }
+    }
+
+    /// Recommended H.264 target bitrate in bits per second, scaled for resolution.
+    public func targetBitrateBps(for resolution: RemoteCameraResolution) -> Int? {
+        switch self {
+        case .h264AllIntra:
+            return (resolution == .p1080) ? 28_000_000 : 20_000_000
+        case .h264HighBitrate:
+            return (resolution == .p1080) ? 16_000_000 : 12_000_000
+        case .rawNV12, .jpeg:
+            return nil
+        }
+    }
+}
+
+public struct RemoteCameraFlags: OptionSet, Equatable, Hashable, Sendable {
     public let rawValue: UInt8
 
     public init(rawValue: UInt8) {
@@ -40,7 +157,7 @@ public struct RemoteCameraFlags: OptionSet, Equatable, Hashable {
     public static let mirrorHorizontal = RemoteCameraFlags(rawValue: 1 << 2) // 0x04
 }
 
-public enum RemoteCameraRotation: UInt8, Codable, CaseIterable, Equatable {
+public enum RemoteCameraRotation: UInt8, Codable, CaseIterable, Equatable, Sendable {
     case deg0 = 0
     case deg90 = 1
     case deg180 = 2
@@ -59,7 +176,7 @@ public enum RemoteCameraRotation: UInt8, Codable, CaseIterable, Equatable {
     }
 }
 
-public enum RemoteCameraProtocolError: Error, Equatable, LocalizedError {
+public enum RemoteCameraProtocolError: Error, Equatable, LocalizedError, Sendable {
     case truncatedHeader(actual: Int)
     case invalidMagic([UInt8])
     case unsupportedVersion(UInt8)
@@ -96,11 +213,11 @@ public enum RemoteCameraProtocolError: Error, Equatable, LocalizedError {
 
 // MARK: - SCAM v1 Header
 
-public struct RemoteCameraHeader: Equatable {
+public struct RemoteCameraHeader: Equatable, Sendable {
     public static let magic: [UInt8] = [0x53, 0x43, 0x41, 0x4D] // "SCAM"
     public static let currentVersion: UInt8 = 0x01
     public static let byteCount: Int = 20
-    public static let maxPayloadLength: UInt32 = 8_388_608 // 8 MiB
+    public static let maxPayloadLength: UInt32 = 16_777_216 // 16 MiB (supports 1080p/4K RAW NV12)
     public static let defaultPort: UInt16 = 19527
 
     public let version: UInt8
@@ -279,7 +396,7 @@ public struct RemoteCameraHeader: Equatable {
 
 // MARK: - H.264 AVCC to Annex-B Converter
 
-public struct RemoteCameraAnnexBFrame: Equatable {
+public struct RemoteCameraAnnexBFrame: Equatable, Sendable {
     public let data: Data
     public let isKeyframe: Bool
     public let width: UInt16
@@ -485,5 +602,309 @@ public enum RemoteCameraH264Converter {
             width: width,
             height: height
         )
+    }
+}
+
+// MARK: - RAW NV12 Tight Packer (SCAM codec 0x03)
+
+public enum RemoteCameraNV12Packer {
+    /// Exact payload byte count for tightly packed NV12: `W * H` (Y) + `W * (H / 2)` (interleaved UV).
+    public static func expectedPayloadLength(width: Int, height: Int) -> Int {
+        guard width > 0, height > 0, width % 2 == 0, height % 2 == 0 else { return 0 }
+        return (width * height * 3) / 2
+    }
+
+    /// Strips per-row stride padding from Y and interleaved UV planes to produce an exact `W * H * 3 / 2` NV12 buffer.
+    public static func packNV12(
+        yBase: UnsafePointer<UInt8>,
+        yBytesPerRow: Int,
+        uvBase: UnsafePointer<UInt8>,
+        uvBytesPerRow: Int,
+        width: Int,
+        height: Int
+    ) -> Data? {
+        guard width > 0, height > 0, width % 2 == 0, height % 2 == 0 else { return nil }
+        guard yBytesPerRow >= width, uvBytesPerRow >= width else { return nil }
+
+        let yPlaneSize = width * height
+        let uvHeight = height / 2
+        let uvPlaneSize = width * uvHeight
+        let totalSize = yPlaneSize + uvPlaneSize
+
+        var output = Data(count: totalSize)
+        output.withUnsafeMutableBytes { dstBuffer in
+            guard let dstBase = dstBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+
+            // Copy Y plane (height rows, width bytes per row)
+            if yBytesPerRow == width {
+                memcpy(dstBase, yBase, yPlaneSize)
+            } else {
+                for row in 0..<height {
+                    memcpy(dstBase + row * width, yBase + row * yBytesPerRow, width)
+                }
+            }
+
+            // Copy interleaved UV (CbCr) plane (height / 2 rows, width bytes per row)
+            let dstUV = dstBase + yPlaneSize
+            if uvBytesPerRow == width {
+                memcpy(dstUV, uvBase, uvPlaneSize)
+            } else {
+                for row in 0..<uvHeight {
+                    memcpy(dstUV + row * width, uvBase + row * uvBytesPerRow, width)
+                }
+            }
+        }
+
+        return output
+    }
+
+    /// Convenience wrapper accepting `Data` planes (primarily for unit testing stride stripping).
+    public static func packNV12(
+        yPlane: Data,
+        yBytesPerRow: Int,
+        uvPlane: Data,
+        uvBytesPerRow: Int,
+        width: Int,
+        height: Int
+    ) -> Data? {
+        guard width > 0, height > 0, width % 2 == 0, height % 2 == 0 else { return nil }
+        let uvHeight = height / 2
+        guard yBytesPerRow >= width, uvBytesPerRow >= width else { return nil }
+        let minYBytes = (height - 1) * yBytesPerRow + width
+        let minUVBytes = (uvHeight - 1) * uvBytesPerRow + width
+        guard yPlane.count >= minYBytes, uvPlane.count >= minUVBytes else { return nil }
+
+        return yPlane.withUnsafeBytes { yRaw in
+            uvPlane.withUnsafeBytes { uvRaw in
+                guard let yPtr = yRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let uvPtr = uvRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return nil
+                }
+                return packNV12(
+                    yBase: yPtr,
+                    yBytesPerRow: yBytesPerRow,
+                    uvBase: uvPtr,
+                    uvBytesPerRow: uvBytesPerRow,
+                    width: width,
+                    height: height
+                )
+            }
+        }
+    }
+
+    /// Locks a bi-planar NV12 `CVPixelBuffer` and strips row-end stride padding to produce a tight SCAM `0x03` payload.
+    public static func extractTightNV12(from pixelBuffer: CVPixelBuffer) -> (data: Data, width: UInt16, height: UInt16)? {
+        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        guard format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+              format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
+            return nil
+        }
+        guard CVPixelBufferIsPlanar(pixelBuffer), CVPixelBufferGetPlaneCount(pixelBuffer) >= 2 else {
+            return nil
+        }
+
+        let rawWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let rawHeight = CVPixelBufferGetHeight(pixelBuffer)
+        let width = rawWidth & ~1
+        let height = rawHeight & ~1
+        guard width > 0, height > 0, width <= Int(UInt16.max), height <= Int(UInt16.max) else {
+            return nil
+        }
+
+        let lockStatus = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard lockStatus == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let yRaw = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
+              let uvRaw = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) else {
+            return nil
+        }
+
+        let yBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        let uvBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+
+        guard let packed = packNV12(
+            yBase: yRaw.assumingMemoryBound(to: UInt8.self),
+            yBytesPerRow: yBytesPerRow,
+            uvBase: uvRaw.assumingMemoryBound(to: UInt8.self),
+            uvBytesPerRow: uvBytesPerRow,
+            width: width,
+            height: height
+        ) else {
+            return nil
+        }
+
+        return (packed, UInt16(width), UInt16(height))
+    }
+}
+
+// MARK: - Reference-Safe Send Backpressure State Machine
+
+public struct RemoteCameraQueuedPacket: Equatable, Sendable {
+    public let data: Data
+    public let isKeyframe: Bool
+    public let isIndependentFrame: Bool
+    public let isHeartbeat: Bool
+
+    public init(data: Data, isKeyframe: Bool, isIndependentFrame: Bool, isHeartbeat: Bool = false) {
+        self.data = data
+        self.isKeyframe = isKeyframe
+        self.isIndependentFrame = isIndependentFrame
+        self.isHeartbeat = isHeartbeat
+    }
+}
+
+public struct RemoteCameraEnqueueResult: Equatable, Sendable {
+    public let packetToSendImmediately: RemoteCameraQueuedPacket?
+    public let requestImmediateKeyframe: Bool
+    public let droppedNonKeyframe: Bool
+
+    public init(
+        packetToSendImmediately: RemoteCameraQueuedPacket?,
+        requestImmediateKeyframe: Bool,
+        droppedNonKeyframe: Bool
+    ) {
+        self.packetToSendImmediately = packetToSendImmediately
+        self.requestImmediateKeyframe = requestImmediateKeyframe
+        self.droppedNonKeyframe = droppedNonKeyframe
+    }
+}
+
+/// Manages TCP send backpressure while strictly preserving H.264 P-frame reference chains:
+/// - Independent frames (All-Intra H.264, RAW NV12, JPEG): drop-oldest overwrite for minimum latency.
+/// - Inter-frame streams (P-frame H.264): never silently drop a single P-frame and send subsequent P-frames.
+///   On congestion, drops queued/incoming P-frames, sets `awaitingKeyframe = true`, and requests an immediate IDR.
+public struct RemoteCameraBackpressureQueue: Sendable {
+    public let maxInterFrameQueueDepth: Int
+    public private(set) var isSending: Bool = false
+    public private(set) var awaitingKeyframe: Bool = false
+    private var queue: [RemoteCameraQueuedPacket] = []
+
+    public init(maxInterFrameQueueDepth: Int = 2) {
+        self.maxInterFrameQueueDepth = max(1, maxInterFrameQueueDepth)
+    }
+
+    public var pendingCount: Int {
+        queue.count
+    }
+
+    public mutating func reset(awaitingKeyframe: Bool) {
+        isSending = false
+        self.awaitingKeyframe = awaitingKeyframe
+        queue.removeAll(keepingCapacity: true)
+    }
+
+    public mutating func clearPending(awaitingKeyframe: Bool) {
+        self.awaitingKeyframe = awaitingKeyframe
+        queue.removeAll(keepingCapacity: true)
+    }
+
+    /// Called when the encoder drops a frame before it reaches the network queue.
+    /// Returns `true` if the caller should force an immediate IDR keyframe.
+    @discardableResult
+    public mutating func noteEncoderDroppedFrame(isIndependentMode: Bool) -> Bool {
+        guard !isIndependentMode else { return false }
+        awaitingKeyframe = true
+        queue.removeAll(keepingCapacity: true)
+        return true
+    }
+
+    public mutating func enqueueVideo(_ packet: RemoteCameraQueuedPacket) -> RemoteCameraEnqueueResult {
+        if packet.isIndependentFrame {
+            awaitingKeyframe = false
+            if !isSending {
+                isSending = true
+                return RemoteCameraEnqueueResult(
+                    packetToSendImmediately: packet,
+                    requestImmediateKeyframe: false,
+                    droppedNonKeyframe: false
+                )
+            }
+            // Drop-oldest: safe because every frame is self-contained.
+            queue = [packet]
+            return RemoteCameraEnqueueResult(
+                packetToSendImmediately: nil,
+                requestImmediateKeyframe: false,
+                droppedNonKeyframe: false
+            )
+        }
+
+        // Inter-frame (P-frame) mode: enforce strict GOP continuity.
+        if awaitingKeyframe {
+            guard packet.isKeyframe else {
+                return RemoteCameraEnqueueResult(
+                    packetToSendImmediately: nil,
+                    requestImmediateKeyframe: false,
+                    droppedNonKeyframe: true
+                )
+            }
+            awaitingKeyframe = false
+            if !isSending {
+                isSending = true
+                return RemoteCameraEnqueueResult(
+                    packetToSendImmediately: packet,
+                    requestImmediateKeyframe: false,
+                    droppedNonKeyframe: false
+                )
+            }
+            queue = [packet]
+            return RemoteCameraEnqueueResult(
+                packetToSendImmediately: nil,
+                requestImmediateKeyframe: false,
+                droppedNonKeyframe: false
+            )
+        }
+
+        if !isSending {
+            isSending = true
+            return RemoteCameraEnqueueResult(
+                packetToSendImmediately: packet,
+                requestImmediateKeyframe: false,
+                droppedNonKeyframe: false
+            )
+        }
+
+        if packet.isKeyframe {
+            // A fresh IDR supersedes any queued stale frames cleanly without breaking reference state.
+            queue = [packet]
+            return RemoteCameraEnqueueResult(
+                packetToSendImmediately: nil,
+                requestImmediateKeyframe: false,
+                droppedNonKeyframe: false
+            )
+        }
+
+        if queue.count < maxInterFrameQueueDepth {
+            queue.append(packet)
+            return RemoteCameraEnqueueResult(
+                packetToSendImmediately: nil,
+                requestImmediateKeyframe: false,
+                droppedNonKeyframe: false
+            )
+        }
+
+        // Congestion while trying to enqueue a non-keyframe: drop the rest of the GOP and force an IDR immediately.
+        queue.removeAll(keepingCapacity: true)
+        awaitingKeyframe = true
+        return RemoteCameraEnqueueResult(
+            packetToSendImmediately: nil,
+            requestImmediateKeyframe: true,
+            droppedNonKeyframe: true
+        )
+    }
+
+    public mutating func enqueueHeartbeat(_ packet: RemoteCameraQueuedPacket) -> RemoteCameraQueuedPacket? {
+        guard !isSending, queue.isEmpty else { return nil }
+        isSending = true
+        return packet
+    }
+
+    public mutating func onSendCompleted() -> RemoteCameraQueuedPacket? {
+        if !queue.isEmpty {
+            isSending = true
+            return queue.removeFirst()
+        }
+        isSending = false
+        return nil
     }
 }

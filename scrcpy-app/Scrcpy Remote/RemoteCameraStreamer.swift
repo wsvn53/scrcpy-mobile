@@ -43,6 +43,8 @@ public enum RemoteCameraStreamState: Equatable {
 public enum RemoteCameraSettings {
     public static let portKey = "settings.remote_camera.port"
     public static let codecKey = "settings.remote_camera.codec"
+    public static let transferModeKey = "settings.remote_camera.transfer_mode"
+    public static let resolutionKey = "settings.remote_camera.resolution"
     public static let rotationKey = "settings.remote_camera.rotation"
     public static let mirrorFrontKey = "settings.remote_camera.mirror_front"
 
@@ -59,18 +61,55 @@ public enum RemoteCameraSettings {
         }
     }
 
-    public static var preferredCodec: RemoteCameraCodec {
+    public static var transferMode: RemoteCameraTransferMode {
         get {
-            let raw = UserDefaults.standard.integer(forKey: codecKey)
-            if let codec = RemoteCameraCodec(rawValue: UInt8(clamping: raw)),
-               codec == .h264 || codec == .jpeg {
-                return codec
+            if let raw = UserDefaults.standard.string(forKey: transferModeKey),
+               let mode = RemoteCameraTransferMode(rawValue: raw) {
+                return mode
             }
-            return .h264
+            // Migrate legacy JPEG selection if present; otherwise default to H.264 All-Intra (~20 Mbps).
+            let legacyCodecRaw = UserDefaults.standard.integer(forKey: codecKey)
+            if legacyCodecRaw == Int(RemoteCameraCodec.jpeg.rawValue) {
+                return .jpeg
+            }
+            return .h264AllIntra
         }
         set {
-            guard newValue == .h264 || newValue == .jpeg else { return }
-            UserDefaults.standard.set(Int(newValue.rawValue), forKey: codecKey)
+            UserDefaults.standard.set(newValue.rawValue, forKey: transferModeKey)
+            UserDefaults.standard.set(Int(newValue.wireCodec.rawValue), forKey: codecKey)
+        }
+    }
+
+    public static var preferredResolution: RemoteCameraResolution {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: resolutionKey),
+               let res = RemoteCameraResolution(rawValue: raw) {
+                return res
+            }
+            return .p720
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: resolutionKey)
+        }
+    }
+
+    public static var preferredCodec: RemoteCameraCodec {
+        get {
+            transferMode.wireCodec
+        }
+        set {
+            switch newValue {
+            case .h264:
+                if transferMode != .h264AllIntra && transferMode != .h264HighBitrate {
+                    transferMode = .h264AllIntra
+                }
+            case .rawNV12:
+                transferMode = .rawNV12
+            case .jpeg:
+                transferMode = .jpeg
+            case .heartbeat:
+                break
+            }
         }
     }
 
@@ -103,7 +142,9 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     // MARK: Published UI State (always mutated on main thread)
 
     @Published public private(set) var state: RemoteCameraStreamState = .disconnected
-    @Published public private(set) var codec: RemoteCameraCodec = RemoteCameraSettings.preferredCodec
+    @Published public private(set) var transferMode: RemoteCameraTransferMode = RemoteCameraSettings.transferMode
+    @Published public private(set) var resolution: RemoteCameraResolution = RemoteCameraSettings.preferredResolution
+    @Published public private(set) var codec: RemoteCameraCodec = RemoteCameraSettings.transferMode.wireCodec
     @Published public private(set) var cameraPosition: AVCaptureDevice.Position = .back
     @Published public private(set) var isTorchOn: Bool = false
     @Published public private(set) var isTorchAvailable: Bool = false
@@ -133,16 +174,21 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     private var isCaptureConfigured = false
     private var isCaptureActive = false
     private var activePosition: AVCaptureDevice.Position = .back
+    private var activeResolution: RemoteCameraResolution = RemoteCameraSettings.preferredResolution
+    private var frontMirrorEnabled: Bool = RemoteCameraSettings.mirrorFrontCamera
+    private var backMirrorEnabled: Bool = false
     private var subjectAreaObserver: NSObjectProtocol?
 
     // MARK: Encoding State (encodeQueue only)
 
-    private var activeCodec: RemoteCameraCodec = RemoteCameraSettings.preferredCodec
+    private var activeTransferMode: RemoteCameraTransferMode = RemoteCameraSettings.transferMode
+    private var activeCodec: RemoteCameraCodec = RemoteCameraSettings.transferMode.wireCodec
     private var activeRotation: RemoteCameraRotation = RemoteCameraSettings.defaultRotation
     private var activeMirror: Bool = false
     private var compressionSession: VTCompressionSession?
     private var encodedWidth: Int32 = 0
     private var encodedHeight: Int32 = 0
+    private var encodedTransferMode: RemoteCameraTransferMode?
     private var forceNextKeyframe: Bool = true
     private var lastJPEGTimeNs: UInt64 = 0
     private let jpegMinIntervalNs: UInt64 = 66_666_667 // ~15 fps
@@ -153,17 +199,11 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
 
     // MARK: Network State (networkQueue only)
 
-    private struct PendingPacket {
-        let data: Data
-        let isKeyframe: Bool
-        let isHeartbeat: Bool
-    }
-
     private var connection: NWConnection?
     private var isStreamingDesired = false
     private var isConnectionReady = false
-    private var isSending = false
-    private var pendingPacket: PendingPacket?
+    private var backpressureQueue = RemoteCameraBackpressureQueue(maxInterFrameQueueDepth: 2)
+    private var networkTransferMode: RemoteCameraTransferMode = RemoteCameraSettings.transferMode
     private var networkHost: String = ""
     private var networkPort: UInt16 = RemoteCameraHeader.defaultPort
     private var reconnectAttempt: Int = 0
@@ -208,13 +248,17 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             return
         }
 
-        let initialCodec = RemoteCameraSettings.preferredCodec
+        let initialMode = RemoteCameraSettings.transferMode
+        let initialResolution = RemoteCameraSettings.preferredResolution
         let initialRotation = RemoteCameraSettings.defaultRotation
+        let initialFrontMirror = RemoteCameraSettings.mirrorFrontCamera
 
         publishOnMain {
             self.targetHost = trimmedHost
             self.targetPort = port
-            self.codec = initialCodec
+            self.transferMode = initialMode
+            self.resolution = initialResolution
+            self.codec = initialMode.wireCodec
             self.rotation = initialRotation
             self.lastError = nil
             self.state = .connecting
@@ -222,12 +266,27 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             self.currentBitrateKbps = 0
         }
 
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.activeResolution = initialResolution
+            self.frontMirrorEnabled = initialFrontMirror
+            self.backMirrorEnabled = false
+        }
+
         encodeQueue.async { [weak self] in
             guard let self = self else { return }
-            self.activeCodec = initialCodec
+            self.activeTransferMode = initialMode
+            self.activeCodec = initialMode.wireCodec
             self.activeRotation = initialRotation
+            self.destroyCompressionSession()
             self.forceNextKeyframe = true
             self.lastJPEGTimeNs = 0
+        }
+
+        networkQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.networkTransferMode = initialMode
+            self.backpressureQueue.clearPending(awaitingKeyframe: !initialMode.isAllIndependentFrames)
         }
 
         requestCameraAccessAndStart(host: trimmedHost, port: port)
@@ -292,27 +351,118 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         }
     }
 
-    /// Toggles between H.264 (`0x01`) and JPEG (`0x02`) live without dropping the TCP connection.
-    public func toggleCodec() {
-        let next: RemoteCameraCodec = (codec == .h264) ? .jpeg : .h264
-        setCodec(next)
+    /// Cycles among the 3 primary transfer modes live without dropping the TCP connection.
+    public func cycleTransferMode() {
+        let modes = RemoteCameraTransferMode.primaryModes
+        if let idx = modes.firstIndex(of: transferMode) {
+            let next = modes[(idx + 1) % modes.count]
+            setTransferMode(next)
+        } else {
+            setTransferMode(.h264AllIntra)
+        }
     }
 
-    public func setCodec(_ newCodec: RemoteCameraCodec) {
-        guard newCodec == .h264 || newCodec == .jpeg else { return }
-        RemoteCameraSettings.preferredCodec = newCodec
+    /// Switches transfer/encoding mode live without dropping the TCP connection.
+    public func setTransferMode(_ newMode: RemoteCameraTransferMode) {
+        RemoteCameraSettings.transferMode = newMode
         publishOnMain {
-            self.codec = newCodec
+            self.transferMode = newMode
+            self.codec = newMode.wireCodec
         }
         encodeQueue.async { [weak self] in
             guard let self = self else { return }
-            self.activeCodec = newCodec
-            if newCodec == .h264 {
-                self.forceNextKeyframe = true
-            } else {
+            let previousMode = self.activeTransferMode
+            self.activeTransferMode = newMode
+            self.activeCodec = newMode.wireCodec
+            if previousMode != newMode {
+                // Rebuild VideoToolbox session cleanly when encoder profile/GOP/mode changes.
                 self.destroyCompressionSession()
-                self.lastJPEGTimeNs = 0
             }
+            self.forceNextKeyframe = true
+            self.lastJPEGTimeNs = 0
+        }
+        networkQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.networkTransferMode = newMode
+            self.backpressureQueue.clearPending(awaitingKeyframe: !newMode.isAllIndependentFrames)
+        }
+    }
+
+    /// Legacy toggle kept for compatibility; cycles transfer mode.
+    public func toggleCodec() {
+        cycleTransferMode()
+    }
+
+    public func setCodec(_ newCodec: RemoteCameraCodec) {
+        switch newCodec {
+        case .h264:
+            setTransferMode(.h264AllIntra)
+        case .rawNV12:
+            setTransferMode(.rawNV12)
+        case .jpeg:
+            setTransferMode(.jpeg)
+        case .heartbeat:
+            break
+        }
+    }
+
+    /// Toggles capture resolution between 720p and 1080p live.
+    public func toggleResolution() {
+        setResolution(resolution.toggled())
+    }
+
+    /// Reconfigures capture preset and encoder cleanly for the requested resolution.
+    public func setResolution(_ newResolution: RemoteCameraResolution) {
+        RemoteCameraSettings.preferredResolution = newResolution
+        publishOnMain {
+            self.resolution = newResolution
+        }
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.activeResolution = newResolution
+            if self.isCaptureConfigured {
+                self.applyCaptureResolutionLocked(newResolution)
+            }
+        }
+        encodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.destroyCompressionSession()
+            self.forceNextKeyframe = true
+            self.lastJPEGTimeNs = 0
+        }
+        networkQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.backpressureQueue.clearPending(awaitingKeyframe: !self.networkTransferMode.isAllIndependentFrames)
+        }
+    }
+
+    /// Toggles horizontal mirror flag (`FLAG_MIRROR_HORIZONTAL 0x04`) in real time for the active camera.
+    public func toggleMirror() {
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            let current = (self.activePosition == .front) ? self.frontMirrorEnabled : self.backMirrorEnabled
+            self.applyMirrorLocked(!current)
+        }
+    }
+
+    /// Explicitly sets horizontal mirror flag (`FLAG_MIRROR_HORIZONTAL 0x04`) for the active camera.
+    public func setMirrorHorizontal(_ enabled: Bool) {
+        captureQueue.async { [weak self] in
+            self?.applyMirrorLocked(enabled)
+        }
+    }
+
+    private func applyMirrorLocked(_ enabled: Bool) {
+        if activePosition == .front {
+            frontMirrorEnabled = enabled
+        } else {
+            backMirrorEnabled = enabled
+        }
+        encodeQueue.async { [weak self] in
+            self?.activeMirror = enabled
+        }
+        publishOnMain {
+            self.mirrorHorizontal = enabled
         }
     }
 
@@ -336,7 +486,9 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
                     self.activeVideoInput = newInput
                     self.activeVideoDevice = newDevice
                     self.activePosition = desiredPosition
+                    self.applySessionPresetLocked(for: self.activeResolution)
                     self.configureCameraContinuousAutoFocus(newDevice)
+                    self.configureCameraFrameRate(newDevice, targetFPS: 30)
                     self.installSubjectAreaObserver(for: newDevice)
                 } else if let existingInput = self.activeVideoInput,
                           self.captureSession.canAddInput(existingInput) {
@@ -344,7 +496,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
                 }
                 self.captureSession.commitConfiguration()
 
-                let mirror = (desiredPosition == .front) && RemoteCameraSettings.mirrorFrontCamera
+                let mirror = (desiredPosition == .front) ? self.frontMirrorEnabled : self.backMirrorEnabled
                 let torchAvailable = newDevice.hasTorch && newDevice.isTorchAvailable
 
                 self.encodeQueue.async { [weak self] in
@@ -458,12 +610,13 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             guard let self = self else { return }
             do {
                 try self.configureCaptureSessionIfNeeded()
+                self.applyCaptureResolutionLocked(self.activeResolution)
                 if !self.captureSession.isRunning {
                     self.captureSession.startRunning()
                 }
                 self.isCaptureActive = true
 
-                let mirror = (self.activePosition == .front) && RemoteCameraSettings.mirrorFrontCamera
+                let mirror = (self.activePosition == .front) ? self.frontMirrorEnabled : self.backMirrorEnabled
                 let torchAvailable = self.activeVideoDevice?.hasTorch == true && self.activeVideoDevice?.isTorchAvailable == true
 
                 self.encodeQueue.async { [weak self] in
@@ -503,11 +656,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
 
-        if captureSession.canSetSessionPreset(.hd1280x720) {
-            captureSession.sessionPreset = .hd1280x720
-        } else if captureSession.canSetSessionPreset(.high) {
-            captureSession.sessionPreset = .high
-        }
+        applySessionPresetLocked(for: activeResolution)
 
         guard let device = Self.cameraDevice(for: activePosition) ?? AVCaptureDevice.default(for: .video) else {
             throw NSError(domain: "RemoteCamera", code: -1, userInfo: [NSLocalizedDescriptionKey: "No camera device available"])
@@ -523,6 +672,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         activePosition = device.position
 
         configureCameraContinuousAutoFocus(device)
+        configureCameraFrameRate(device, targetFPS: 30)
         installSubjectAreaObserver(for: device)
 
         videoDataOutput.videoSettings = [
@@ -537,6 +687,49 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         captureSession.addOutput(videoDataOutput)
 
         isCaptureConfigured = true
+    }
+
+    private func applySessionPresetLocked(for resolution: RemoteCameraResolution) {
+        let desiredPreset: AVCaptureSession.Preset = (resolution == .p1080) ? .hd1920x1080 : .hd1280x720
+        if captureSession.canSetSessionPreset(desiredPreset) {
+            captureSession.sessionPreset = desiredPreset
+        } else if captureSession.canSetSessionPreset(.hd1280x720) {
+            captureSession.sessionPreset = .hd1280x720
+        } else if captureSession.canSetSessionPreset(.high) {
+            captureSession.sessionPreset = .high
+        }
+    }
+
+    private func applyCaptureResolutionLocked(_ resolution: RemoteCameraResolution) {
+        let desiredPreset: AVCaptureSession.Preset = (resolution == .p1080) ? .hd1920x1080 : .hd1280x720
+        if captureSession.sessionPreset == desiredPreset {
+            return
+        }
+        captureSession.beginConfiguration()
+        applySessionPresetLocked(for: resolution)
+        captureSession.commitConfiguration()
+        if let device = activeVideoDevice {
+            configureCameraContinuousAutoFocus(device)
+            configureCameraFrameRate(device, targetFPS: 30)
+        }
+    }
+
+    private func configureCameraFrameRate(_ device: AVCaptureDevice, targetFPS: Int32) {
+        let targetRate = Double(targetFPS)
+        let supportsTarget = device.activeFormat.videoSupportedFrameRateRanges.contains { range in
+            range.minFrameRate <= targetRate && targetRate <= range.maxFrameRate
+        }
+        guard supportsTarget else { return }
+
+        let frameDuration = CMTime(value: 1, timescale: targetFPS)
+        do {
+            try device.lockForConfiguration()
+            device.activeVideoMinFrameDuration = frameDuration
+            device.activeVideoMaxFrameDuration = frameDuration
+            device.unlockForConfiguration()
+        } catch {
+            // Non-fatal frame rate lock failure.
+        }
     }
 
     private static func cameraDevice(for position: AVCaptureDevice.Position) -> AVCaptureDevice? {
@@ -619,8 +812,11 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         return UInt32(truncatingIfNeeded: elapsedNs / 1_000_000)
     }
 
-    private func ensureCompressionSession(width: Int32, height: Int32) -> VTCompressionSession? {
-        if let existing = compressionSession, encodedWidth == width, encodedHeight == height {
+    private func ensureCompressionSession(width: Int32, height: Int32, mode: RemoteCameraTransferMode) -> VTCompressionSession? {
+        if let existing = compressionSession,
+           encodedWidth == width,
+           encodedHeight == height,
+           encodedTransferMode == mode {
             return existing
         }
 
@@ -649,24 +845,33 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 30))
 
-        let averageBitrate: Int = 2_000_000
+        let resolutionTier: RemoteCameraResolution = (max(width, height) >= 1600) ? .p1080 : .p720
+        let averageBitrate = mode.targetBitrateBps(for: resolutionTier) ?? 20_000_000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: averageBitrate))
 
-        let byteLimitPerSec = NSNumber(value: 3_000_000 / 8)
-        let oneSecond = NSNumber(value: 1)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [byteLimitPerSec, oneSecond] as CFArray)
-
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 30))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 30))
+        // Deliberately omit any tight 3 Mbps DataRateLimits cap so high-bitrate All-Intra / HD H.264
+        // frames never get dropped (.frameDropped) by VideoToolbox rate-control bursts.
+        switch mode {
+        case .h264AllIntra:
+            // Every frame is an independent IDR keyframe (with SPS/PPS prepended).
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 1))
+        case .h264HighBitrate:
+            // Short 15-frame (0.5 s @ 30fps) GOP with no B-frames for low latency & crisp quality.
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 15))
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 0.5))
+        case .rawNV12, .jpeg:
+            break
+        }
 
         VTCompressionSessionPrepareToEncodeFrames(session)
 
         compressionSession = session
         encodedWidth = width
         encodedHeight = height
+        encodedTransferMode = mode
         forceNextKeyframe = true
         return session
     }
@@ -678,17 +883,19 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         }
         encodedWidth = 0
         encodedHeight = 0
+        encodedTransferMode = nil
     }
 
-    private func encodeH264(pixelBuffer: CVPixelBuffer, pts: CMTime) {
+    private func encodeH264(pixelBuffer: CVPixelBuffer, pts: CMTime, mode: RemoteCameraTransferMode) {
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
         guard width > 0, height > 0 else { return }
 
-        guard let session = ensureCompressionSession(width: width, height: height) else { return }
+        guard let session = ensureCompressionSession(width: width, height: height, mode: mode) else { return }
 
+        let isAllIntra = (mode == .h264AllIntra)
         var frameProperties: CFDictionary?
-        if forceNextKeyframe {
+        if isAllIntra || forceNextKeyframe {
             frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
             forceNextKeyframe = false
         }
@@ -706,14 +913,22 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             frameProperties: frameProperties,
             infoFlagsOut: &infoFlags
         ) { [weak self] encodeStatus, flags, sampleBuffer in
-            guard let self = self,
-                  encodeStatus == noErr,
-                  !flags.contains(.frameDropped),
-                  let sampleBuffer = sampleBuffer else {
+            guard let self = self else { return }
+
+            if encodeStatus != noErr || flags.contains(.frameDropped) || sampleBuffer == nil {
+                if !isAllIntra {
+                    self.encodeQueue.async { [weak self] in
+                        self?.forceNextKeyframe = true
+                    }
+                    self.networkQueue.async { [weak self] in
+                        self?.backpressureQueue.noteEncoderDroppedFrame(isIndependentMode: false)
+                    }
+                }
                 return
             }
 
-            guard let annexBFrame = RemoteCameraH264Converter.extractAnnexB(from: sampleBuffer),
+            guard let sampleBuffer = sampleBuffer,
+                  let annexBFrame = RemoteCameraH264Converter.extractAnnexB(from: sampleBuffer),
                   !annexBFrame.data.isEmpty else {
                 return
             }
@@ -738,13 +953,48 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
                 return
             }
 
-            self.enqueueVideoPacket(packet, isKeyframe: annexBFrame.isKeyframe)
+            self.enqueueVideoPacket(
+                packet,
+                isKeyframe: annexBFrame.isKeyframe,
+                isIndependentFrame: isAllIntra
+            )
         }
 
         if status != noErr {
             // Re-create session on transient VideoToolbox error (e.g., background/foreground).
             destroyCompressionSession()
+            if !isAllIntra {
+                networkQueue.async { [weak self] in
+                    self?.backpressureQueue.noteEncoderDroppedFrame(isIndependentMode: false)
+                }
+            }
         }
+    }
+
+    private func encodeRawNV12(pixelBuffer: CVPixelBuffer) {
+        guard let extracted = RemoteCameraNV12Packer.extractTightNV12(from: pixelBuffer),
+              !extracted.data.isEmpty else {
+            return
+        }
+
+        var packetFlags: RemoteCameraFlags = [.keyframe]
+        if activeMirror {
+            packetFlags.insert(.mirrorHorizontal)
+        }
+
+        guard let packet = try? RemoteCameraHeader.makePacket(
+            codec: .rawNV12,
+            flags: packetFlags,
+            rotationQuarters: activeRotation,
+            width: extracted.width,
+            height: extracted.height,
+            ptsMs: currentPTSMs(),
+            payload: extracted.data
+        ) else {
+            return
+        }
+
+        enqueueVideoPacket(packet, isKeyframe: true, isIndependentFrame: true)
     }
 
     private func encodeJPEG(pixelBuffer: CVPixelBuffer) {
@@ -788,7 +1038,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             return
         }
 
-        enqueueVideoPacket(packet, isKeyframe: true)
+        enqueueVideoPacket(packet, isKeyframe: true, isIndependentFrame: true)
     }
 
     // MARK: Network Transport & Backpressure (networkQueue only)
@@ -808,14 +1058,14 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         tcpOptions.connectionTimeout = 5
 
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        parameters.serviceClass = .interactiveVideo
         parameters.prohibitedInterfaceTypes = []
 
         let endpointHost = NWEndpoint.Host(networkHost)
         let newConnection = NWConnection(host: endpointHost, port: nwPort, using: parameters)
         self.connection = newConnection
         self.isConnectionReady = false
-        self.isSending = false
-        self.pendingPacket = nil
+        self.backpressureQueue.reset(awaitingKeyframe: !self.networkTransferMode.isAllIndependentFrames)
 
         newConnection.stateUpdateHandler = { [weak self, weak newConnection] newState in
             guard let self = self, let conn = newConnection, self.connection === conn else { return }
@@ -829,6 +1079,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         switch newState {
         case .ready:
             isConnectionReady = true
+            backpressureQueue.reset(awaitingKeyframe: !networkTransferMode.isAllIndependentFrames)
             reconnectAttempt = 0
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
@@ -896,8 +1147,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
 
     private func teardownConnectionOnly() {
         isConnectionReady = false
-        isSending = false
-        pendingPacket = nil
+        backpressureQueue.reset(awaitingKeyframe: !networkTransferMode.isAllIndependentFrames)
         if let conn = connection {
             conn.stateUpdateHandler = nil
             conn.cancel()
@@ -905,47 +1155,57 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         }
     }
 
-    private func enqueueVideoPacket(_ data: Data, isKeyframe: Bool) {
+    private func enqueueVideoPacket(_ data: Data, isKeyframe: Bool, isIndependentFrame: Bool) {
         networkQueue.async { [weak self] in
             guard let self = self, self.isStreamingDesired, self.isConnectionReady else { return }
-            let incoming = PendingPacket(data: data, isKeyframe: isKeyframe, isHeartbeat: false)
-
-            if self.isSending {
-                // Drop-oldest backpressure: never grow a latency queue.
-                // Prefer preserving an unsent keyframe unless replaced by a newer keyframe.
-                if let existing = self.pendingPacket, existing.isKeyframe && !incoming.isKeyframe {
-                    return
+            let incoming = RemoteCameraQueuedPacket(
+                data: data,
+                isKeyframe: isKeyframe,
+                isIndependentFrame: isIndependentFrame,
+                isHeartbeat: false
+            )
+            let result = self.backpressureQueue.enqueueVideo(incoming)
+            if result.requestImmediateKeyframe {
+                self.encodeQueue.async { [weak self] in
+                    self?.forceNextKeyframe = true
                 }
-                self.pendingPacket = incoming
-            } else {
-                self.sendNowLocked(incoming)
+            }
+            if let immediate = result.packetToSendImmediately {
+                self.sendNowLocked(immediate)
             }
         }
     }
 
     private func enqueueHeartbeatLocked() {
         guard isStreamingDesired, isConnectionReady else { return }
-        if isSending || pendingPacket != nil {
-            return
-        }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let elapsedNs = nowNs >= streamOriginUptimeNs ? (nowNs - streamOriginUptimeNs) : 0
         let ptsMs = UInt32(truncatingIfNeeded: elapsedNs / 1_000_000)
         let packet = RemoteCameraHeader.makeHeartbeatPacket(ptsMs: ptsMs)
-        sendNowLocked(PendingPacket(data: packet, isKeyframe: false, isHeartbeat: true))
+        let queued = RemoteCameraQueuedPacket(
+            data: packet,
+            isKeyframe: false,
+            isIndependentFrame: true,
+            isHeartbeat: true
+        )
+        if let immediate = backpressureQueue.enqueueHeartbeat(queued) {
+            sendNowLocked(immediate)
+        }
     }
 
-    private func sendNowLocked(_ packet: PendingPacket) {
-        guard let conn = connection, isConnectionReady else { return }
-        isSending = true
+    private func sendNowLocked(_ packet: RemoteCameraQueuedPacket) {
+        guard let conn = connection, isConnectionReady else {
+            backpressureQueue.reset(awaitingKeyframe: !networkTransferMode.isAllIndependentFrames)
+            return
+        }
         let byteCount = packet.data.count
         let isHeartbeat = packet.isHeartbeat
 
         conn.send(content: packet.data, completion: .contentProcessed { [weak self, weak conn] error in
             guard let self = self, let conn = conn, self.connection === conn else { return }
-            self.isSending = false
 
             if let error = error {
+                self.backpressureQueue.reset(awaitingKeyframe: !self.networkTransferMode.isAllIndependentFrames)
                 self.publishOnMain {
                     self.lastError = error.localizedDescription
                     if self.isStreamingDesired {
@@ -962,8 +1222,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             }
             self.bytesSentInWindow += byteCount
 
-            if let next = self.pendingPacket {
-                self.pendingPacket = nil
+            if let next = self.backpressureQueue.onSendCompleted() {
                 self.sendNowLocked(next)
             }
         })
@@ -1032,14 +1291,14 @@ extension RemoteCameraStreamer: AVCaptureVideoDataOutputSampleBufferDelegate {
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        switch activeCodec {
-        case .h264:
+        switch activeTransferMode {
+        case .h264AllIntra, .h264HighBitrate:
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            encodeH264(pixelBuffer: pixelBuffer, pts: pts)
+            encodeH264(pixelBuffer: pixelBuffer, pts: pts, mode: activeTransferMode)
+        case .rawNV12:
+            encodeRawNV12(pixelBuffer: pixelBuffer)
         case .jpeg:
             encodeJPEG(pixelBuffer: pixelBuffer)
-        case .heartbeat:
-            break
         }
     }
 }

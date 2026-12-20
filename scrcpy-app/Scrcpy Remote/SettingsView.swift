@@ -316,7 +316,7 @@ struct SettingsView: View {
                         HStack {
                             Text("Remote Camera")
                             Spacer()
-                            Text("\(RemoteCameraSettings.preferredCodec.displayName) · :\(RemoteCameraSettings.defaultPort)")
+                            Text("\(RemoteCameraSettings.transferMode.shortLabel) · \(RemoteCameraSettings.preferredResolution.shortLabel) · :\(RemoteCameraSettings.defaultPort)")
                                 .foregroundColor(.secondary)
                                 .font(.caption)
                         }
@@ -2380,7 +2380,8 @@ struct SendFilesSettingsView: View {
 // MARK: - RemoteCameraSettingsView
 struct RemoteCameraSettingsView: View {
     @State private var portText: String = "\(RemoteCameraSettings.defaultPort)"
-    @State private var selectedCodec: RemoteCameraCodec = RemoteCameraSettings.preferredCodec
+    @State private var selectedTransferMode: RemoteCameraTransferMode = RemoteCameraSettings.transferMode
+    @State private var selectedResolution: RemoteCameraResolution = RemoteCameraSettings.preferredResolution
     @State private var selectedRotation: RemoteCameraRotation = RemoteCameraSettings.defaultRotation
     @State private var mirrorFront: Bool = RemoteCameraSettings.mirrorFrontCamera
 
@@ -2401,12 +2402,18 @@ struct RemoteCameraSettingsView: View {
             }
 
             Section(
-                header: Text("Video Encoding"),
-                footer: Text("H.264 uses VideoToolbox hardware encoding (~2 Mbps) for smooth streaming. JPEG (~15 fps) is an ultra-compatible fallback for Android QR scanners.")
+                header: Text("Encoding & Resolution"),
+                footer: Text(selectedTransferMode.detailDescription)
             ) {
-                Picker("Preferred Codec", selection: $selectedCodec) {
-                    ForEach(RemoteCameraCodec.selectableVideoCodecs, id: \.rawValue) { codec in
-                        Text(codec.displayName).tag(codec)
+                Picker("Transfer Mode", selection: $selectedTransferMode) {
+                    ForEach(RemoteCameraTransferMode.allCases, id: \.rawValue) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+
+                Picker("Capture Resolution", selection: $selectedResolution) {
+                    ForEach(RemoteCameraResolution.allCases, id: \.rawValue) { res in
+                        Text(res.displayName).tag(res)
                     }
                 }
 
@@ -2416,13 +2423,14 @@ struct RemoteCameraSettingsView: View {
                     }
                 }
 
-                Toggle("Mirror Front Camera", isOn: $mirrorFront)
+                Toggle("Mirror Front Camera by Default", isOn: $mirrorFront)
             }
 
             Section {
                 Button("Reset to Defaults") {
                     portText = "\(RemoteCameraHeader.defaultPort)"
-                    selectedCodec = .h264
+                    selectedTransferMode = .h264AllIntra
+                    selectedResolution = .p720
                     selectedRotation = .deg0
                     mirrorFront = true
                     persistSettings()
@@ -2431,7 +2439,8 @@ struct RemoteCameraSettingsView: View {
         }
         .navigationBarTitle("Remote Camera", displayMode: .inline)
         .onChange(of: portText) { _ in persistSettings() }
-        .onChange(of: selectedCodec) { _ in persistSettings() }
+        .onChange(of: selectedTransferMode) { _ in persistSettings() }
+        .onChange(of: selectedResolution) { _ in persistSettings() }
         .onChange(of: selectedRotation) { _ in persistSettings() }
         .onChange(of: mirrorFront) { _ in persistSettings() }
     }
@@ -2440,9 +2449,15 @@ struct RemoteCameraSettingsView: View {
         if let parsed = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
             RemoteCameraSettings.defaultPort = parsed
         }
-        RemoteCameraSettings.preferredCodec = selectedCodec
+        RemoteCameraSettings.transferMode = selectedTransferMode
+        RemoteCameraSettings.preferredResolution = selectedResolution
         RemoteCameraSettings.defaultRotation = selectedRotation
         RemoteCameraSettings.mirrorFrontCamera = mirrorFront
+        RemoteCameraOverlayController.shared.applyLiveSettings(
+            transferMode: selectedTransferMode,
+            resolution: selectedResolution,
+            rotation: selectedRotation
+        )
     }
 }
 
