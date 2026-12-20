@@ -907,6 +907,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/../porting/libs/include",
+					"$(SRCROOT)/../scrcpy/x",
+				);
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.mobile.Scrcpy-Remote-Tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -924,6 +928,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/../porting/libs/include",
+					"$(SRCROOT)/../scrcpy/x",
+				);
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.mobile.Scrcpy-Remote-Tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
