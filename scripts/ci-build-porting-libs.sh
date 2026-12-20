@@ -44,18 +44,8 @@ fi
 # ----------------------------------------------------------------------------
 # 2. adb-mobile (libadb-full.a — iphoneos/arm64 + iphonesimulator/arm64)
 # ----------------------------------------------------------------------------
-need_adb_rebuild=0
-for sdk in iphoneos iphonesimulator; do
-    adb_a="$LIBS_DIR/$sdk/arm64/libadb-full.a"
-    if [[ ! -f "$adb_a" ]]; then
-        need_adb_rebuild=1
-    elif nm -u "$adb_a" 2>/dev/null | c++filt | grep -q "absl::lts_20240722::string_view"; then
-        echo "Cached $adb_a has absl::string_view C++14/17 ABI mismatch; rebuilding cleanly..."
-        need_adb_rebuild=1
-    fi
-done
-
-if [[ "$need_adb_rebuild" -eq 1 ]]; then
+ADB_ABI_STAMP="$LIBS_DIR/include/.adb_cxx17_abi_v1"
+if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesimulator/arm64/libadb-full.a" || ! -f "$ADB_ABI_STAMP" ]]; then
     log "Building host protobuf 28.3 (with bundled abseil 20240722.0, C++17) for adb-mobile"
     ADB_DIR="$REPO_ROOT/external/adb-mobile"
     HOST_PB_PREFIX="$PORTING_DIR/build/host-protobuf-28.3"
@@ -149,6 +139,9 @@ if [[ "$need_adb_rebuild" -eq 1 ]]; then
     cp -av "$ADB_DIR/output/iphoneos/arm64/libadb-full.a" "$LIBS_DIR/iphoneos/arm64/"
     cp -av "$ADB_DIR/output/iphonesimulator/arm64/libadb-full.a" "$LIBS_DIR/iphonesimulator/arm64/"
     cp -av "$ADB_DIR/output/include/adb_public.h" "$LIBS_DIR/include/"
+    touch "$ADB_ABI_STAMP"
+    echo "Verifying ParseFromString ABI in libadb-full.a:"
+    nm -u "$LIBS_DIR/iphonesimulator/arm64/libadb-full.a" | grep "ParseFromString" | head -n 5 || true
 else
     log "adb-mobile already cached, skipping"
 fi
