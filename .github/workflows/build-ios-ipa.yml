@@ -154,23 +154,41 @@ jobs:
           rm -rf "$STAGE_DIR/Payload/Scrcpy Remote.app/_CodeSignature"
           rm -f "$STAGE_DIR/Payload/Scrcpy Remote.app/embedded.mobileprovision"
 
+          # Verify Info.plist metadata for side-by-side SideStore installation
+          INFO_PLIST="$STAGE_DIR/Payload/Scrcpy Remote.app/Info.plist"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INFO_PLIST")
+          DISPLAY_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$INFO_PLIST")
+          echo "=== Info.plist Verification ==="
+          echo "CFBundleIdentifier  = $BUNDLE_ID"
+          echo "CFBundleDisplayName = $DISPLAY_NAME"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$INFO_PLIST" || true
+
+          if [[ "$BUNDLE_ID" != "com.mobile.scrcpy-ios.remotecam" ]]; then
+            echo "ERROR: Expected CFBundleIdentifier 'com.mobile.scrcpy-ios.remotecam', got '$BUNDLE_ID'"
+            exit 1
+          fi
+          if [[ "$DISPLAY_NAME" != "Scrcpy Remote Cam" ]]; then
+            echo "ERROR: Expected CFBundleDisplayName 'Scrcpy Remote Cam', got '$DISPLAY_NAME'"
+            exit 1
+          fi
+
           pushd "$STAGE_DIR" >/dev/null
-          zip -r -q "$OUT_DIR/Scrcpy-Remote-SideStore.ipa" Payload
+          zip -r -q "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa" Payload
           popd >/dev/null
 
           echo "=== IPA Verification ==="
-          ls -lh "$OUT_DIR/Scrcpy-Remote-SideStore.ipa"
-          unzip -l "$OUT_DIR/Scrcpy-Remote-SideStore.ipa" | grep -E "Payload/Scrcpy Remote.app/(Scrcpy Remote|Info.plist|PlugIns)" || true
-          if unzip -l "$OUT_DIR/Scrcpy-Remote-SideStore.ipa" | grep -q "PlugIns/"; then
+          ls -lh "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa"
+          unzip -l "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa" | grep -E "Payload/Scrcpy Remote.app/(Scrcpy Remote|Info.plist|PlugIns)" || true
+          if unzip -l "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa" | grep -q "PlugIns/"; then
             echo "ERROR: PlugIns was not stripped!"
             exit 1
           fi
           echo "SideStore IPA verified successfully."
 
-      - name: Upload Scrcpy-Remote-SideStore.ipa artifact
+      - name: Upload Scrcpy-Remote-Cam-SideStore.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Scrcpy-Remote-SideStore-ipa
-          path: build/artifacts/Scrcpy-Remote-SideStore.ipa
+          name: Scrcpy-Remote-Cam-SideStore-ipa
+          path: build/artifacts/Scrcpy-Remote-Cam-SideStore.ipa
           if-no-files-found: error
           retention-days: 30

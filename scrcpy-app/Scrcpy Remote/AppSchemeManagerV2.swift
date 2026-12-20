@@ -96,10 +96,12 @@ class AppSchemeManagerV2: ObservableObject {
     }
     
     // MARK: - Public Methods
-    
+
+    private static let supportedSchemes: Set<String> = ["scrcpy2", "scrcpy2cam"]
+
     /// 处理 URL scheme
     func handleURL(_ url: URL) -> Bool {
-        guard url.scheme == "scrcpy2" else {
+        guard let scheme = url.scheme?.lowercased(), Self.supportedSchemes.contains(scheme) else {
             print("❌ [AppSchemeManagerV2] Invalid URL scheme: \(url.scheme ?? "nil")")
             return false
         }
@@ -126,7 +128,7 @@ class AppSchemeManagerV2: ObservableObject {
         
         print("📱 [AppSchemeManagerV2] Handling URL Scheme: \(openingURL)")
         
-        guard openingURL.scheme == "scrcpy2" else {
+        guard let scheme = openingURL.scheme?.lowercased(), Self.supportedSchemes.contains(scheme) else {
             print("❌ [AppSchemeManagerV2] Invalid URL Scheme: URL is not supported")
             return
         }
