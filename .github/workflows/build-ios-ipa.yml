@@ -57,8 +57,9 @@ jobs:
             porting/libs/lib
             porting/build/host-protobuf-28.3
             scrcpy/x
-          key: ${{ steps.cache-key.outputs.prefix }}-adbfix-complete
+          key: ${{ steps.cache-key.outputs.prefix }}-adbfix2-complete
           restore-keys: |
+            ${{ steps.cache-key.outputs.prefix }}-adbfix-complete
             ${{ steps.cache-key.outputs.prefix }}-vncfix-complete
             ${{ steps.cache-key.outputs.prefix }}-
 
@@ -79,7 +80,7 @@ jobs:
             porting/libs/lib
             porting/build/host-protobuf-28.3
             scrcpy/x
-          key: ${{ steps.cache-key.outputs.prefix }}-${{ steps.build-libs.outcome == 'success' && 'adbfix-complete' || github.run_id }}
+          key: ${{ steps.cache-key.outputs.prefix }}-${{ steps.build-libs.outcome == 'success' && 'adbfix2-complete' || github.run_id }}
 
       - name: Resolve Swift Package dependencies
         run: |
