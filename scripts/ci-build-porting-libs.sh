@@ -44,8 +44,19 @@ fi
 # ----------------------------------------------------------------------------
 # 2. adb-mobile (libadb-full.a — iphoneos/arm64 + iphonesimulator/arm64)
 # ----------------------------------------------------------------------------
-if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesimulator/arm64/libadb-full.a" ]]; then
-    log "Building host protobuf 28.3 (with bundled abseil 20240722.0) for adb-mobile"
+need_adb_rebuild=0
+for sdk in iphoneos iphonesimulator; do
+    adb_a="$LIBS_DIR/$sdk/arm64/libadb-full.a"
+    if [[ ! -f "$adb_a" ]]; then
+        need_adb_rebuild=1
+    elif nm -u "$adb_a" 2>/dev/null | grep -q "lts_2024072211string_view"; then
+        echo "Cached $adb_a has absl::string_view C++14/17 ABI mismatch; rebuilding cleanly..."
+        need_adb_rebuild=1
+    fi
+done
+
+if [[ "$need_adb_rebuild" -eq 1 ]]; then
+    log "Building host protobuf 28.3 (with bundled abseil 20240722.0, C++17) for adb-mobile"
     ADB_DIR="$REPO_ROOT/external/adb-mobile"
     HOST_PB_PREFIX="$PORTING_DIR/build/host-protobuf-28.3"
     HOST_PB_BUILD="$PORTING_DIR/build/host-protobuf-build"
@@ -65,6 +76,7 @@ if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesim
         rm -rf "$HOST_PB_BUILD" "$HOST_PB_PREFIX"
         cmake -S "$ADB_DIR/external/protobuf" -B "$HOST_PB_BUILD" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=17 \
             -DCMAKE_INSTALL_PREFIX="$HOST_PB_PREFIX" \
             -Dprotobuf_BUILD_TESTS=OFF \
             -Dprotobuf_BUILD_CONFORMANCE=OFF \
@@ -74,6 +86,11 @@ if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libadb-full.a" || ! -f "$LIBS_DIR/iphonesim
         cmake --build "$HOST_PB_BUILD" -j"$JOBS"
         cmake --install "$HOST_PB_BUILD"
     fi
+
+    # Keep host absl/base/options.h byte-identical to the submodule options.h
+    # used when compiling iOS libprotobuf.a (C++17 std::string_view ABI).
+    cp -f "$ADB_DIR/external/protobuf/third_party/abseil-cpp/absl/base/options.h" \
+          "$HOST_PB_PREFIX/include/absl/base/options.h"
 
     export PATH="$HOST_PB_PREFIX/bin:$PATH"
     export CMAKE_PREFIX_PATH="$HOST_PB_PREFIX:${CMAKE_PREFIX_PATH:-}"
