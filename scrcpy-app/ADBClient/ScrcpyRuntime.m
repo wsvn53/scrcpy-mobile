@@ -191,7 +191,7 @@ int ScrcpyEnableHardwareDecoding(void)
 {
     // To enable hardware decoding if target not simulator
 #if TARGET_OS_SIMULATOR
-    return ScrcpyHardwareDecodingDisabled
+    return ScrcpyHardwareDecodingDisabled;
 #else
     return (int)bScrcpyHardwareDecodingEnabled;
 #endif
