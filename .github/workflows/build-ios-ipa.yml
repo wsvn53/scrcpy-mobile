@@ -13,6 +13,9 @@ concurrency:
   group: build-ios-ipa-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
     name: Build Unsigned SideStore IPA & Unit Tests
@@ -192,3 +195,15 @@ jobs:
           path: build/artifacts/Scrcpy-Remote-Cam-SideStore.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Sync IPA asset to v4.6.0-remotecam-preview release
+        if: github.ref == 'refs/heads/feat/ios-remote-camera'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v4.6.0-remotecam-preview >/dev/null 2>&1; then
+            gh release upload v4.6.0-remotecam-preview build/artifacts/Scrcpy-Remote-Cam-SideStore.ipa --clobber
+            echo "Synced Scrcpy-Remote-Cam-SideStore.ipa to v4.6.0-remotecam-preview"
+          else
+            echo "Release v4.6.0-remotecam-preview not found; skipping release sync"
+          fi
