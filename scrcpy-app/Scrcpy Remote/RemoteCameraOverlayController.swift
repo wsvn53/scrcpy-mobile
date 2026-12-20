@@ -2,24 +2,55 @@
 //  RemoteCameraOverlayController.swift
 //  Scrcpy Remote
 //
-//  Draggable, collapsible PiP camera preview overlay and lifecycle controller
+//  Draggable, collapsible PiP camera preview overlay, SCMC auto-follow
+//  orchestrator, background local-notification fallback, and lifecycle controller
 //  bridged to Objective-C (ScrcpyMenuView / SDL_uikitviewcontroller) and Swift
-//  (SessionConnectionManager).
+//  (SessionConnectionManager / SettingsView).
 //
 
 import UIKit
 import AVFoundation
 import Combine
+import UserNotifications
+
+private extension RemoteCameraLens {
+    var avPosition: AVCaptureDevice.Position {
+        switch self {
+        case .back: return .back
+        case .front: return .front
+        }
+    }
+
+    init(avPosition: AVCaptureDevice.Position) {
+        switch avPosition {
+        case .front: self = .front
+        default: self = .back
+        }
+    }
+}
 
 @objc public final class RemoteCameraOverlayController: NSObject {
     @objc public static let shared = RemoteCameraOverlayController()
 
+    private static let autoFollowNotificationIdentifier = "com.scrcpy.remote.camera.auto_follow"
+    private static let autoFollowActionValue = "start_remote_camera"
+
     private let streamer = RemoteCameraStreamer()
+    private let controlClient = RemoteCameraControlClient()
+    private var autoFollowStateMachine = RemoteCameraAutoFollowStateMachine()
+
     private var overlayView: RemoteCameraPiPView?
     private weak var hostWindow: UIWindow?
     private var customHost: String?
     private var customPort: UInt16?
+    private var activeSessionHost: String?
+    private var isScrcpySessionConnected: Bool = false
+
     private var orientationObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var becameActiveObserver: NSObjectProtocol?
+    private var lifecycleConfigured = false
+    private var pendingNotificationTapLens: RemoteCameraLens?
 
     @objc public private(set) var isActive: Bool = false {
         didSet {
@@ -35,6 +66,102 @@ import Combine
 
     private override init() {
         super.init()
+        setupControlClientCallbacks()
+    }
+
+    // MARK: - Lifecycle & Notification Wiring
+
+    /// Registers `UNUserNotificationCenterDelegate` and foreground observers. Idempotent.
+    public func configureLifecycleAndNotifications() {
+        runOnMain {
+            guard !self.lifecycleConfigured else { return }
+            self.lifecycleConfigured = true
+
+            UNUserNotificationCenter.current().delegate = self
+
+            self.foregroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.syncAutoFollowControlConnection()
+            }
+
+            self.becameActiveObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                let requested = self.pendingNotificationTapLens
+                self.pendingNotificationTapLens = nil
+                self.handleForegroundResume(requestedLens: requested)
+            }
+        }
+    }
+
+    /// Gently requests local notification authorization only if status is `.notDetermined`.
+    public func requestNotificationPermissionIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                if let error = error {
+                    print("⚠️ [RemoteCamera] Notification permission error: \(error.localizedDescription)")
+                } else {
+                    print("🔔 [RemoteCamera] Local notification permission granted: \(granted)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Scrcpy Session Hooks
+
+    /// Called by `SessionConnectionManager` when an Android Scrcpy session becomes active.
+    public func handleScrcpySessionConnected(host: String?) {
+        runOnMain {
+            self.configureLifecycleAndNotifications()
+            let trimmed = host?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.activeSessionHost = (trimmed?.isEmpty == false) ? trimmed : nil
+            self.isScrcpySessionConnected = true
+
+            if RemoteCameraSettings.autoFollowCamera {
+                self.requestNotificationPermissionIfNeeded()
+            }
+            self.syncAutoFollowControlConnection()
+        }
+    }
+
+    /// Called by `SessionConnectionManager` when the Scrcpy session disconnects.
+    public func handleScrcpySessionDisconnected() {
+        runOnMain {
+            self.isScrcpySessionConnected = false
+            self.activeSessionHost = nil
+            self.customHost = nil
+            self.customPort = nil
+            self.pendingNotificationTapLens = nil
+            self.controlClient.stop()
+            self.autoFollowStateMachine.resetAll()
+            self.clearBackgroundCameraNotification()
+            self.stopAndDismissInternal()
+        }
+    }
+
+    /// Called when the user toggles「自动跟随 Android 摄像头」in Settings.
+    public func setAutoFollowEnabled(_ enabled: Bool) {
+        runOnMain {
+            RemoteCameraSettings.autoFollowCamera = enabled
+            if enabled {
+                self.configureLifecycleAndNotifications()
+                self.requestNotificationPermissionIfNeeded()
+                self.syncAutoFollowControlConnection()
+            } else {
+                self.controlClient.stop()
+                self.autoFollowStateMachine.resetAll()
+                self.pendingNotificationTapLens = nil
+                self.clearBackgroundCameraNotification()
+            }
+        }
     }
 
     // MARK: - Public ObjC / Swift Entry Points
@@ -42,93 +169,52 @@ import Combine
     @objc public func toggleOverlay(in window: UIWindow?) {
         runOnMain {
             if self.isActive {
-                self.stopAndDismiss()
+                self.autoFollowStateMachine.onUserManuallyStoppedStream()
+                self.stopAndDismissInternal()
             } else {
-                self.showOverlay(in: window)
+                self.autoFollowStateMachine.onUserManuallyStartedStream()
+                self.clearBackgroundCameraNotification()
+                self.showOverlay(in: window, startCollapsed: false, initialPosition: nil)
             }
         }
     }
 
     @objc public func showOverlay(in window: UIWindow?) {
         runOnMain {
-            guard let targetWindow = window ?? self.resolveActiveWindow() else {
-                print("⚠️ [RemoteCamera] Unable to resolve active UIWindow")
-                return
-            }
-
-            self.hostWindow = targetWindow
-
-            if self.overlayView == nil {
-                let pip = RemoteCameraPiPView(streamer: self.streamer)
-                pip.onStopTapped = { [weak self] in
-                    self?.stopAndDismiss()
-                }
-                pip.onEditEndpointTapped = { [weak self] in
-                    self?.presentEndpointEditor()
-                }
-                self.overlayView = pip
-            }
-
-            guard let pip = self.overlayView else { return }
-            if pip.superview !== targetWindow {
-                pip.removeFromSuperview()
-                targetWindow.addSubview(pip)
-                pip.placeInDefaultCorner(within: targetWindow)
-            }
-            targetWindow.bringSubviewToFront(pip)
-            pip.alpha = 0
-            pip.transform = CGAffineTransform(scaleX: 0.9, y: 0.9)
-            UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.4, options: .curveEaseOut) {
-                pip.alpha = 1
-                pip.transform = .identity
-            }
-
-            self.installOrientationObserver()
-            self.isActive = true
-
-            let resolvedHost = self.resolveInitialHost()
-            let resolvedPort = self.customPort ?? RemoteCameraSettings.defaultPort
-
-            if !resolvedHost.isEmpty {
-                self.streamer.start(host: resolvedHost, port: resolvedPort)
-            } else {
-                self.presentEndpointEditor()
-            }
+            self.autoFollowStateMachine.onUserManuallyStartedStream()
+            self.clearBackgroundCameraNotification()
+            self.showOverlay(in: window, startCollapsed: false, initialPosition: nil)
         }
     }
 
     @objc public func stopAndDismiss() {
         runOnMain {
-            let wasActive = self.isActive || self.overlayView != nil
-            self.streamer.stop()
-            self.removeOrientationObserver()
-            self.customHost = nil
-            self.customPort = nil
-
-            if let pip = self.overlayView {
-                UIView.animate(withDuration: 0.16, animations: {
-                    pip.alpha = 0
-                    pip.transform = CGAffineTransform(scaleX: 0.9, y: 0.9)
-                }, completion: { _ in
-                    pip.removeFromSuperview()
-                })
-                self.overlayView = nil
-            }
-
-            self.hostWindow = nil
-            if wasActive {
-                self.isActive = false
-            }
+            self.stopAndDismissInternal()
         }
     }
 
-    /// Synchronizes settings changed from SwiftUI SettingsView to an active streamer session.
+    /// Synchronizes settings changed from SwiftUI SettingsView to an active streamer session & SCMC client.
     public func applyLiveSettings(
         transferMode: RemoteCameraTransferMode,
         resolution: RemoteCameraResolution,
-        rotation: RemoteCameraRotation
+        rotation: RemoteCameraRotation,
+        mirrorFront: Bool? = nil,
+        port: UInt16? = nil,
+        autoFollow: Bool? = nil
     ) {
         runOnMain {
+            if let autoFollow = autoFollow {
+                self.setAutoFollowEnabled(autoFollow)
+            }
+
+            if let port = port, port > 0, self.customPort == nil {
+                // Rebuild lightweight control connection when default port changes.
+                self.syncAutoFollowControlConnection()
+                if self.isActive, !self.streamer.targetHost.isEmpty, self.streamer.targetPort != port {
+                    self.streamer.updateEndpoint(host: self.streamer.targetHost, port: port)
+                }
+            }
+
             guard self.isActive else { return }
             if self.streamer.transferMode != transferMode {
                 self.streamer.setTransferMode(transferMode)
@@ -139,14 +225,270 @@ import Combine
             if self.streamer.rotation != rotation {
                 self.streamer.setRotation(rotation)
             }
+            if let mirrorFront = mirrorFront {
+                self.streamer.setMirrorFrontDefault(mirrorFront)
+            }
         }
     }
 
-    // MARK: - Endpoint Resolution & Editor
+    // MARK: - Internal Presentation & Teardown
+
+    private func showOverlay(
+        in window: UIWindow?,
+        startCollapsed: Bool,
+        initialPosition: AVCaptureDevice.Position?
+    ) {
+        guard let targetWindow = window ?? resolveActiveWindow() else {
+            print("⚠️ [RemoteCamera] Unable to resolve active UIWindow")
+            return
+        }
+
+        hostWindow = targetWindow
+
+        let isNewOverlay: Bool
+        if overlayView == nil {
+            let pip = RemoteCameraPiPView(streamer: streamer, initialCollapsed: startCollapsed)
+            pip.onStopTapped = { [weak self] in
+                guard let self = self else { return }
+                self.autoFollowStateMachine.onUserManuallyStoppedStream()
+                self.stopAndDismissInternal()
+            }
+            pip.onEditEndpointTapped = { [weak self] in
+                self?.presentEndpointEditor()
+            }
+            pip.onSelectModeTapped = { [weak self] sourceView in
+                self?.presentTransferModeSelector(sourceView: sourceView)
+            }
+            pip.onUserFlippedCamera = { [weak self] in
+                self?.autoFollowStateMachine.onUserManuallyFlippedCamera()
+            }
+            overlayView = pip
+            isNewOverlay = true
+        } else {
+            isNewOverlay = false
+        }
+
+        guard let pip = overlayView else { return }
+        if pip.superview !== targetWindow {
+            pip.removeFromSuperview()
+            targetWindow.addSubview(pip)
+            pip.placeInDefaultCorner(within: targetWindow)
+        } else if !isNewOverlay && startCollapsed != pip.isCollapsed {
+            pip.setCollapsed(startCollapsed, animated: true)
+        }
+        targetWindow.bringSubviewToFront(pip)
+
+        if isNewOverlay {
+            pip.alpha = 0
+            pip.transform = CGAffineTransform(scaleX: 0.9, y: 0.9)
+            UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0.4, options: .curveEaseOut) {
+                pip.alpha = 1
+                pip.transform = .identity
+            }
+        }
+
+        installOrientationObserver()
+        isActive = true
+
+        let resolvedHost = resolveInitialHost()
+        let resolvedPort = customPort ?? RemoteCameraSettings.defaultPort
+
+        if !resolvedHost.isEmpty {
+            streamer.start(host: resolvedHost, port: resolvedPort, initialPosition: initialPosition)
+        } else if !startCollapsed {
+            presentEndpointEditor()
+        }
+    }
+
+    private func stopAndDismissInternal() {
+        let wasActive = isActive || overlayView != nil
+        streamer.stop()
+        removeOrientationObserver()
+
+        if let pip = overlayView {
+            UIView.animate(withDuration: 0.16, animations: {
+                pip.alpha = 0
+                pip.transform = CGAffineTransform(scaleX: 0.9, y: 0.9)
+            }, completion: { _ in
+                pip.removeFromSuperview()
+            })
+            overlayView = nil
+        }
+
+        hostWindow = nil
+        if wasActive {
+            isActive = false
+        }
+    }
+
+    // MARK: - SCMC Auto-Follow Orchestration
+
+    private func setupControlClientCallbacks() {
+        controlClient.onConnected = { [weak self] in
+            self?.autoFollowStateMachine.onControlConnected()
+        }
+
+        controlClient.onCameraStateEvent = { [weak self] event in
+            self?.handleControlCameraStateEvent(event)
+        }
+    }
+
+    private func syncAutoFollowControlConnection() {
+        guard isScrcpySessionConnected, RemoteCameraSettings.autoFollowCamera else {
+            controlClient.stop()
+            return
+        }
+
+        let host = resolveInitialHost()
+        let port = customPort ?? RemoteCameraSettings.defaultPort
+        guard !host.isEmpty, port > 0 else {
+            controlClient.stop()
+            return
+        }
+
+        controlClient.start(host: host, port: port)
+    }
+
+    private func handleControlCameraStateEvent(_ event: RemoteCameraControlEvent) {
+        guard isScrcpySessionConnected, RemoteCameraSettings.autoFollowCamera else { return }
+
+        let isAppActive = (UIApplication.shared.applicationState == .active)
+        let currentLens = RemoteCameraLens(avPosition: streamer.cameraPosition)
+        let commands = autoFollowStateMachine.handleEvent(
+            event,
+            isStreaming: isActive,
+            currentLens: currentLens,
+            isAppActive: isAppActive,
+            now: Date().timeIntervalSince1970
+        )
+        executeAutoFollowCommands(commands)
+    }
+
+    private func handleForegroundResume(requestedLens: RemoteCameraLens?) {
+        guard isScrcpySessionConnected, RemoteCameraSettings.autoFollowCamera else {
+            clearBackgroundCameraNotification()
+            return
+        }
+
+        let currentLens = RemoteCameraLens(avPosition: streamer.cameraPosition)
+        let commands = autoFollowStateMachine.onAppBecameActive(
+            isStreaming: isActive,
+            currentLens: currentLens,
+            now: Date().timeIntervalSince1970,
+            requestedLens: requestedLens
+        )
+        executeAutoFollowCommands(commands)
+    }
+
+    private func executeAutoFollowCommands(_ commands: [RemoteCameraAutoFollowCommand]) {
+        for command in commands {
+            switch command {
+            case .startAutoStream(let lens, let collapsed):
+                print("🤖 [RemoteCameraAutoFollow] Auto-starting stream (lens=\(lens.rawValue), collapsed=\(collapsed))")
+                showOverlay(in: nil, startCollapsed: collapsed, initialPosition: lens.avPosition)
+
+            case .switchLens(let lens):
+                print("🤖 [RemoteCameraAutoFollow] Auto-switching camera lens -> \(lens.rawValue)")
+                streamer.setCameraPosition(lens.avPosition)
+
+            case .stopStream:
+                print("🤖 [RemoteCameraAutoFollow] Android camera idle -> auto-stopping stream")
+                stopAndDismissInternal()
+
+            case .scheduleBackgroundNotification(let lens):
+                print("🔔 [RemoteCameraAutoFollow] App not active -> scheduling local notification for \(lens.rawValue)")
+                scheduleBackgroundCameraNotification(for: lens)
+
+            case .clearBackgroundNotification:
+                clearBackgroundCameraNotification()
+            }
+        }
+    }
+
+    private func scheduleBackgroundCameraNotification(for lens: RemoteCameraLens) {
+        let content = UNMutableNotificationContent()
+        content.title = "远程摄像头已就绪"
+        content.body = "Android 正在使用\(lens.chineseNotificationName)，点击立即开启串流"
+        content.sound = .default
+        content.userInfo = [
+            "action": Self.autoFollowActionValue,
+            "lens": lens.rawValue
+        ]
+
+        let request = UNNotificationRequest(
+            identifier: Self.autoFollowNotificationIdentifier,
+            content: content,
+            trigger: nil // Immediate delivery
+        )
+
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: [Self.autoFollowNotificationIdentifier])
+        center.add(request) { error in
+            if let error = error {
+                print("⚠️ [RemoteCamera] Failed to schedule background notification: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func clearBackgroundCameraNotification() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.autoFollowNotificationIdentifier])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.autoFollowNotificationIdentifier])
+    }
+
+    // MARK: - Mode ActionSheet & Endpoint Editor
+
+    private func presentTransferModeSelector(sourceView: UIView) {
+        guard let presenter = topMostViewController() else {
+            print("⚠️ [RemoteCamera] Unable to resolve topMostViewController for mode selector")
+            return
+        }
+        if presenter is UIAlertController {
+            return
+        }
+
+        let currentMode = streamer.transferMode
+        let sheet = UIAlertController(
+            title: "选择传输模式与码率",
+            message: "切换后立即生效并自动保存",
+            preferredStyle: .actionSheet
+        )
+
+        for mode in RemoteCameraTransferMode.allCases {
+            let prefix = (mode == currentMode) ? "✓ " : ""
+            let action = UIAlertAction(title: "\(prefix)\(mode.displayName)", style: .default) { [weak self] _ in
+                self?.streamer.setTransferMode(mode)
+            }
+            sheet.addAction(action)
+        }
+
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+
+        if let popover = sheet.popoverPresentationController {
+            if sourceView.window != nil {
+                popover.sourceView = sourceView
+                popover.sourceRect = sourceView.bounds
+            } else {
+                popover.sourceView = presenter.view
+                popover.sourceRect = CGRect(
+                    x: presenter.view.bounds.midX,
+                    y: presenter.view.bounds.midY,
+                    width: 1,
+                    height: 1
+                )
+            }
+            popover.permittedArrowDirections = .any
+        }
+
+        presenter.present(sheet, animated: true)
+    }
 
     private func resolveInitialHost() -> String {
         if let custom = customHost, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return custom
+        }
+        if let cached = activeSessionHost, !cached.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return cached
         }
         if let sessionHost = SessionConnectionManager.shared.defaultRemoteCameraHost(),
            !sessionHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -157,18 +499,21 @@ import Combine
 
     private func presentEndpointEditor() {
         guard let presenter = topMostViewController() else { return }
+        if presenter is UIAlertController {
+            return
+        }
 
         let currentHost = !streamer.targetHost.isEmpty ? streamer.targetHost : resolveInitialHost()
         let currentPort = streamer.targetPort > 0 ? streamer.targetPort : (customPort ?? RemoteCameraSettings.defaultPort)
 
         let alert = UIAlertController(
-            title: "Remote Camera Target",
-            message: "Android receiver TCP address (SCAM v1, default port 19527).",
+            title: "远程摄像头目标地址",
+            message: "Android 接收端 TCP 地址（SCAM / SCMC 复用默认端口 19527）",
             preferredStyle: .alert
         )
 
         alert.addTextField { field in
-            field.placeholder = "Android IP / Host (e.g. 192.168.1.50)"
+            field.placeholder = "Android IP / Host (例如 192.168.1.50)"
             field.text = currentHost
             field.keyboardType = .URL
             field.autocorrectionType = .no
@@ -177,15 +522,15 @@ import Combine
         }
 
         alert.addTextField { field in
-            field.placeholder = "Port (default 19527)"
+            field.placeholder = "端口 (默认 19527)"
             field.text = "\(currentPort)"
             field.keyboardType = .numberPad
             field.clearButtonMode = .whileEditing
         }
 
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
 
-        alert.addAction(UIAlertAction(title: "Connect", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: "连接", style: .default) { [weak self] _ in
             guard let self = self else { return }
             let hostText = alert.textFields?[0].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let portText = alert.textFields?[1].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -194,6 +539,9 @@ import Combine
 
             self.customHost = hostText
             self.customPort = parsedPort
+
+            // Rebuild lightweight SCMC control connection when endpoint changes.
+            self.syncAutoFollowControlConnection()
 
             if self.streamer.state.isActive {
                 self.streamer.updateEndpoint(host: hostText, port: parsedPort)
@@ -233,26 +581,45 @@ import Combine
         for scene in UIApplication.shared.connectedScenes {
             if let windowScene = scene as? UIWindowScene,
                windowScene.activationState == .foregroundActive {
-                if let key = windowScene.windows.first(where: { $0.isKeyWindow }) {
+                if let key = windowScene.windows.first(where: { $0.isKeyWindow && !$0.isHidden }) {
                     return key
                 }
-                if let first = windowScene.windows.first {
+                if let normal = windowScene.windows.first(where: { !$0.isHidden && $0.windowLevel == .normal }) {
+                    return normal
+                }
+                if let first = windowScene.windows.first(where: { !$0.isHidden }) {
                     return first
                 }
             }
         }
-        return UIApplication.shared.windows.first(where: { $0.isKeyWindow }) ?? UIApplication.shared.windows.first
+        return UIApplication.shared.windows.first(where: { $0.isKeyWindow && !$0.isHidden })
+            ?? UIApplication.shared.windows.first(where: { !$0.isHidden })
     }
 
     private func topMostViewController() -> UIViewController? {
-        guard let window = hostWindow ?? resolveActiveWindow(),
-              var top = window.rootViewController else {
-            return nil
+        var candidateWindows: [UIWindow] = []
+        if let host = hostWindow, !host.isHidden {
+            candidateWindows.append(host)
         }
-        while let presented = top.presentedViewController {
-            top = presented
+        if let active = resolveActiveWindow(), !candidateWindows.contains(where: { $0 === active }) {
+            candidateWindows.append(active)
         }
-        return top
+        for scene in UIApplication.shared.connectedScenes {
+            if let windowScene = scene as? UIWindowScene {
+                for w in windowScene.windows where !w.isHidden && !candidateWindows.contains(where: { $0 === w }) {
+                    candidateWindows.append(w)
+                }
+            }
+        }
+
+        for window in candidateWindows {
+            guard var top = window.rootViewController else { continue }
+            while let presented = top.presentedViewController, !presented.isBeingDismissed {
+                top = presented
+            }
+            return top
+        }
+        return nil
     }
 
     private func runOnMain(_ block: @escaping () -> Void) {
@@ -264,19 +631,63 @@ import Combine
     }
 }
 
+// MARK: - UNUserNotificationCenterDelegate
+
+extension RemoteCameraOverlayController: UNUserNotificationCenterDelegate {
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        if notification.request.identifier == Self.autoFollowNotificationIdentifier {
+            // App is already in foreground; auto-follow opens the mini pill directly without banner spam.
+            completionHandler([])
+            return
+        }
+        completionHandler([.banner, .sound])
+    }
+
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let userInfo = response.notification.request.content.userInfo
+        if let action = userInfo["action"] as? String, action == Self.autoFollowActionValue {
+            let lensRaw = userInfo["lens"] as? String
+            let requestedLens = lensRaw.flatMap { RemoteCameraLens(rawValue: $0) }
+            runOnMain {
+                if UIApplication.shared.applicationState == .active {
+                    self.handleForegroundResume(requestedLens: requestedLens)
+                } else {
+                    self.pendingNotificationTapLens = requestedLens
+                }
+            }
+        }
+        completionHandler()
+    }
+}
+
 // MARK: - Draggable & Collapsible PiP Overlay View
 
-private final class RemoteCameraPiPView: UIView {
-    private static let expandedSize = CGSize(width: 224, height: 298)
-    private static let collapsedSize = CGSize(width: 156, height: 34)
+private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
+    private static let expandedSize = CGSize(width: 228, height: 304)
+    private static let collapsedSize = CGSize(width: 204, height: 36)
     private static let edgePadding: CGFloat = 12
 
     var onStopTapped: (() -> Void)?
     var onEditEndpointTapped: (() -> Void)?
+    var onSelectModeTapped: ((UIView) -> Void)?
+    var onUserFlippedCamera: (() -> Void)?
 
     private let streamer: RemoteCameraStreamer
     private var cancellables = Set<AnyCancellable>()
-    private var isCollapsed = false
+    private(set) var isCollapsed: Bool
+
+    // Gesture recognizers
+    private var panGesture: UIPanGestureRecognizer?
+    private var headerTapGesture: UITapGestureRecognizer?
+    private var previewTapGesture: UITapGestureRecognizer?
 
     // Container layers
     private let cardView = UIView()
@@ -302,12 +713,15 @@ private final class RemoteCameraPiPView: UIView {
     private let endpointButton = UIButton(type: .system)
     private let stopButton = UIButton(type: .system)
 
-    init(streamer: RemoteCameraStreamer) {
+    init(streamer: RemoteCameraStreamer, initialCollapsed: Bool = false) {
         self.streamer = streamer
-        super.init(frame: CGRect(origin: .zero, size: Self.expandedSize))
+        self.isCollapsed = initialCollapsed
+        let initialSize = initialCollapsed ? Self.collapsedSize : Self.expandedSize
+        super.init(frame: CGRect(origin: .zero, size: initialSize))
         setupUI()
         setupGestures()
         bindStreamer()
+        applyCollapsedAppearance()
         updatePreviewOrientation()
         updatePreviewMirroring()
     }
@@ -331,15 +745,15 @@ private final class RemoteCameraPiPView: UIView {
         layer.shadowOffset = CGSize(width: 0, height: 4)
         layer.shadowRadius = 10
 
-        cardView.backgroundColor = UIColor(white: 0.10, alpha: 0.90)
-        cardView.layer.cornerRadius = 14
+        cardView.backgroundColor = UIColor(white: 0.10, alpha: 0.92)
+        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 14
         cardView.layer.borderWidth = 0.8
-        cardView.layer.borderColor = UIColor(white: 1.0, alpha: 0.18).cgColor
+        cardView.layer.borderColor = UIColor(white: 1.0, alpha: 0.20).cgColor
         cardView.clipsToBounds = true
         addSubview(cardView)
 
-        // Header bar (always visible in expanded & collapsed states)
-        headerBar.backgroundColor = UIColor(white: 0.15, alpha: 0.85)
+        // Header bar (serves as Mini Pill when collapsed, title bar when expanded)
+        headerBar.backgroundColor = UIColor(white: 0.15, alpha: 0.88)
         cardView.addSubview(headerBar)
 
         statusDot.layer.cornerRadius = 4
@@ -348,19 +762,20 @@ private final class RemoteCameraPiPView: UIView {
 
         statusLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
         statusLabel.textColor = .white
-        statusLabel.text = "Connecting…"
+        statusLabel.text = "连接中…"
         statusLabel.lineBreakMode = .byTruncatingTail
         headerBar.addSubview(statusLabel)
 
         collapseButton.tintColor = .white
-        collapseButton.setImage(UIImage(systemName: "chevron.down.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)), for: .normal)
+        collapseButton.accessibilityLabel = "折叠或展开浮窗"
         collapseButton.addTarget(self, action: #selector(handleToggleCollapse), for: .touchUpInside)
         headerBar.addSubview(collapseButton)
 
         stopMiniButton.tintColor = .systemRed
-        stopMiniButton.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)), for: .normal)
+        stopMiniButton.accessibilityLabel = "停止远程摄像头"
+        stopMiniButton.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)), for: .normal)
         stopMiniButton.addTarget(self, action: #selector(handleStop), for: .touchUpInside)
-        stopMiniButton.isHidden = true
+        stopMiniButton.isHidden = !isCollapsed
         headerBar.addSubview(stopMiniButton)
 
         // Preview container
@@ -393,34 +808,35 @@ private final class RemoteCameraPiPView: UIView {
         controlsContainer.backgroundColor = UIColor(white: 0.12, alpha: 0.94)
         cardView.addSubview(controlsContainer)
 
-        configureCompactPillButton(modeButton, title: "I-264 ▾", imageName: nil)
-        modeButton.showsMenuAsPrimaryAction = true
-        modeButton.accessibilityLabel = "Transfer Mode"
-        rebuildModeMenu(selected: streamer.transferMode)
+        // Mode/Bitrate selector button: explicit touchUpInside -> UIAlertController ActionSheet
+        // (avoids UIMenu/showsMenuAsPrimaryAction unresponsive bug when mounted directly on UIWindow).
+        configureCompactPillButton(modeButton, title: "\(streamer.transferMode.shortLabel) ▾", imageName: nil)
+        modeButton.accessibilityLabel = "选择传输模式与码率"
+        modeButton.addTarget(self, action: #selector(handleSelectModeTapped), for: .touchUpInside)
         controlsContainer.addSubview(modeButton)
 
         configureCompactPillButton(resolutionButton, title: streamer.resolution.shortLabel, imageName: nil)
-        resolutionButton.accessibilityLabel = "Resolution"
+        resolutionButton.accessibilityLabel = "切换分辨率"
         resolutionButton.addTarget(self, action: #selector(handleToggleResolution), for: .touchUpInside)
         controlsContainer.addSubview(resolutionButton)
 
         configureCompactPillButton(flipButton, title: nil, imageName: "arrow.triangle.2.circlepath.camera")
-        flipButton.accessibilityLabel = "Switch Camera"
+        flipButton.accessibilityLabel = "切换前后摄像头"
         flipButton.addTarget(self, action: #selector(handleFlipCamera), for: .touchUpInside)
         controlsContainer.addSubview(flipButton)
 
         configureCompactPillButton(mirrorButton, title: nil, imageName: nil)
-        mirrorButton.accessibilityLabel = "Horizontal Mirror"
+        mirrorButton.accessibilityLabel = "水平镜像"
         mirrorButton.addTarget(self, action: #selector(handleToggleMirror), for: .touchUpInside)
         controlsContainer.addSubview(mirrorButton)
 
         configureCompactPillButton(torchButton, title: nil, imageName: "flashlight.off.fill")
-        torchButton.accessibilityLabel = "Torch"
+        torchButton.accessibilityLabel = "闪光灯"
         torchButton.addTarget(self, action: #selector(handleToggleTorch), for: .touchUpInside)
         controlsContainer.addSubview(torchButton)
 
         configureCompactPillButton(rotateButton, title: "0°", imageName: nil)
-        rotateButton.accessibilityLabel = "Rotation"
+        rotateButton.accessibilityLabel = "画面旋转"
         rotateButton.addTarget(self, action: #selector(handleCycleRotation), for: .touchUpInside)
         controlsContainer.addSubview(rotateButton)
 
@@ -430,29 +846,17 @@ private final class RemoteCameraPiPView: UIView {
         endpointButton.titleLabel?.lineBreakMode = .byTruncatingMiddle
         endpointButton.setTitleColor(UIColor(white: 0.92, alpha: 1.0), for: .normal)
         endpointButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
-        endpointButton.setTitle("Tap to set host", for: .normal)
+        endpointButton.setTitle("点击设置地址", for: .normal)
         endpointButton.addTarget(self, action: #selector(handleEditEndpoint), for: .touchUpInside)
         controlsContainer.addSubview(endpointButton)
 
         stopButton.backgroundColor = UIColor.systemRed.withAlphaComponent(0.88)
         stopButton.layer.cornerRadius = 7
         stopButton.tintColor = .white
+        stopButton.accessibilityLabel = "停止串流"
         stopButton.setImage(UIImage(systemName: "stop.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)), for: .normal)
         stopButton.addTarget(self, action: #selector(handleStop), for: .touchUpInside)
         controlsContainer.addSubview(stopButton)
-    }
-
-    private func rebuildModeMenu(selected: RemoteCameraTransferMode) {
-        let actions: [UIAction] = RemoteCameraTransferMode.allCases.map { mode in
-            UIAction(
-                title: mode.displayName,
-                subtitle: mode.detailDescription,
-                state: (mode == selected) ? .on : .off
-            ) { [weak self] _ in
-                self?.streamer.setTransferMode(mode)
-            }
-        }
-        modeButton.menu = UIMenu(title: "Encoding Mode", children: actions)
     }
 
     private func mirrorButtonImage(isMirrored: Bool) -> UIImage? {
@@ -479,31 +883,39 @@ private final class RemoteCameraPiPView: UIView {
         }
     }
 
+    private func applyCollapsedAppearance() {
+        let iconName = isCollapsed ? "chevron.down.circle.fill" : "chevron.up.circle.fill"
+        let cfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        collapseButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
+        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 14
+        renderCurrentStatus()
+    }
+
     private func layoutCardContents() {
         let w = bounds.width
         let h = bounds.height
 
         if isCollapsed {
             headerBar.frame = bounds
-            statusDot.frame = CGRect(x: 10, y: (h - 8) / 2, width: 8, height: 8)
+            statusDot.frame = CGRect(x: 11, y: (h - 8) / 2, width: 8, height: 8)
             stopMiniButton.isHidden = false
-            stopMiniButton.frame = CGRect(x: w - 28, y: 3, width: 24, height: h - 6)
-            collapseButton.frame = CGRect(x: w - 52, y: 3, width: 24, height: h - 6)
-            statusLabel.frame = CGRect(x: 23, y: 0, width: max(20, w - 78), height: h)
+            stopMiniButton.frame = CGRect(x: w - 30, y: 2, width: 26, height: h - 4)
+            collapseButton.frame = CGRect(x: w - 56, y: 2, width: 24, height: h - 4)
+            statusLabel.frame = CGRect(x: 24, y: 0, width: max(20, w - 82), height: h)
             previewContainer.isHidden = true
             controlsContainer.isHidden = true
             return
         }
 
-        let headerH: CGFloat = 28
-        let controlsH: CGFloat = 100
+        let headerH: CGFloat = 30
+        let controlsH: CGFloat = 102
         let previewH = max(40, h - headerH - controlsH)
 
         headerBar.frame = CGRect(x: 0, y: 0, width: w, height: headerH)
         statusDot.frame = CGRect(x: 9, y: (headerH - 8) / 2, width: 8, height: 8)
         stopMiniButton.isHidden = true
-        collapseButton.frame = CGRect(x: w - 28, y: 2, width: 24, height: headerH - 4)
-        statusLabel.frame = CGRect(x: 22, y: 0, width: w - 54, height: headerH)
+        collapseButton.frame = CGRect(x: w - 30, y: 2, width: 26, height: headerH - 4)
+        statusLabel.frame = CGRect(x: 22, y: 0, width: w - 56, height: headerH)
 
         previewContainer.isHidden = false
         previewContainer.frame = CGRect(x: 0, y: headerH, width: w, height: previewH)
@@ -519,10 +931,10 @@ private final class RemoteCameraPiPView: UIView {
 
         let pad: CGFloat = 6
         let gap: CGFloat = 5
-        let rowH: CGFloat = 26
+        let rowH: CGFloat = 27
         let innerW = w - pad * 2
 
-        // Row 1: Transfer Mode (menu) | Resolution (720p/1080p)
+        // Row 1: Transfer Mode (ActionSheet) | Resolution (720p/1080p)
         let resW: CGFloat = 62
         let modeW = innerW - gap - resW
         modeButton.frame = CGRect(x: pad, y: pad, width: modeW, height: rowH)
@@ -548,17 +960,41 @@ private final class RemoteCameraPiPView: UIView {
         stopButton.frame = CGRect(x: pad + endpointW + gap, y: row3Y, width: stopW, height: rowH)
     }
 
-    // MARK: Gestures
+    // MARK: Gestures & Delegate (Never swallow UIControl taps)
 
     private func setupGestures() {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.delegate = self
+        pan.cancelsTouchesInView = false
         addGestureRecognizer(pan)
+        panGesture = pan
 
         let tapFocus = UITapGestureRecognizer(target: self, action: #selector(handlePreviewTap(_:)))
+        tapFocus.delegate = self
+        tapFocus.require(toFail: pan)
         previewContainer.addGestureRecognizer(tapFocus)
+        previewTapGesture = tapFocus
 
         let tapHeader = UITapGestureRecognizer(target: self, action: #selector(handleHeaderTap(_:)))
+        tapHeader.delegate = self
+        tapHeader.require(toFail: pan)
         headerBar.addGestureRecognizer(tapHeader)
+        headerTapGesture = tapHeader
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Never intercept touches targeting UIControl (buttons, sliders, etc.) or their subviews.
+        var currentView = touch.view
+        while let view = currentView {
+            if view is UIControl {
+                return false
+            }
+            if view === self {
+                break
+            }
+            currentView = view.superview
+        }
+        return true
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -585,7 +1021,7 @@ private final class RemoteCameraPiPView: UIView {
 
     @objc private func handleHeaderTap(_ gesture: UITapGestureRecognizer) {
         if isCollapsed {
-            handleToggleCollapse()
+            setCollapsed(false, animated: true)
         }
     }
 
@@ -604,7 +1040,7 @@ private final class RemoteCameraPiPView: UIView {
         }
     }
 
-    // MARK: Placement & Orientation
+    // MARK: Placement, Collapse/Expand & Orientation
 
     func placeInDefaultCorner(within window: UIWindow) {
         let safe = window.safeAreaInsets
@@ -632,6 +1068,51 @@ private final class RemoteCameraPiPView: UIView {
             }
         } else {
             frame = targetFrame
+        }
+    }
+
+    func setCollapsed(_ collapsed: Bool, animated: Bool) {
+        guard isCollapsed != collapsed else { return }
+        isCollapsed = collapsed
+        applyCollapsedAppearance()
+
+        let targetSize = isCollapsed ? Self.collapsedSize : Self.expandedSize
+        let anchorRight: Bool
+        if let superview = superview {
+            anchorRight = frame.midX >= superview.bounds.midX
+        } else {
+            anchorRight = true
+        }
+        let newOriginX = anchorRight ? (frame.maxX - targetSize.width) : frame.minX
+        let targetFrame = CGRect(x: newOriginX, y: frame.origin.y, width: targetSize.width, height: targetSize.height)
+
+        if animated {
+            UIView.animate(
+                withDuration: 0.24,
+                delay: 0,
+                usingSpringWithDamping: 0.85,
+                initialSpringVelocity: 0.3,
+                options: .curveEaseInOut,
+                animations: {
+                    self.frame = targetFrame
+                    self.layoutIfNeeded()
+                },
+                completion: { _ in
+                    self.clampToSuperviewBounds(animated: true)
+                    if !self.isCollapsed {
+                        self.updatePreviewOrientation()
+                        self.updatePreviewMirroring()
+                    }
+                }
+            )
+        } else {
+            frame = targetFrame
+            layoutIfNeeded()
+            clampToSuperviewBounds(animated: false)
+            if !isCollapsed {
+                updatePreviewOrientation()
+                updatePreviewMirroring()
+            }
         }
     }
 
@@ -668,21 +1149,11 @@ private final class RemoteCameraPiPView: UIView {
     // MARK: Actions
 
     @objc private func handleToggleCollapse() {
-        isCollapsed.toggle()
-        let iconName = isCollapsed ? "chevron.up.circle.fill" : "chevron.down.circle.fill"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        collapseButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
+        setCollapsed(!isCollapsed, animated: true)
+    }
 
-        let targetSize = isCollapsed ? Self.collapsedSize : Self.expandedSize
-        let currentRight = frame.maxX
-        let newOriginX = currentRight - targetSize.width
-
-        UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.3, options: .curveEaseInOut, animations: {
-            self.frame = CGRect(x: newOriginX, y: self.frame.origin.y, width: targetSize.width, height: targetSize.height)
-            self.layoutIfNeeded()
-        }, completion: { _ in
-            self.clampToSuperviewBounds(animated: true)
-        })
+    @objc private func handleSelectModeTapped() {
+        onSelectModeTapped?(modeButton)
     }
 
     @objc private func handleToggleResolution() {
@@ -690,6 +1161,7 @@ private final class RemoteCameraPiPView: UIView {
     }
 
     @objc private func handleFlipCamera() {
+        onUserFlippedCamera?()
         streamer.flipCamera()
     }
 
@@ -717,10 +1189,10 @@ private final class RemoteCameraPiPView: UIView {
 
     private func bindStreamer() {
         streamer.$state
-            .combineLatest(streamer.$currentFPS, streamer.$currentBitrateKbps)
+            .combineLatest(streamer.$currentFPS, streamer.$currentBitrateKbps, streamer.$cameraPosition)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] state, fps, kbps in
-                self?.renderStatus(state: state, fps: fps, kbps: kbps)
+            .sink { [weak self] _, _, _, _ in
+                self?.renderCurrentStatus()
             }
             .store(in: &cancellables)
 
@@ -729,10 +1201,11 @@ private final class RemoteCameraPiPView: UIView {
             .sink { [weak self] mode in
                 guard let self = self else { return }
                 self.modeButton.setTitle("\(mode.shortLabel) ▾", for: .normal)
-                self.rebuildModeMenu(selected: mode)
                 switch mode {
+                case .hevcAllIntra:
+                    self.modeButton.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.45)
                 case .h264AllIntra:
-                    self.modeButton.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.32)
+                    self.modeButton.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.34)
                 case .h264HighBitrate:
                     self.modeButton.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.38)
                 case .rawNV12:
@@ -740,6 +1213,7 @@ private final class RemoteCameraPiPView: UIView {
                 case .jpeg:
                     self.modeButton.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.38)
                 }
+                self.renderCurrentStatus()
             }
             .store(in: &cancellables)
 
@@ -769,7 +1243,6 @@ private final class RemoteCameraPiPView: UIView {
                     ? UIColor.systemCyan.withAlphaComponent(0.75).cgColor
                     : nil
                 self.updatePreviewMirroring()
-                // Re-apply shortly after camera input swap in case AVCaptureSession resets connection flags.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                     self?.updatePreviewMirroring()
                 }
@@ -805,7 +1278,7 @@ private final class RemoteCameraPiPView: UIView {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] host, port in
                 if host.isEmpty {
-                    self?.endpointButton.setTitle("Set Android IP…", for: .normal)
+                    self?.endpointButton.setTitle("设置 Android 地址…", for: .normal)
                 } else {
                     self?.endpointButton.setTitle("\(host):\(port)", for: .normal)
                 }
@@ -826,26 +1299,36 @@ private final class RemoteCameraPiPView: UIView {
             .store(in: &cancellables)
     }
 
-    private func renderStatus(state: RemoteCameraStreamState, fps: Double, kbps: Double) {
+    private func renderCurrentStatus() {
+        let state = streamer.state
+        let fps = streamer.currentFPS
+        let kbps = streamer.currentBitrateKbps
+        let lensLabel = RemoteCameraLens(avPosition: streamer.cameraPosition).chineseShortLabel
+        let modeShort = streamer.transferMode.shortLabel
+
         switch state {
         case .streaming:
             statusDot.backgroundColor = .systemGreen
             if isCollapsed {
-                statusLabel.text = String(format: "CAM %.0ffps", fps)
+                if fps >= 0.5 {
+                    statusLabel.text = String(format: "%@ · %.0ffps · %@", lensLabel, fps, modeShort)
+                } else {
+                    statusLabel.text = "\(lensLabel) · LIVE · \(modeShort)"
+                }
             } else if kbps >= 1000 {
-                statusLabel.text = String(format: "LIVE · %.0ffps · %.1fMb/s", fps, kbps / 1000.0)
+                statusLabel.text = String(format: "%@ · %.0ffps · %.1fMb/s", lensLabel, fps, kbps / 1000.0)
             } else {
-                statusLabel.text = String(format: "LIVE · %.0ffps · %.0fkb/s", fps, kbps)
+                statusLabel.text = String(format: "%@ · %.0ffps · %.0fkb/s", lensLabel, fps, kbps)
             }
         case .connecting:
             statusDot.backgroundColor = .systemOrange
-            statusLabel.text = isCollapsed ? "CAM …" : "Connecting…"
+            statusLabel.text = isCollapsed ? "\(lensLabel) · 连接中 · \(modeShort)" : "\(lensLabel) · 连接中…"
         case .disconnected:
             statusDot.backgroundColor = .systemGray
-            statusLabel.text = "Stopped"
+            statusLabel.text = "已停止"
         case .failed(let msg):
             statusDot.backgroundColor = .systemRed
-            statusLabel.text = msg
+            statusLabel.text = isCollapsed ? "\(lensLabel) · \(msg)" : msg
         }
     }
 }

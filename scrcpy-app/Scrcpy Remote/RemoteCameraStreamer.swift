@@ -47,6 +47,7 @@ public enum RemoteCameraSettings {
     public static let resolutionKey = "settings.remote_camera.resolution"
     public static let rotationKey = "settings.remote_camera.rotation"
     public static let mirrorFrontKey = "settings.remote_camera.mirror_front"
+    public static let autoFollowCameraKey = "settings.remote_camera.auto_follow_camera"
 
     public static var defaultPort: UInt16 {
         get {
@@ -99,6 +100,8 @@ public enum RemoteCameraSettings {
         }
         set {
             switch newValue {
+            case .hevc:
+                transferMode = .hevcAllIntra
             case .h264:
                 if transferMode != .h264AllIntra && transferMode != .h264HighBitrate {
                     transferMode = .h264AllIntra
@@ -132,6 +135,18 @@ public enum RemoteCameraSettings {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: mirrorFrontKey)
+        }
+    }
+
+    public static var autoFollowCamera: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: autoFollowCameraKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: autoFollowCameraKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: autoFollowCameraKey)
         }
     }
 }
@@ -186,6 +201,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     private var activeRotation: RemoteCameraRotation = RemoteCameraSettings.defaultRotation
     private var activeMirror: Bool = false
     private var compressionSession: VTCompressionSession?
+    private var compressionSessionWireCodec: RemoteCameraCodec = .h264
     private var encodedWidth: Int32 = 0
     private var encodedHeight: Int32 = 0
     private var encodedTransferMode: RemoteCameraTransferMode?
@@ -231,7 +247,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     // MARK: Public Control API
 
     /// Starts camera capture and connects TCP stream to `host:port`.
-    public func start(host: String, port: UInt16) {
+    public func start(host: String, port: UInt16, initialPosition: AVCaptureDevice.Position? = nil) {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty else {
             publishOnMain {
@@ -260,6 +276,9 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             self.resolution = initialResolution
             self.codec = initialMode.wireCodec
             self.rotation = initialRotation
+            if let requestedPosition = initialPosition {
+                self.cameraPosition = requestedPosition
+            }
             self.lastError = nil
             self.state = .connecting
             self.currentFPS = 0
@@ -271,6 +290,9 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             self.activeResolution = initialResolution
             self.frontMirrorEnabled = initialFrontMirror
             self.backMirrorEnabled = false
+            if let requestedPosition = initialPosition {
+                self.activePosition = requestedPosition
+            }
         }
 
         encodeQueue.async { [weak self] in
@@ -289,7 +311,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             self.backpressureQueue.clearPending(awaitingKeyframe: !initialMode.isAllIndependentFrames)
         }
 
-        requestCameraAccessAndStart(host: trimmedHost, port: port)
+        requestCameraAccessAndStart(host: trimmedHost, port: port, initialPosition: initialPosition)
     }
 
     /// Updates target endpoint and reconnects if currently active.
@@ -395,6 +417,8 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
 
     public func setCodec(_ newCodec: RemoteCameraCodec) {
         switch newCodec {
+        case .hevc:
+            setTransferMode(.hevcAllIntra)
         case .h264:
             setTransferMode(.h264AllIntra)
         case .rawNV12:
@@ -466,54 +490,92 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         }
     }
 
+    /// Updates the default front-camera mirror preference and applies immediately if currently on front camera.
+    public func setMirrorFrontDefault(_ enabled: Bool) {
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.frontMirrorEnabled = enabled
+            if self.activePosition == .front {
+                self.applyMirrorLocked(enabled)
+            }
+        }
+    }
+
     /// Switches between rear and front cameras.
     public func flipCamera() {
         captureQueue.async { [weak self] in
             guard let self = self else { return }
             let desiredPosition: AVCaptureDevice.Position = (self.activePosition == .back) ? .front : .back
-            guard let newDevice = Self.cameraDevice(for: desiredPosition) else { return }
+            self.switchCameraLocked(to: desiredPosition)
+        }
+    }
 
-            self.setTorchLocked(false)
-
-            do {
-                let newInput = try AVCaptureDeviceInput(device: newDevice)
-                self.captureSession.beginConfiguration()
-                if let existingInput = self.activeVideoInput {
-                    self.captureSession.removeInput(existingInput)
-                }
-                if self.captureSession.canAddInput(newInput) {
-                    self.captureSession.addInput(newInput)
-                    self.activeVideoInput = newInput
-                    self.activeVideoDevice = newDevice
-                    self.activePosition = desiredPosition
-                    self.applySessionPresetLocked(for: self.activeResolution)
-                    self.configureCameraContinuousAutoFocus(newDevice)
-                    self.configureCameraFrameRate(newDevice, targetFPS: 30)
-                    self.installSubjectAreaObserver(for: newDevice)
-                } else if let existingInput = self.activeVideoInput,
-                          self.captureSession.canAddInput(existingInput) {
-                    self.captureSession.addInput(existingInput)
-                }
-                self.captureSession.commitConfiguration()
-
+    /// Explicitly switches the active camera to `.back` or `.front` (no-op if already at that position).
+    public func setCameraPosition(_ desiredPosition: AVCaptureDevice.Position) {
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.isCaptureConfigured {
+                self.activePosition = desiredPosition
                 let mirror = (desiredPosition == .front) ? self.frontMirrorEnabled : self.backMirrorEnabled
-                let torchAvailable = newDevice.hasTorch && newDevice.isTorchAvailable
-
                 self.encodeQueue.async { [weak self] in
                     self?.activeMirror = mirror
-                    self?.forceNextKeyframe = true
                 }
-
                 self.publishOnMain {
                     self.cameraPosition = desiredPosition
                     self.mirrorHorizontal = mirror
-                    self.isTorchOn = false
-                    self.isTorchAvailable = torchAvailable
                 }
-            } catch {
-                self.publishOnMain {
-                    self.lastError = "Camera switch failed: \(error.localizedDescription)"
-                }
+                return
+            }
+            if self.activeVideoDevice?.position == desiredPosition && self.activePosition == desiredPosition {
+                return
+            }
+            self.switchCameraLocked(to: desiredPosition)
+        }
+    }
+
+    private func switchCameraLocked(to desiredPosition: AVCaptureDevice.Position) {
+        guard let newDevice = Self.cameraDevice(for: desiredPosition) else { return }
+
+        setTorchLocked(false)
+
+        do {
+            let newInput = try AVCaptureDeviceInput(device: newDevice)
+            captureSession.beginConfiguration()
+            if let existingInput = activeVideoInput {
+                captureSession.removeInput(existingInput)
+            }
+            if captureSession.canAddInput(newInput) {
+                captureSession.addInput(newInput)
+                activeVideoInput = newInput
+                activeVideoDevice = newDevice
+                activePosition = desiredPosition
+                applySessionPresetLocked(for: activeResolution)
+                configureCameraContinuousAutoFocus(newDevice)
+                configureCameraFrameRate(newDevice, targetFPS: 30)
+                installSubjectAreaObserver(for: newDevice)
+            } else if let existingInput = activeVideoInput,
+                      captureSession.canAddInput(existingInput) {
+                captureSession.addInput(existingInput)
+            }
+            captureSession.commitConfiguration()
+
+            let mirror = (desiredPosition == .front) ? frontMirrorEnabled : backMirrorEnabled
+            let torchAvailable = newDevice.hasTorch && newDevice.isTorchAvailable
+
+            encodeQueue.async { [weak self] in
+                self?.activeMirror = mirror
+                self?.forceNextKeyframe = true
+            }
+
+            publishOnMain {
+                self.cameraPosition = desiredPosition
+                self.mirrorHorizontal = mirror
+                self.isTorchOn = false
+                self.isTorchAvailable = torchAvailable
+            }
+        } catch {
+            publishOnMain {
+                self.lastError = "Camera switch failed: \(error.localizedDescription)"
             }
         }
     }
@@ -575,16 +637,16 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
 
     // MARK: Camera Permission & Capture Setup
 
-    private func requestCameraAccessAndStart(host: String, port: UInt16) {
+    private func requestCameraAccessAndStart(host: String, port: UInt16, initialPosition: AVCaptureDevice.Position?) {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
         case .authorized:
-            startCaptureAndNetwork(host: host, port: port)
+            startCaptureAndNetwork(host: host, port: port, initialPosition: initialPosition)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self = self else { return }
                 if granted {
-                    self.startCaptureAndNetwork(host: host, port: port)
+                    self.startCaptureAndNetwork(host: host, port: port, initialPosition: initialPosition)
                 } else {
                     self.publishOnMain {
                         self.lastError = "Camera permission denied. Enable in Settings."
@@ -605,11 +667,17 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         }
     }
 
-    private func startCaptureAndNetwork(host: String, port: UInt16) {
+    private func startCaptureAndNetwork(host: String, port: UInt16, initialPosition: AVCaptureDevice.Position?) {
         captureQueue.async { [weak self] in
             guard let self = self else { return }
             do {
+                if let targetPos = initialPosition {
+                    self.activePosition = targetPos
+                }
                 try self.configureCaptureSessionIfNeeded()
+                if let targetPos = initialPosition, self.activeVideoDevice?.position != targetPos {
+                    self.switchCameraLocked(to: targetPos)
+                }
                 self.applyCaptureResolutionLocked(self.activeResolution)
                 if !self.captureSession.isRunning {
                     self.captureSession.startRunning()
@@ -812,51 +880,105 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         return UInt32(truncatingIfNeeded: elapsedNs / 1_000_000)
     }
 
-    private func ensureCompressionSession(width: Int32, height: Int32, mode: RemoteCameraTransferMode) -> VTCompressionSession? {
-        if let existing = compressionSession,
-           encodedWidth == width,
-           encodedHeight == height,
-           encodedTransferMode == mode {
-            return existing
+    private func createCompressionSession(
+        width: Int32,
+        height: Int32,
+        codecType: CMVideoCodecType,
+        preferHardware: Bool
+    ) -> (session: VTCompressionSession?, status: OSStatus) {
+        var encoderSpec: CFDictionary?
+        if preferHardware {
+            if #available(iOS 17.4, *) {
+                encoderSpec = [
+                    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue
+                ] as CFDictionary
+            }
         }
-
-        destroyCompressionSession()
 
         var sessionOut: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: width,
             height: height,
-            codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil,
+            codecType: codecType,
+            encoderSpecification: encoderSpec,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: nil,
             refcon: nil,
             compressionSessionOut: &sessionOut
         )
+        return (sessionOut, status)
+    }
 
-        guard status == noErr, let session = sessionOut else {
+    private func ensureCompressionSession(width: Int32, height: Int32, mode: RemoteCameraTransferMode) -> (session: VTCompressionSession, wireCodec: RemoteCameraCodec)? {
+        if let existing = compressionSession,
+           encodedWidth == width,
+           encodedHeight == height,
+           encodedTransferMode == mode {
+            return (existing, compressionSessionWireCodec)
+        }
+
+        destroyCompressionSession()
+
+        let wantsHEVC = (mode == .hevcAllIntra)
+        var createdSession: VTCompressionSession?
+        var resolvedWireCodec: RemoteCameraCodec = wantsHEVC ? .hevc : .h264
+        var lastStatus: OSStatus = noErr
+
+        if wantsHEVC {
+            let hwAttempt = createCompressionSession(width: width, height: height, codecType: kCMVideoCodecType_HEVC, preferHardware: true)
+            createdSession = hwAttempt.session
+            lastStatus = hwAttempt.status
+
+            if createdSession == nil {
+                // Retry HEVC without explicit hardware key.
+                let defaultAttempt = createCompressionSession(width: width, height: height, codecType: kCMVideoCodecType_HEVC, preferHardware: false)
+                createdSession = defaultAttempt.session
+                lastStatus = defaultAttempt.status
+            }
+
+            if createdSession == nil {
+                // Safe fallback to H.264 All-Intra if HEVC encoder is unavailable on this device.
+                print("⚠️ [RemoteCamera] HEVC encoder unavailable (status=\(lastStatus)); falling back to H.264 All-Intra")
+                let fallbackAttempt = createCompressionSession(width: width, height: height, codecType: kCMVideoCodecType_H264, preferHardware: true)
+                createdSession = fallbackAttempt.session
+                lastStatus = fallbackAttempt.status
+                resolvedWireCodec = .h264
+            }
+        } else {
+            let attempt = createCompressionSession(width: width, height: height, codecType: kCMVideoCodecType_H264, preferHardware: true)
+            createdSession = attempt.session
+            lastStatus = attempt.status
+            resolvedWireCodec = .h264
+        }
+
+        guard lastStatus == noErr, let session = createdSession else {
             publishOnMain {
-                self.lastError = "H.264 encoder init failed (\(status))"
+                self.lastError = "\(wantsHEVC ? "H.265" : "H.264") encoder init failed (\(lastStatus))"
             }
             return nil
         }
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_ProfileLevel,
+            value: (resolvedWireCodec == .hevc) ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
+        )
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 30))
 
         let resolutionTier: RemoteCameraResolution = (max(width, height) >= 1600) ? .p1080 : .p720
-        let averageBitrate = mode.targetBitrateBps(for: resolutionTier) ?? 20_000_000
+        let effectiveMode: RemoteCameraTransferMode = (wantsHEVC && resolvedWireCodec == .h264) ? .h264AllIntra : mode
+        let averageBitrate = effectiveMode.targetBitrateBps(for: resolutionTier) ?? 20_000_000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: averageBitrate))
 
-        // Deliberately omit any tight 3 Mbps DataRateLimits cap so high-bitrate All-Intra / HD H.264
+        // Deliberately omit any tight 3 Mbps DataRateLimits cap so high-bitrate All-Intra / HD
         // frames never get dropped (.frameDropped) by VideoToolbox rate-control bursts.
-        switch mode {
-        case .h264AllIntra:
-            // Every frame is an independent IDR keyframe (with SPS/PPS prepended).
+        switch effectiveMode {
+        case .hevcAllIntra, .h264AllIntra:
+            // Every frame is an independent IDR keyframe (with VPS/SPS/PPS or SPS/PPS prepended).
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 1))
         case .h264HighBitrate:
             // Short 15-frame (0.5 s @ 30fps) GOP with no B-frames for low latency & crisp quality.
@@ -869,11 +991,12 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         VTCompressionSessionPrepareToEncodeFrames(session)
 
         compressionSession = session
+        compressionSessionWireCodec = resolvedWireCodec
         encodedWidth = width
         encodedHeight = height
         encodedTransferMode = mode
         forceNextKeyframe = true
-        return session
+        return (session, resolvedWireCodec)
     }
 
     private func destroyCompressionSession() {
@@ -881,19 +1004,20 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             VTCompressionSessionInvalidate(session)
             compressionSession = nil
         }
+        compressionSessionWireCodec = .h264
         encodedWidth = 0
         encodedHeight = 0
         encodedTransferMode = nil
     }
 
-    private func encodeH264(pixelBuffer: CVPixelBuffer, pts: CMTime, mode: RemoteCameraTransferMode) {
+    private func encodeVideoToolbox(pixelBuffer: CVPixelBuffer, pts: CMTime, mode: RemoteCameraTransferMode) {
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
         guard width > 0, height > 0 else { return }
 
-        guard let session = ensureCompressionSession(width: width, height: height, mode: mode) else { return }
+        guard let (session, wireCodec) = ensureCompressionSession(width: width, height: height, mode: mode) else { return }
 
-        let isAllIntra = (mode == .h264AllIntra)
+        let isAllIntra = (mode == .hevcAllIntra || mode == .h264AllIntra)
         var frameProperties: CFDictionary?
         if isAllIntra || forceNextKeyframe {
             frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
@@ -927,9 +1051,14 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
                 return
             }
 
-            guard let sampleBuffer = sampleBuffer,
-                  let annexBFrame = RemoteCameraH264Converter.extractAnnexB(from: sampleBuffer),
-                  !annexBFrame.data.isEmpty else {
+            guard let sampleBuffer = sampleBuffer else { return }
+            let annexBFrame: RemoteCameraAnnexBFrame?
+            if wireCodec == .hevc {
+                annexBFrame = RemoteCameraHEVCConverter.extractAnnexB(from: sampleBuffer)
+            } else {
+                annexBFrame = RemoteCameraH264Converter.extractAnnexB(from: sampleBuffer)
+            }
+            guard let annexBFrame = annexBFrame, !annexBFrame.data.isEmpty else {
                 return
             }
 
@@ -942,7 +1071,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             }
 
             guard let packet = try? RemoteCameraHeader.makePacket(
-                codec: .h264,
+                codec: wireCodec,
                 flags: packetFlags,
                 rotationQuarters: rotationSnapshot,
                 width: annexBFrame.width,
@@ -1292,9 +1421,9 @@ extension RemoteCameraStreamer: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         switch activeTransferMode {
-        case .h264AllIntra, .h264HighBitrate:
+        case .hevcAllIntra, .h264AllIntra, .h264HighBitrate:
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            encodeH264(pixelBuffer: pixelBuffer, pts: pts, mode: activeTransferMode)
+            encodeVideoToolbox(pixelBuffer: pixelBuffer, pts: pts, mode: activeTransferMode)
         case .rawNV12:
             encodeRawNV12(pixelBuffer: pixelBuffer)
         case .jpeg:

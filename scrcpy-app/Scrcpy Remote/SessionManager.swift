@@ -109,6 +109,78 @@ struct VNCSessionOptions: Codable, Identifiable {
 enum ADBVideoCodec: String, Codable, CaseIterable {
     case h264 = "h264"
     case h265 = "h265"
+
+    var displayName: String {
+        switch self {
+        case .h264:
+            return "H.264（延迟最短 · 通用稳定）"
+        case .h265:
+            return "H.265 / HEVC（同码率画质更高 · 均衡推荐）"
+        }
+    }
+}
+
+/// Annotates and ranks Android MediaCodec video encoders with human-readable Chinese
+/// quality / latency / hardware-vs-software labels.
+struct ADBVideoEncoderAnnotation: Equatable {
+    let label: String
+    let isSoftware: Bool
+    let sortRank: Int
+
+    static let defaultOptionLabel = "默认编码器（自动优先系统硬件编码）"
+
+    static func describe(encoderName: String, mediaType: String = "") -> ADBVideoEncoderAnnotation {
+        let trimmed = encoderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return ADBVideoEncoderAnnotation(label: defaultOptionLabel, isSoftware: false, sortRank: 0)
+        }
+
+        let lower = trimmed.lowercased()
+        let mediaLower = mediaType.lowercased()
+
+        // Software encoders (always ranked last)
+        if lower.hasPrefix("c2.android.") || lower.hasPrefix("c2.google.") || lower.hasPrefix("omx.google.") {
+            return ADBVideoEncoderAnnotation(
+                label: "软件编码 · 延迟高/耗电（不推荐）",
+                isSoftware: true,
+                sortRank: 300
+            )
+        }
+
+        // Hardware constant-quality HEVC / CQ encoders
+        if lower.contains(".hevc.encoder.cq") || lower.hasSuffix(".cq") {
+            return ADBVideoEncoderAnnotation(
+                label: "硬件编码 · 画质最高（恒定质量，码率波动较大）",
+                isSoftware: false,
+                sortRank: 120
+            )
+        }
+
+        // Hardware HEVC encoders (non-CQ)
+        if lower.contains("hevc") || lower.contains("h265") || mediaLower.contains("hevc") {
+            return ADBVideoEncoderAnnotation(
+                label: "硬件编码 · 画质与延迟均衡",
+                isSoftware: false,
+                sortRank: 100
+            )
+        }
+
+        // Hardware AVC / H.264 encoders
+        if lower.contains("avc") || lower.contains("h264") || mediaLower.contains("avc") {
+            return ADBVideoEncoderAnnotation(
+                label: "硬件编码 · 延迟最短",
+                isSoftware: false,
+                sortRank: 90
+            )
+        }
+
+        // Other hardware video encoders (VP8/VP9/AV1, etc.)
+        return ADBVideoEncoderAnnotation(
+            label: "硬件编码 · 其他视频格式",
+            isSoftware: false,
+            sortRank: 150
+        )
+    }
 }
 
 // Audio Codec Enum for ADB Session

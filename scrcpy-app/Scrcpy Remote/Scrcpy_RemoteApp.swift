@@ -26,6 +26,10 @@ struct Scrcpy_RemoteApp: App {
         // category is .ambient, which iOS immediately suspends in
         // background even with UIBackgroundModes=audio.
         BackgroundKeepAliveManager.shared.setup()
+
+        // Register UNUserNotificationCenterDelegate and foreground observers
+        // for SCMC remote-camera auto-follow background notification resume.
+        RemoteCameraOverlayController.shared.configureLifecycleAndNotifications()
     }
 
     var body: some Scene {

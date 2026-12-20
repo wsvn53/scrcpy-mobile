@@ -60,6 +60,8 @@ Every packet consists of a **fixed 20-byte Big-Endian header** immediately follo
 | --- | --- | --- |
 | `0x01` | H.264 Annex-B | Raw H.264 NAL units delimited by 4-byte start codes (`00 00 00 01`). |
 | `0x02` | JPEG | Complete single-frame JPEG image (`FF D8 ... FF D9`). |
+| `0x03` | RAW NV12 | Tightly-packed uncompressed NV12 (`W * H * 3 / 2` bytes, zero stride padding). |
+| `0x04` | H.265 / HEVC Annex-B | Raw HEVC NAL units delimited by `00 00 00 01`, with `VPS/SPS/PPS` prepended before each keyframe (All-Intra, no B-frames). |
 | `0x7F` | Heartbeat | Keep-alive packet. `payload_len` MUST be `0`. |
 
 ### Flags Bitmask (`byte 6`)
@@ -107,7 +109,25 @@ Receivers and parsers MUST reject packets where:
 - Available header bytes < 20
 - `magic != "SCAM"`
 - `version != 0x01`
-- `codec` is not one of `0x01`, `0x02`, `0x7F`
+- `codec` is not one of `0x01`, `0x02`, `0x03`, `0x04`, `0x7F`
 - `rotation_quarters > 3`
-- `payload_len > 8_388_608`
+- `payload_len > 16_777_216`
 - `codec == 0x7F` and `payload_len != 0`
+
+## 7. Bidirectional Control Protocol (`SCMC` v1, Port 19527 Multiplexed)
+
+Control connections share TCP port `19527` with `SCAM` video streams and are distinguished by the 4-byte ASCII magic `"SCMC"` (`0x53 0x43 0x4D 0x43`). All multi-byte integers are **Big-Endian**.
+
+### Common 8-Byte Header
+- `[0..3]`: `"SCMC"` (`0x53 0x43 0x4D 0x43`)
+- `[4]`: `version = 0x01`
+- `[5]`: `type` (`0x01 = CMD_SUBSCRIBE`, `0x02 = CMD_PING`, `0x03 = CMD_PONG`, `0x10 = EVT_CAMERA_STATE`)
+- `[6..7]`: `payload_len` (`uint16` BE)
+
+### `EVT_CAMERA_STATE` (20 bytes total: 8-byte header + 12-byte payload)
+- `[8]`: `state` (`uint8`): `0 = IDLE`, `1 = BACK_ACTIVE`, `2 = FRONT_ACTIVE`
+- `[9]`: `flags` (`uint8`): bit 0 (`0x01`) = `filtered_applied`
+- `[10..11]`: `target_width` (`uint16` BE)
+- `[12..13]`: `target_height` (`uint16` BE)
+- `[14..15]`: `active_streams` (`uint16` BE)
+- `[16..19]`: `seq` (`uint32` BE, monotonic sequence number)

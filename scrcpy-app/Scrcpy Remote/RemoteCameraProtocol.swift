@@ -15,6 +15,7 @@ public enum RemoteCameraCodec: UInt8, Codable, CaseIterable, Equatable, Sendable
     case h264 = 0x01
     case jpeg = 0x02
     case rawNV12 = 0x03
+    case hevc = 0x04
     case heartbeat = 0x7F
 
     public var displayName: String {
@@ -22,18 +23,21 @@ public enum RemoteCameraCodec: UInt8, Codable, CaseIterable, Equatable, Sendable
         case .h264: return "H.264"
         case .jpeg: return "JPEG"
         case .rawNV12: return "RAW NV12"
+        case .hevc: return "H.265 / HEVC"
         case .heartbeat: return "Heartbeat"
         }
     }
 
     public static var selectableVideoCodecs: [RemoteCameraCodec] {
-        [.h264, .rawNV12, .jpeg]
+        [.hevc, .h264, .rawNV12, .jpeg]
     }
 }
 
-public enum RemoteCameraResolution: String, Codable, CaseIterable, Equatable, Sendable {
+public enum RemoteCameraResolution: String, Codable, CaseIterable, Equatable, Identifiable, Sendable {
     case p720 = "720p"
     case p1080 = "1080p"
+
+    public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
@@ -71,7 +75,9 @@ public enum RemoteCameraResolution: String, Codable, CaseIterable, Equatable, Se
     }
 }
 
-public enum RemoteCameraTransferMode: String, Codable, CaseIterable, Equatable, Sendable {
+public enum RemoteCameraTransferMode: String, Codable, CaseIterable, Equatable, Identifiable, Sendable {
+    /// Hardware HEVC (H.265) All-Intra (~16 Mbps @ 720p, ~22 Mbps @ 1080p), SCAM codec 0x04.
+    case hevcAllIntra = "hevc_all_intra"
     /// Default: H.264 All-Intra (~20 Mbps @ 720p, ~28 Mbps @ 1080p), every frame is an IDR keyframe.
     case h264AllIntra = "h264_all_intra"
     /// High-bitrate low-latency H.264 (12-16 Mbps, short 15-frame GOP, no B-frames).
@@ -81,12 +87,15 @@ public enum RemoteCameraTransferMode: String, Codable, CaseIterable, Equatable, 
     /// Legacy JPEG fallback (SCAM codec 0x02).
     case jpeg = "jpeg"
 
+    public var id: String { rawValue }
+
     public static var primaryModes: [RemoteCameraTransferMode] {
-        [.h264AllIntra, .h264HighBitrate, .rawNV12]
+        [.hevcAllIntra, .h264AllIntra, .h264HighBitrate, .rawNV12]
     }
 
     public var wireCodec: RemoteCameraCodec {
         switch self {
+        case .hevcAllIntra: return .hevc
         case .h264AllIntra, .h264HighBitrate: return .h264
         case .rawNV12: return .rawNV12
         case .jpeg: return .jpeg
@@ -96,24 +105,26 @@ public enum RemoteCameraTransferMode: String, Codable, CaseIterable, Equatable, 
     /// True when every transmitted frame is self-contained with no inter-frame reference chain.
     public var isAllIndependentFrames: Bool {
         switch self {
-        case .h264AllIntra, .rawNV12, .jpeg: return true
+        case .hevcAllIntra, .h264AllIntra, .rawNV12, .jpeg: return true
         case .h264HighBitrate: return false
         }
     }
 
     public var displayName: String {
         switch self {
-        case .h264AllIntra: return "H.264 All-Intra (~20 Mbps)"
-        case .h264HighBitrate: return "H.264 HD Low-Latency (12–16 Mbps)"
-        case .rawNV12: return "RAW NV12 (Uncompressed)"
-        case .jpeg: return "JPEG (Legacy)"
+        case .hevcAllIntra: return "H.265 全 I 帧 · 硬件近无损推荐"
+        case .h264AllIntra: return "H.264 全 I 帧 · 延迟最短 / 兼容性最好"
+        case .h264HighBitrate: return "H.264 高清低延迟 · 省带宽抗抖动"
+        case .rawNV12: return "RAW NV12 · 无压缩画质最高"
+        case .jpeg: return "JPEG · 兼容兜底（~15fps）"
         }
     }
 
     public var shortLabel: String {
         switch self {
+        case .hevcAllIntra: return "I-265"
         case .h264AllIntra: return "I-264"
-        case .h264HighBitrate: return "H264"
+        case .h264HighBitrate: return "H.264"
         case .rawNV12: return "NV12"
         case .jpeg: return "JPEG"
         }
@@ -121,20 +132,24 @@ public enum RemoteCameraTransferMode: String, Codable, CaseIterable, Equatable, 
 
     public var detailDescription: String {
         switch self {
+        case .hevcAllIntra:
+            return "硬件 HEVC 全关键帧（720p ~16 Mbps / 1080p ~22 Mbps，codec 0x04），同码率画质高于 H.264，无 P 帧拖影。"
         case .h264AllIntra:
-            return "Every frame is an IDR keyframe (~20 Mbps). Visually near-lossless with zero P-frame drag."
+            return "硬件 H.264 全关键帧（720p ~20 Mbps / 1080p ~28 Mbps），每帧独立可解，延迟极短且兼容性最好。"
         case .h264HighBitrate:
-            return "High-bitrate H.264 (12–16 Mbps, 15-frame GOP, no B-frames) with clean IDR recovery."
+            return "高码率短 GOP H.264（720p 12 Mbps / 1080p 16 Mbps，15 帧关键帧间隔，无 B 帧），更省局域网带宽且抗网络抖动。"
         case .rawNV12:
-            return "Uncompressed tightly-packed NV12 (codec 0x03). Zero encoding artifacts on fast LAN."
+            return "无压缩紧密排列 RAW NV12 像素直传（codec 0x03），零压缩伪影画质最高，需高速 Wi-Fi / 局域网带宽。"
         case .jpeg:
-            return "Legacy ~15 fps JPEG fallback for maximum compatibility."
+            return "传统 ~15 fps 单帧 JPEG 编码，仅作极端设备兼容兜底使用。"
         }
     }
 
-    /// Recommended H.264 target bitrate in bits per second, scaled for resolution.
+    /// Recommended H.264 / HEVC target bitrate in bits per second, scaled for resolution.
     public func targetBitrateBps(for resolution: RemoteCameraResolution) -> Int? {
         switch self {
+        case .hevcAllIntra:
+            return (resolution == .p1080) ? 22_000_000 : 16_000_000
         case .h264AllIntra:
             return (resolution == .p1080) ? 28_000_000 : 20_000_000
         case .h264HighBitrate:
@@ -157,11 +172,13 @@ public struct RemoteCameraFlags: OptionSet, Equatable, Hashable, Sendable {
     public static let mirrorHorizontal = RemoteCameraFlags(rawValue: 1 << 2) // 0x04
 }
 
-public enum RemoteCameraRotation: UInt8, Codable, CaseIterable, Equatable, Sendable {
+public enum RemoteCameraRotation: UInt8, Codable, CaseIterable, Equatable, Identifiable, Sendable {
     case deg0 = 0
     case deg90 = 1
     case deg180 = 2
     case deg270 = 3
+
+    public var id: UInt8 { rawValue }
 
     public var degrees: Int {
         Int(rawValue) * 90
@@ -605,6 +622,218 @@ public enum RemoteCameraH264Converter {
     }
 }
 
+// MARK: - H.265 / HEVC HVCC to Annex-B Converter (SCAM codec 0x04)
+
+public enum RemoteCameraHEVCConverter {
+    public static let annexBStartCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+    /// Converts a length-prefixed HVCC NALU buffer to Annex-B (`00 00 00 01` start codes).
+    /// When the frame is an IRAP/IDR keyframe (NAL type 16...21 or `forceKeyframe == true`)
+    /// and `prependParameterSets == true`, VPS (32), SPS (33), and PPS (34) are prepended
+    /// before the frame NAL units so the Android HEVC low-latency decoder can initialize mid-stream.
+    public static func convertHVCCDataToAnnexB(
+        _ hvccData: Data,
+        lengthSize: Int = 4,
+        vpsList: [Data] = [],
+        spsList: [Data] = [],
+        ppsList: [Data] = [],
+        forceKeyframe: Bool = false,
+        prependParameterSets: Bool = true
+    ) throws -> (annexB: Data, isKeyframe: Bool) {
+        guard lengthSize == 1 || lengthSize == 2 || lengthSize == 4 else {
+            throw RemoteCameraProtocolError.invalidAVCCLengthSize(lengthSize)
+        }
+
+        var nalUnits: [Data] = []
+        var containsIRAP = false
+        var containsVPS = false
+        var containsSPS = false
+        var containsPPS = false
+
+        try hvccData.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                if !hvccData.isEmpty {
+                    throw RemoteCameraProtocolError.malformedAVCCData
+                }
+                return
+            }
+
+            let totalLength = hvccData.count
+            var offset = 0
+
+            while offset < totalLength {
+                guard offset + lengthSize <= totalLength else {
+                    throw RemoteCameraProtocolError.malformedAVCCData
+                }
+
+                var nalLength = 0
+                for idx in 0..<lengthSize {
+                    nalLength = (nalLength << 8) | Int(base[offset + idx])
+                }
+                offset += lengthSize
+
+                guard nalLength > 0, offset + nalLength <= totalLength else {
+                    throw RemoteCameraProtocolError.malformedAVCCData
+                }
+
+                // HEVC 2-byte NAL header: forbidden_zero_bit(1) | nal_unit_type(6) | ...
+                let nalType = (base[offset] >> 1) & 0x3F
+                if (16...21).contains(nalType) {
+                    containsIRAP = true
+                } else if nalType == 32 {
+                    containsVPS = true
+                } else if nalType == 33 {
+                    containsSPS = true
+                } else if nalType == 34 {
+                    containsPPS = true
+                }
+
+                nalUnits.append(Data(bytes: base + offset, count: nalLength))
+                offset += nalLength
+            }
+        }
+
+        let isKeyframe = forceKeyframe || containsIRAP
+
+        var estimatedSize = hvccData.count + nalUnits.count * 4
+        if isKeyframe && prependParameterSets {
+            for vps in vpsList { estimatedSize += 4 + vps.count }
+            for sps in spsList { estimatedSize += 4 + sps.count }
+            for pps in ppsList { estimatedSize += 4 + pps.count }
+        }
+
+        var output = Data(capacity: estimatedSize)
+
+        if isKeyframe && prependParameterSets {
+            if !containsVPS {
+                for vps in vpsList where !vps.isEmpty {
+                    output.append(contentsOf: annexBStartCode)
+                    output.append(vps)
+                }
+            }
+            if !containsSPS {
+                for sps in spsList where !sps.isEmpty {
+                    output.append(contentsOf: annexBStartCode)
+                    output.append(sps)
+                }
+            }
+            if !containsPPS {
+                for pps in ppsList where !pps.isEmpty {
+                    output.append(contentsOf: annexBStartCode)
+                    output.append(pps)
+                }
+            }
+        }
+
+        for nal in nalUnits {
+            output.append(contentsOf: annexBStartCode)
+            output.append(nal)
+        }
+
+        return (output, isKeyframe)
+    }
+
+    /// Extracts an Annex-B HEVC frame (with VPS/SPS/PPS prepended on keyframes) from a VideoToolbox `CMSampleBuffer`.
+    public static func extractAnnexB(from sampleBuffer: CMSampleBuffer) -> RemoteCameraAnnexBFrame? {
+        guard CMSampleBufferDataIsReady(sampleBuffer),
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+            return nil
+        }
+
+        let dimensions = CMVideoFormatDescriptionGetDimensions(formatDesc)
+        let width = UInt16(clamping: max(0, Int(dimensions.width)))
+        let height = UInt16(clamping: max(0, Int(dimensions.height)))
+
+        var isSyncFrame = true
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+           let first = attachments.first,
+           let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+            isSyncFrame = !notSync
+        }
+
+        var parameterSetCount: Int = 0
+        var nalUnitHeaderLength: Int32 = 4
+        let countStatus = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            formatDesc,
+            parameterSetIndex: 0,
+            parameterSetPointerOut: nil,
+            parameterSetSizeOut: nil,
+            parameterSetCountOut: &parameterSetCount,
+            nalUnitHeaderLengthOut: &nalUnitHeaderLength
+        )
+
+        var vpsList: [Data] = []
+        var spsList: [Data] = []
+        var ppsList: [Data] = []
+        if countStatus == noErr && parameterSetCount > 0 {
+            for index in 0..<parameterSetCount {
+                var paramPtr: UnsafePointer<UInt8>?
+                var paramSize: Int = 0
+                let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                    formatDesc,
+                    parameterSetIndex: index,
+                    parameterSetPointerOut: &paramPtr,
+                    parameterSetSizeOut: &paramSize,
+                    parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil
+                )
+                guard status == noErr, let ptr = paramPtr, paramSize > 0 else { continue }
+                let paramData = Data(bytes: ptr, count: paramSize)
+                let nalType = (ptr[0] >> 1) & 0x3F
+                if nalType == 32 {
+                    vpsList.append(paramData)
+                } else if nalType == 33 {
+                    spsList.append(paramData)
+                } else if nalType == 34 {
+                    ppsList.append(paramData)
+                } else if index == 0 {
+                    vpsList.append(paramData)
+                } else if index == 1 {
+                    spsList.append(paramData)
+                } else {
+                    ppsList.append(paramData)
+                }
+            }
+        }
+
+        let totalLength = CMBlockBufferGetDataLength(blockBuffer)
+        guard totalLength > 0 else { return nil }
+
+        var hvccData = Data(count: totalLength)
+        let copyStatus: OSStatus = hvccData.withUnsafeMutableBytes { dstBuffer in
+            guard let dstPtr = dstBuffer.baseAddress else { return kCMBlockBufferBadCustomBlockSourceErr }
+            return CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: totalLength,
+                destination: dstPtr
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+
+        let lengthSize = Int(nalUnitHeaderLength > 0 ? nalUnitHeaderLength : 4)
+        guard let converted = try? convertHVCCDataToAnnexB(
+            hvccData,
+            lengthSize: lengthSize,
+            vpsList: vpsList,
+            spsList: spsList,
+            ppsList: ppsList,
+            forceKeyframe: isSyncFrame,
+            prependParameterSets: true
+        ) else {
+            return nil
+        }
+
+        return RemoteCameraAnnexBFrame(
+            data: converted.annexB,
+            isKeyframe: converted.isKeyframe,
+            width: width,
+            height: height
+        )
+    }
+}
+
 // MARK: - RAW NV12 Tight Packer (SCAM codec 0x03)
 
 public enum RemoteCameraNV12Packer {
@@ -906,5 +1135,450 @@ public struct RemoteCameraBackpressureQueue: Sendable {
         }
         isSending = false
         return nil
+    }
+}
+
+// MARK: - SCMC v1 Bidirectional Control Protocol (Port 19527 Multiplexed)
+
+public enum RemoteCameraControlCommandType: UInt8, Equatable, Sendable {
+    case subscribe = 0x01
+    case ping = 0x02
+    case pong = 0x03
+    case cameraState = 0x10
+}
+
+public enum RemoteCameraLens: String, Equatable, Sendable {
+    case back
+    case front
+
+    public var chineseShortLabel: String {
+        switch self {
+        case .back: return "后摄"
+        case .front: return "前摄"
+        }
+    }
+
+    public var chineseNotificationName: String {
+        switch self {
+        case .back: return "后置摄像头"
+        case .front: return "前置摄像头"
+        }
+    }
+}
+
+public enum RemoteCameraAndroidState: UInt8, Equatable, Sendable {
+    case idle = 0
+    case backActive = 1
+    case frontActive = 2
+
+    public var lens: RemoteCameraLens? {
+        switch self {
+        case .idle: return nil
+        case .backActive: return .back
+        case .frontActive: return .front
+        }
+    }
+}
+
+public struct RemoteCameraControlFlags: OptionSet, Equatable, Hashable, Sendable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    public static let filteredApplied = RemoteCameraControlFlags(rawValue: 1 << 0) // 0x01
+}
+
+public struct RemoteCameraControlEvent: Equatable, Sendable {
+    public let state: RemoteCameraAndroidState
+    public let flags: RemoteCameraControlFlags
+    public let targetWidth: UInt16
+    public let targetHeight: UInt16
+    public let activeStreams: UInt16
+    public let seq: UInt32
+
+    public init(
+        state: RemoteCameraAndroidState,
+        flags: RemoteCameraControlFlags = [],
+        targetWidth: UInt16 = 0,
+        targetHeight: UInt16 = 0,
+        activeStreams: UInt16 = 0,
+        seq: UInt32 = 0
+    ) {
+        self.state = state
+        self.flags = flags
+        self.targetWidth = targetWidth
+        self.targetHeight = targetHeight
+        self.activeStreams = activeStreams
+        self.seq = seq
+    }
+}
+
+public enum RemoteCameraControlMessage: Equatable, Sendable {
+    case pong
+    case cameraState(RemoteCameraControlEvent)
+    case unknown(type: UInt8, payload: Data)
+}
+
+public enum RemoteCameraControlProtocolError: Error, Equatable, LocalizedError, Sendable {
+    case invalidMagic([UInt8])
+    case unsupportedVersion(UInt8)
+    case payloadTooLarge(UInt16)
+    case invalidCameraStatePayloadLength(UInt16)
+    case invalidAndroidCameraState(UInt8)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidMagic:
+            return "Invalid SCMC control magic bytes"
+        case .unsupportedVersion(let version):
+            return "Unsupported SCMC control protocol version: \(version)"
+        case .payloadTooLarge(let length):
+            return "SCMC control payload length \(length) exceeds limit"
+        case .invalidCameraStatePayloadLength(let length):
+            return "EVT_CAMERA_STATE requires 12-byte payload, got \(length)"
+        case .invalidAndroidCameraState(let raw):
+            return "Unknown Android camera state: \(raw)"
+        }
+    }
+}
+
+public enum RemoteCameraControlPacket {
+    public static let magic: [UInt8] = [0x53, 0x43, 0x4D, 0x43] // "SCMC"
+    public static let currentVersion: UInt8 = 0x01
+    public static let headerByteCount: Int = 8
+    public static let cameraStatePayloadByteCount: Int = 12
+    public static let maxPayloadByteCount: UInt16 = 4096
+
+    /// 8-byte `CMD_SUBSCRIBE` handshake (`"SCMC"` + `0x01` + `0x01` + `0x00 0x00`).
+    public static func makeSubscribePacket() -> Data {
+        Data([
+            magic[0], magic[1], magic[2], magic[3],
+            currentVersion,
+            RemoteCameraControlCommandType.subscribe.rawValue,
+            0x00, 0x00
+        ])
+    }
+
+    /// 8-byte `CMD_PING` heartbeat (`"SCMC"` + `0x01` + `0x02` + `0x00 0x00`).
+    public static func makePingPacket() -> Data {
+        Data([
+            magic[0], magic[1], magic[2], magic[3],
+            currentVersion,
+            RemoteCameraControlCommandType.ping.rawValue,
+            0x00, 0x00
+        ])
+    }
+
+    /// 8-byte `CMD_PONG` response (`"SCMC"` + `0x01` + `0x03` + `0x00 0x00`).
+    public static func makePongPacket() -> Data {
+        Data([
+            magic[0], magic[1], magic[2], magic[3],
+            currentVersion,
+            RemoteCameraControlCommandType.pong.rawValue,
+            0x00, 0x00
+        ])
+    }
+
+    /// 20-byte `EVT_CAMERA_STATE` frame (8-byte header + 12-byte Big-Endian payload).
+    public static func makeCameraStatePacket(_ event: RemoteCameraControlEvent) -> Data {
+        var bytes = [UInt8](repeating: 0, count: headerByteCount + cameraStatePayloadByteCount)
+        bytes[0] = magic[0]
+        bytes[1] = magic[1]
+        bytes[2] = magic[2]
+        bytes[3] = magic[3]
+        bytes[4] = currentVersion
+        bytes[5] = RemoteCameraControlCommandType.cameraState.rawValue
+        bytes[6] = 0x00
+        bytes[7] = UInt8(cameraStatePayloadByteCount) // 0x0C
+
+        bytes[8] = event.state.rawValue
+        bytes[9] = event.flags.rawValue
+        bytes[10] = UInt8((event.targetWidth >> 8) & 0xFF)
+        bytes[11] = UInt8(event.targetWidth & 0xFF)
+        bytes[12] = UInt8((event.targetHeight >> 8) & 0xFF)
+        bytes[13] = UInt8(event.targetHeight & 0xFF)
+        bytes[14] = UInt8((event.activeStreams >> 8) & 0xFF)
+        bytes[15] = UInt8(event.activeStreams & 0xFF)
+        bytes[16] = UInt8((event.seq >> 24) & 0xFF)
+        bytes[17] = UInt8((event.seq >> 16) & 0xFF)
+        bytes[18] = UInt8((event.seq >> 8) & 0xFF)
+        bytes[19] = UInt8(event.seq & 0xFF)
+        return Data(bytes)
+    }
+}
+
+/// Incremental TCP stream framing parser for SCMC v1 control messages (handles arbitrary fragmentation & coalescing).
+public struct RemoteCameraControlFrameParser: Sendable {
+    private var buffer = Data()
+
+    public init() {}
+
+    public var bufferedByteCount: Int {
+        buffer.count
+    }
+
+    public mutating func reset() {
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    public mutating func append(_ chunk: Data) throws -> [RemoteCameraControlMessage] {
+        if !chunk.isEmpty {
+            buffer.append(chunk)
+        }
+
+        var messages: [RemoteCameraControlMessage] = []
+
+        while buffer.count >= RemoteCameraControlPacket.headerByteCount {
+            let headerBytes = [UInt8](buffer.prefix(RemoteCameraControlPacket.headerByteCount))
+            let actualMagic = Array(headerBytes[0..<4])
+            guard actualMagic == RemoteCameraControlPacket.magic else {
+                buffer.removeAll(keepingCapacity: false)
+                throw RemoteCameraControlProtocolError.invalidMagic(actualMagic)
+            }
+
+            let version = headerBytes[4]
+            guard version == RemoteCameraControlPacket.currentVersion else {
+                buffer.removeAll(keepingCapacity: false)
+                throw RemoteCameraControlProtocolError.unsupportedVersion(version)
+            }
+
+            let rawType = headerBytes[5]
+            let payloadLength = (UInt16(headerBytes[6]) << 8) | UInt16(headerBytes[7])
+            guard payloadLength <= RemoteCameraControlPacket.maxPayloadByteCount else {
+                buffer.removeAll(keepingCapacity: false)
+                throw RemoteCameraControlProtocolError.payloadTooLarge(payloadLength)
+            }
+
+            let totalFrameLength = RemoteCameraControlPacket.headerByteCount + Int(payloadLength)
+            guard buffer.count >= totalFrameLength else {
+                break
+            }
+
+            let start = buffer.startIndex
+            let payloadStart = buffer.index(start, offsetBy: RemoteCameraControlPacket.headerByteCount)
+            let frameEnd = buffer.index(start, offsetBy: totalFrameLength)
+            let payloadBytes = [UInt8](buffer[payloadStart..<frameEnd])
+            buffer.removeSubrange(start..<frameEnd)
+
+            if rawType == RemoteCameraControlCommandType.pong.rawValue {
+                messages.append(.pong)
+            } else if rawType == RemoteCameraControlCommandType.cameraState.rawValue {
+                guard payloadLength == UInt16(RemoteCameraControlPacket.cameraStatePayloadByteCount) else {
+                    throw RemoteCameraControlProtocolError.invalidCameraStatePayloadLength(payloadLength)
+                }
+                guard let androidState = RemoteCameraAndroidState(rawValue: payloadBytes[0]) else {
+                    throw RemoteCameraControlProtocolError.invalidAndroidCameraState(payloadBytes[0])
+                }
+                let flags = RemoteCameraControlFlags(rawValue: payloadBytes[1])
+                let width = (UInt16(payloadBytes[2]) << 8) | UInt16(payloadBytes[3])
+                let height = (UInt16(payloadBytes[4]) << 8) | UInt16(payloadBytes[5])
+                let activeStreams = (UInt16(payloadBytes[6]) << 8) | UInt16(payloadBytes[7])
+                let seq =
+                    (UInt32(payloadBytes[8]) << 24) |
+                    (UInt32(payloadBytes[9]) << 16) |
+                    (UInt32(payloadBytes[10]) << 8) |
+                    UInt32(payloadBytes[11])
+
+                let event = RemoteCameraControlEvent(
+                    state: androidState,
+                    flags: flags,
+                    targetWidth: width,
+                    targetHeight: height,
+                    activeStreams: activeStreams,
+                    seq: seq
+                )
+                messages.append(.cameraState(event))
+            } else {
+                messages.append(.unknown(type: rawType, payload: Data(payloadBytes)))
+            }
+        }
+
+        return messages
+    }
+}
+
+// MARK: - Auto-Follow State Machine (Option 1: Full Auto + Manual Override Without Bounce-Back)
+
+public enum RemoteCameraAutoFollowCommand: Equatable, Sendable {
+    case startAutoStream(lens: RemoteCameraLens, collapsed: Bool)
+    case switchLens(lens: RemoteCameraLens)
+    case stopStream
+    case scheduleBackgroundNotification(lens: RemoteCameraLens)
+    case clearBackgroundNotification
+}
+
+public struct RemoteCameraAutoFollowStateMachine: Sendable {
+    public private(set) var lastKnownAndroidState: RemoteCameraAndroidState = .idle
+    public private(set) var lastSeq: UInt32?
+    public private(set) var awaitingInitialSnapshot: Bool = true
+    public private(set) var isAutoLaunchedSession: Bool = false
+    public private(set) var userOverrodeLensThisSession: Bool = false
+    public private(set) var suppressedActiveState: Bool = false
+    public private(set) var pendingBackgroundLens: RemoteCameraLens?
+    public private(set) var pendingBackgroundTimestamp: TimeInterval?
+
+    public init() {}
+
+    /// Call whenever the SCMC control TCP connection (re-)establishes.
+    public mutating func onControlConnected() {
+        lastSeq = nil
+        awaitingInitialSnapshot = true
+    }
+
+    /// Call when the Scrcpy session disconnects or auto-follow is turned off.
+    public mutating func resetAll() {
+        lastKnownAndroidState = .idle
+        lastSeq = nil
+        awaitingInitialSnapshot = true
+        isAutoLaunchedSession = false
+        userOverrodeLensThisSession = false
+        suppressedActiveState = false
+        pendingBackgroundLens = nil
+        pendingBackgroundTimestamp = nil
+    }
+
+    /// User manually opened the camera overlay from the Scrcpy menu.
+    public mutating func onUserManuallyStartedStream() {
+        isAutoLaunchedSession = false
+        userOverrodeLensThisSession = false
+        suppressedActiveState = false
+        pendingBackgroundLens = nil
+        pendingBackgroundTimestamp = nil
+    }
+
+    /// User manually tapped flip-camera inside the PiP overlay during an active session.
+    public mutating func onUserManuallyFlippedCamera() {
+        userOverrodeLensThisSession = true
+    }
+
+    /// User manually stopped streaming while Android may still hold the camera open.
+    public mutating func onUserManuallyStoppedStream() {
+        if lastKnownAndroidState != .idle {
+            suppressedActiveState = true
+        }
+        isAutoLaunchedSession = false
+        userOverrodeLensThisSession = false
+        pendingBackgroundLens = nil
+        pendingBackgroundTimestamp = nil
+    }
+
+    /// Processes an incoming `EVT_CAMERA_STATE` event from Android.
+    public mutating func handleEvent(
+        _ event: RemoteCameraControlEvent,
+        isStreaming: Bool,
+        currentLens: RemoteCameraLens,
+        isAppActive: Bool,
+        now: TimeInterval
+    ) -> [RemoteCameraAutoFollowCommand] {
+        // Deduplicate stale/repeated seq numbers unless the state changed (e.g., Android service restart).
+        if !awaitingInitialSnapshot,
+           let previousSeq = lastSeq,
+           event.seq <= previousSeq,
+           event.state == lastKnownAndroidState {
+            return []
+        }
+
+        let previousState = lastKnownAndroidState
+        let isInitialSnapshot = awaitingInitialSnapshot
+        awaitingInitialSnapshot = false
+        lastSeq = event.seq
+        lastKnownAndroidState = event.state
+
+        switch event.state {
+        case .backActive, .frontActive:
+            guard let desiredLens = event.state.lens else { return [] }
+
+            if suppressedActiveState {
+                return []
+            }
+
+            if !isAppActive {
+                let shouldNotify = (pendingBackgroundLens != desiredLens)
+                pendingBackgroundLens = desiredLens
+                pendingBackgroundTimestamp = now
+                return shouldNotify ? [.scheduleBackgroundNotification(lens: desiredLens)] : []
+            }
+
+            pendingBackgroundLens = nil
+            pendingBackgroundTimestamp = nil
+
+            if !isStreaming {
+                isAutoLaunchedSession = true
+                userOverrodeLensThisSession = false
+                return [.clearBackgroundNotification, .startAutoStream(lens: desiredLens, collapsed: true)]
+            }
+
+            if !userOverrodeLensThisSession && currentLens != desiredLens {
+                return [.switchLens(lens: desiredLens)]
+            }
+            return []
+
+        case .idle:
+            suppressedActiveState = false
+            pendingBackgroundLens = nil
+            pendingBackgroundTimestamp = nil
+
+            let isActiveFallingEdge = (!isInitialSnapshot && previousState != .idle)
+            if isStreaming && (isAutoLaunchedSession || isActiveFallingEdge) {
+                isAutoLaunchedSession = false
+                userOverrodeLensThisSession = false
+                return [.clearBackgroundNotification, .stopStream]
+            }
+
+            if !isStreaming {
+                isAutoLaunchedSession = false
+                userOverrodeLensThisSession = false
+            }
+            return [.clearBackgroundNotification]
+        }
+    }
+
+    /// Called when the user taps the local notification or foregrounds the app.
+    public mutating func onAppBecameActive(
+        isStreaming: Bool,
+        currentLens: RemoteCameraLens,
+        now: TimeInterval,
+        requestedLens: RemoteCameraLens? = nil,
+        pendingExpirySeconds: TimeInterval = 120
+    ) -> [RemoteCameraAutoFollowCommand] {
+        if suppressedActiveState {
+            pendingBackgroundLens = nil
+            pendingBackgroundTimestamp = nil
+            return [.clearBackgroundNotification]
+        }
+
+        var targetLens: RemoteCameraLens?
+        if let activeLens = lastKnownAndroidState.lens {
+            targetLens = activeLens
+        } else if let pending = pendingBackgroundLens,
+                  let ts = pendingBackgroundTimestamp,
+                  now - ts <= pendingExpirySeconds {
+            targetLens = pending
+        } else if let requested = requestedLens,
+                  let ts = pendingBackgroundTimestamp,
+                  now - ts <= pendingExpirySeconds {
+            targetLens = requested
+        }
+
+        pendingBackgroundLens = nil
+        pendingBackgroundTimestamp = nil
+
+        guard let resolvedLens = targetLens else {
+            return [.clearBackgroundNotification]
+        }
+
+        if !isStreaming {
+            isAutoLaunchedSession = true
+            userOverrodeLensThisSession = false
+            return [.clearBackgroundNotification, .startAutoStream(lens: resolvedLens, collapsed: true)]
+        }
+
+        if !userOverrodeLensThisSession && currentLens != resolvedLens {
+            return [.clearBackgroundNotification, .switchLens(lens: resolvedLens)]
+        }
+
+        return [.clearBackgroundNotification]
     }
 }

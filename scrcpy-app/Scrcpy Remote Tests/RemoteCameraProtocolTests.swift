@@ -349,6 +349,13 @@ struct RemoteCameraProtocolTests {
     // MARK: - Transfer Modes & Resolution Metadata
 
     @Test func transferModes_propertiesAndBitrates() {
+        #expect(RemoteCameraTransferMode.hevcAllIntra.wireCodec == .hevc)
+        #expect(RemoteCameraTransferMode.hevcAllIntra.wireCodec.rawValue == 0x04)
+        #expect(RemoteCameraTransferMode.hevcAllIntra.isAllIndependentFrames == true)
+        #expect(RemoteCameraTransferMode.hevcAllIntra.shortLabel == "I-265")
+        #expect(RemoteCameraTransferMode.hevcAllIntra.targetBitrateBps(for: .p720) == 16_000_000)
+        #expect(RemoteCameraTransferMode.hevcAllIntra.targetBitrateBps(for: .p1080) == 22_000_000)
+
         #expect(RemoteCameraTransferMode.h264AllIntra.wireCodec == .h264)
         #expect(RemoteCameraTransferMode.h264AllIntra.isAllIndependentFrames == true)
         #expect(RemoteCameraTransferMode.h264AllIntra.targetBitrateBps(for: .p720) == 20_000_000)
@@ -457,5 +464,235 @@ struct RemoteCameraProtocolTests {
         #expect(q.enqueueVideo(p1).droppedNonKeyframe == true)
         #expect(q.enqueueVideo(i1).packetToSendImmediately == i1)
         #expect(q.awaitingKeyframe == false)
+    }
+
+    // MARK: - HEVC (H.265, SCAM codec 0x04) HVCC-to-Annex-B
+
+    @Test func hevc_headerAndHvccToAnnexBPrependsVPSSPSPPS() throws {
+        // HEVC NAL types: VPS=32 (0x40), SPS=33 (0x42), PPS=34 (0x44), IDR_W_RADL=19 (0x26)
+        let vps = Data([0x40, 0x01, 0x0C, 0x01])
+        let sps = Data([0x42, 0x01, 0x01, 0x01, 0x60])
+        let pps = Data([0x44, 0x01, 0xC1, 0x73])
+        let idr = Data([0x26, 0x01, 0xAF, 0x08, 0x11])
+
+        var hvcc = Data()
+        var lenBE = UInt32(idr.count).bigEndian
+        hvcc.append(Data(bytes: &lenBE, count: 4))
+        hvcc.append(idr)
+
+        let converted = try RemoteCameraHEVCConverter.convertHVCCDataToAnnexB(
+            hvcc,
+            lengthSize: 4,
+            vpsList: [vps],
+            spsList: [sps],
+            ppsList: [pps],
+            forceKeyframe: false,
+            prependParameterSets: true
+        )
+
+        #expect(converted.isKeyframe == true)
+
+        var expected = Data()
+        expected.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        expected.append(vps)
+        expected.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        expected.append(sps)
+        expected.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        expected.append(pps)
+        expected.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        expected.append(idr)
+        #expect(converted.annexB == expected)
+
+        // Wrap in SCAM v1 packet with codec 0x04
+        let packet = try RemoteCameraHeader.makePacket(
+            codec: .hevc,
+            flags: [.keyframe],
+            rotationQuarters: .deg0,
+            width: 1920,
+            height: 1080,
+            ptsMs: 888,
+            payload: converted.annexB
+        )
+        let header = try RemoteCameraHeader.decode(packet)
+        #expect(header.codec == .hevc)
+        #expect(header.codec.rawValue == 0x04)
+        #expect(header.flags.contains(.keyframe))
+        #expect(header.payloadLength == UInt32(converted.annexB.count))
+    }
+
+    // MARK: - SCMC v1 Bidirectional Control Protocol
+
+    @Test func scmc_exactByteLayoutAndStreamFraming() throws {
+        let subscribe = [UInt8](RemoteCameraControlPacket.makeSubscribePacket())
+        #expect(subscribe == [0x53, 0x43, 0x4D, 0x43, 0x01, 0x01, 0x00, 0x00])
+
+        let ping = [UInt8](RemoteCameraControlPacket.makePingPacket())
+        #expect(ping == [0x53, 0x43, 0x4D, 0x43, 0x01, 0x02, 0x00, 0x00])
+
+        let pong = [UInt8](RemoteCameraControlPacket.makePongPacket())
+        #expect(pong == [0x53, 0x43, 0x4D, 0x43, 0x01, 0x03, 0x00, 0x00])
+
+        let event = RemoteCameraControlEvent(
+            state: .frontActive,
+            flags: [.filteredApplied],
+            targetWidth: 1280,     // 0x0500
+            targetHeight: 720,     // 0x02D0
+            activeStreams: 2,      // 0x0002
+            seq: 0x01020304
+        )
+        let frame = [UInt8](RemoteCameraControlPacket.makeCameraStatePacket(event))
+        #expect(frame.count == 20)
+        #expect(Array(frame[0..<4]) == [0x53, 0x43, 0x4D, 0x43])
+        #expect(frame[4] == 0x01)
+        #expect(frame[5] == 0x10)
+        #expect(Array(frame[6..<8]) == [0x00, 0x0C])
+        #expect(frame[8] == 0x02) // FRONT_ACTIVE
+        #expect(frame[9] == 0x01) // filtered_applied
+        #expect(Array(frame[10..<12]) == [0x05, 0x00])
+        #expect(Array(frame[12..<14]) == [0x02, 0xD0])
+        #expect(Array(frame[14..<16]) == [0x00, 0x02])
+        #expect(Array(frame[16..<20]) == [0x01, 0x02, 0x03, 0x04])
+
+        // Test coalesced + byte-by-byte fragmented parsing
+        var combined = Data()
+        combined.append(contentsOf: pong)
+        combined.append(contentsOf: frame)
+        combined.append(contentsOf: pong)
+
+        var parser = RemoteCameraControlFrameParser()
+        var decoded: [RemoteCameraControlMessage] = []
+        for byte in combined {
+            decoded.append(contentsOf: try parser.append(Data([byte])))
+        }
+        #expect(parser.bufferedByteCount == 0)
+        #expect(decoded == [.pong, .cameraState(event), .pong])
+    }
+
+    @Test func scmc_parserRejectsCorruptedHeader() {
+        var parser = RemoteCameraControlFrameParser()
+        #expect(throws: RemoteCameraControlProtocolError.invalidMagic([0x00, 0x43, 0x4D, 0x43])) {
+            _ = try parser.append(Data([0x00, 0x43, 0x4D, 0x43, 0x01, 0x03, 0x00, 0x00]))
+        }
+
+        var parser2 = RemoteCameraControlFrameParser()
+        #expect(throws: RemoteCameraControlProtocolError.invalidAndroidCameraState(0x09)) {
+            _ = try parser2.append(Data([
+                0x53, 0x43, 0x4D, 0x43, 0x01, 0x10, 0x00, 0x0C,
+                0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+            ]))
+        }
+    }
+
+    // MARK: - Auto-Follow State Machine (Option 1)
+
+    @Test func autoFollow_fullAutoStartSwitchStopAndManualOverride() {
+        var sm = RemoteCameraAutoFollowStateMachine()
+        sm.onControlConnected()
+
+        // 1. Initial IDLE snapshot does nothing
+        let c0 = sm.handleEvent(RemoteCameraControlEvent(state: .idle, seq: 1), isStreaming: false, currentLens: .back, isAppActive: true, now: 10)
+        #expect(c0 == [.clearBackgroundNotification])
+
+        // 2. Android opens back camera while foreground -> auto-launch collapsed mini pill
+        let c1 = sm.handleEvent(RemoteCameraControlEvent(state: .backActive, seq: 2), isStreaming: false, currentLens: .back, isAppActive: true, now: 11)
+        #expect(c1 == [.clearBackgroundNotification, .startAutoStream(lens: .back, collapsed: true)])
+        #expect(sm.isAutoLaunchedSession == true)
+
+        // 3. Android switches to front camera -> auto-switch lens
+        let c2 = sm.handleEvent(RemoteCameraControlEvent(state: .frontActive, seq: 3), isStreaming: true, currentLens: .back, isAppActive: true, now: 12)
+        #expect(c2 == [.switchLens(lens: .front)])
+
+        // 4. User manually flips camera on iPhone -> override respected, no bounce-back
+        sm.onUserManuallyFlippedCamera()
+        #expect(sm.userOverrodeLensThisSession == true)
+        let c3 = sm.handleEvent(RemoteCameraControlEvent(state: .backActive, seq: 4), isStreaming: true, currentLens: .front, isAppActive: true, now: 13)
+        #expect(c3.isEmpty)
+
+        // 5. Android closes camera (IDLE) -> auto-stop and reset override flag
+        let c4 = sm.handleEvent(RemoteCameraControlEvent(state: .idle, seq: 5), isStreaming: true, currentLens: .front, isAppActive: true, now: 14)
+        #expect(c4 == [.clearBackgroundNotification, .stopStream])
+        #expect(sm.userOverrodeLensThisSession == false)
+        #expect(sm.isAutoLaunchedSession == false)
+    }
+
+    @Test func autoFollow_manualBoundariesAndSuppression() {
+        var sm = RemoteCameraAutoFollowStateMachine()
+
+        // Manual start should NOT be closed by initial IDLE snapshot upon control reconnect.
+        sm.onUserManuallyStartedStream()
+        sm.onControlConnected()
+        let initialIdle = sm.handleEvent(RemoteCameraControlEvent(state: .idle, seq: 1), isStreaming: true, currentLens: .back, isAppActive: true, now: 100)
+        #expect(initialIdle == [.clearBackgroundNotification])
+
+        // Auto-launch then user manually stops while Android stays ACTIVE -> suppressed until IDLE
+        let autoStart = sm.handleEvent(RemoteCameraControlEvent(state: .backActive, seq: 2), isStreaming: false, currentLens: .back, isAppActive: true, now: 101)
+        #expect(autoStart == [.clearBackgroundNotification, .startAutoStream(lens: .back, collapsed: true)])
+
+        sm.onUserManuallyStoppedStream()
+        #expect(sm.suppressedActiveState == true)
+
+        let repeatActive = sm.handleEvent(RemoteCameraControlEvent(state: .frontActive, seq: 3), isStreaming: false, currentLens: .back, isAppActive: true, now: 102)
+        #expect(repeatActive.isEmpty)
+
+        // Android returns to IDLE -> clears suppression
+        _ = sm.handleEvent(RemoteCameraControlEvent(state: .idle, seq: 4), isStreaming: false, currentLens: .back, isAppActive: true, now: 103)
+        #expect(sm.suppressedActiveState == false)
+
+        // Next ACTIVE auto-launches again
+        let nextActive = sm.handleEvent(RemoteCameraControlEvent(state: .frontActive, seq: 5), isStreaming: false, currentLens: .back, isAppActive: true, now: 104)
+        #expect(nextActive == [.clearBackgroundNotification, .startAutoStream(lens: .front, collapsed: true)])
+    }
+
+    @Test func autoFollow_backgroundNotificationAndForegroundResume() {
+        var sm = RemoteCameraAutoFollowStateMachine()
+        sm.onControlConnected()
+
+        // App in background receives FRONT_ACTIVE -> schedule local notification, do not start capture
+        let bgCmds = sm.handleEvent(RemoteCameraControlEvent(state: .frontActive, seq: 1), isStreaming: false, currentLens: .back, isAppActive: false, now: 200)
+        #expect(bgCmds == [.scheduleBackgroundNotification(lens: .front)])
+
+        // Duplicate FRONT_ACTIVE in background should not spam duplicate notifications
+        let dupBg = sm.handleEvent(RemoteCameraControlEvent(state: .frontActive, seq: 2), isStreaming: false, currentLens: .back, isAppActive: false, now: 201)
+        #expect(dupBg.isEmpty)
+
+        // User taps notification / foregrounds app while Android is still active -> auto-start collapsed
+        let resumeCmds = sm.onAppBecameActive(isStreaming: false, currentLens: .back, now: 205, requestedLens: .front)
+        #expect(resumeCmds == [.clearBackgroundNotification, .startAutoStream(lens: .front, collapsed: true)])
+
+        // If Android returns to IDLE before user returns, foregrounding must NOT start stream
+        _ = sm.handleEvent(RemoteCameraControlEvent(state: .backActive, seq: 3), isStreaming: false, currentLens: .back, isAppActive: false, now: 300)
+        _ = sm.handleEvent(RemoteCameraControlEvent(state: .idle, seq: 4), isStreaming: false, currentLens: .back, isAppActive: false, now: 305)
+        let staleResume = sm.onAppBecameActive(isStreaming: false, currentLens: .back, now: 310, requestedLens: .back)
+        #expect(staleResume == [.clearBackgroundNotification])
+    }
+
+    // MARK: - ADB Video Codec & Encoder Chinese Annotations
+
+    @Test func adbEncoderAnnotations_labelsAndHardwareFirstSorting() {
+        #expect(ADBVideoCodec.h264.displayName == "H.264（延迟最短 · 通用稳定）")
+        #expect(ADBVideoCodec.h265.displayName == "H.265 / HEVC（同码率画质更高 · 均衡推荐）")
+
+        let hwAvc = ADBVideoEncoderAnnotation.describe(encoderName: "c2.qti.avc.encoder", mediaType: "video/avc")
+        #expect(hwAvc.label == "硬件编码 · 延迟最短")
+        #expect(hwAvc.isSoftware == false)
+
+        let hwHevc = ADBVideoEncoderAnnotation.describe(encoderName: "c2.qti.hevc.encoder", mediaType: "video/hevc")
+        #expect(hwHevc.label == "硬件编码 · 画质与延迟均衡")
+        #expect(hwHevc.isSoftware == false)
+
+        let hwCq = ADBVideoEncoderAnnotation.describe(encoderName: "c2.qti.hevc.encoder.cq", mediaType: "video/hevc")
+        #expect(hwCq.label == "硬件编码 · 画质最高（恒定质量，码率波动较大）")
+        #expect(hwCq.isSoftware == false)
+
+        let swC2 = ADBVideoEncoderAnnotation.describe(encoderName: "c2.android.avc.encoder", mediaType: "video/avc")
+        let swGoogle = ADBVideoEncoderAnnotation.describe(encoderName: "c2.google.hevc.encoder", mediaType: "video/hevc")
+        let swOmx = ADBVideoEncoderAnnotation.describe(encoderName: "OMX.google.h264.encoder", mediaType: "video/avc")
+        for sw in [swC2, swGoogle, swOmx] {
+            #expect(sw.label == "软件编码 · 延迟高/耗电（不推荐）")
+            #expect(sw.isSoftware == true)
+            #expect(sw.sortRank > hwCq.sortRank)
+            #expect(sw.sortRank > hwHevc.sortRank)
+            #expect(sw.sortRank > hwAvc.sortRank)
+        }
     }
 }

@@ -262,6 +262,18 @@ struct SettingsView: View {
     @EnvironmentObject var appSettings: AppSettings
     @StateObject private var logManager = AppLogManager.shared
     @Environment(\.presentationMode) var presentationMode
+    @AppStorage(RemoteCameraSettings.transferModeKey) private var remoteCamModeRaw: String = RemoteCameraTransferMode.h264AllIntra.rawValue
+    @AppStorage(RemoteCameraSettings.resolutionKey) private var remoteCamResolutionRaw: String = RemoteCameraResolution.p720.rawValue
+    @AppStorage(RemoteCameraSettings.portKey) private var remoteCamPortStored: Int = Int(RemoteCameraHeader.defaultPort)
+    @AppStorage(RemoteCameraSettings.autoFollowCameraKey) private var remoteCamAutoFollow: Bool = true
+
+    private var remoteCameraSummaryText: String {
+        let mode = RemoteCameraTransferMode(rawValue: remoteCamModeRaw) ?? RemoteCameraSettings.transferMode
+        let res = RemoteCameraResolution(rawValue: remoteCamResolutionRaw) ?? RemoteCameraSettings.preferredResolution
+        let port = (remoteCamPortStored > 0 && remoteCamPortStored <= Int(UInt16.max)) ? remoteCamPortStored : Int(RemoteCameraHeader.defaultPort)
+        let followTag = remoteCamAutoFollow ? "自动跟随" : "手动"
+        return "\(mode.shortLabel) · \(res.shortLabel) · \(followTag) · :\(port)"
+    }
 
     // Check if there are any ADB type sessions
     private var hasADBSessions: Bool {
@@ -316,9 +328,10 @@ struct SettingsView: View {
                         HStack {
                             Text("Remote Camera")
                             Spacer()
-                            Text("\(RemoteCameraSettings.transferMode.shortLabel) · \(RemoteCameraSettings.preferredResolution.shortLabel) · :\(RemoteCameraSettings.defaultPort)")
+                            Text(remoteCameraSummaryText)
                                 .foregroundColor(.secondary)
                                 .font(.caption)
+                                .lineLimit(1)
                         }
                     }
                 }
@@ -2384,15 +2397,24 @@ struct RemoteCameraSettingsView: View {
     @State private var selectedResolution: RemoteCameraResolution = RemoteCameraSettings.preferredResolution
     @State private var selectedRotation: RemoteCameraRotation = RemoteCameraSettings.defaultRotation
     @State private var mirrorFront: Bool = RemoteCameraSettings.mirrorFrontCamera
+    @State private var autoFollowCamera: Bool = RemoteCameraSettings.autoFollowCamera
+    @State private var isLoadingFromStore: Bool = false
 
     var body: some View {
         Form {
             Section(
-                header: Text("SCAM v1 Endpoint"),
-                footer: Text("Default TCP port on the Android virtual camera receiver (default: 19527). The target host is auto-filled from your active Scrcpy session.")
+                header: Text("自动跟随与后台提醒"),
+                footer: Text("开启后，Scrcpy 连接 Android 时自动维持轻量控制连接（复用 19527 端口，未推流时不启动相机、零相机耗电）。Android 打开摄像头时自动以折叠迷你小窗拉起对应前/后摄；App 在后台或锁屏时通过本地通知提醒一键开启。")
+            ) {
+                Toggle("自动跟随 Android 摄像头", isOn: $autoFollowCamera)
+            }
+
+            Section(
+                header: Text("SCAM / SCMC 连接地址"),
+                footer: Text("Android 虚拟摄像头接收端 TCP 端口（默认 19527，音视频推流与 SCMC 状态控制复用）。目标 IP 默认自动读取当前活跃 Scrcpy 会话。")
             ) {
                 HStack {
-                    Text("Default Port")
+                    Text("默认端口")
                     Spacer()
                     TextField("19527", text: $portText)
                         .keyboardType(.numberPad)
@@ -2402,61 +2424,125 @@ struct RemoteCameraSettingsView: View {
             }
 
             Section(
-                header: Text("Encoding & Resolution"),
-                footer: Text(selectedTransferMode.detailDescription)
+                header: Text("编码与码率模式（点击立即切换）"),
+                footer: Text("当前已选：\(selectedTransferMode.displayName)。切换后立即热更新编码流并持久化保存。")
             ) {
-                Picker("Transfer Mode", selection: $selectedTransferMode) {
-                    ForEach(RemoteCameraTransferMode.allCases, id: \.rawValue) { mode in
-                        Text(mode.displayName).tag(mode)
+                ForEach(RemoteCameraTransferMode.allCases) { mode in
+                    Button(action: {
+                        selectedTransferMode = mode
+                    }) {
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(mode.displayName)
+                                    .font(.body)
+                                    .foregroundColor(.primary)
+                                Text(mode.detailDescription)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if selectedTransferMode == mode {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.blue)
+                                    .padding(.top, 2)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .padding(.vertical, 2)
                     }
+                    .buttonStyle(.plain)
                 }
+            }
 
-                Picker("Capture Resolution", selection: $selectedResolution) {
-                    ForEach(RemoteCameraResolution.allCases, id: \.rawValue) { res in
-                        Text(res.displayName).tag(res)
+            Section(header: Text("分辨率、旋转与镜像")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("采集分辨率")
+                        .font(.subheadline)
+                    Picker("采集分辨率", selection: $selectedResolution) {
+                        ForEach(RemoteCameraResolution.allCases) { res in
+                            Text(res.displayName).tag(res)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
+                .padding(.vertical, 2)
 
-                Picker("Default Rotation", selection: $selectedRotation) {
-                    ForEach(RemoteCameraRotation.allCases, id: \.rawValue) { rot in
-                        Text(rot.label).tag(rot)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("默认画面旋转")
+                        .font(.subheadline)
+                    Picker("默认画面旋转", selection: $selectedRotation) {
+                        ForEach(RemoteCameraRotation.allCases) { rot in
+                            Text(rot.label).tag(rot)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
+                .padding(.vertical, 2)
 
-                Toggle("Mirror Front Camera by Default", isOn: $mirrorFront)
+                Toggle("前置摄像头默认水平镜像", isOn: $mirrorFront)
             }
 
             Section {
-                Button("Reset to Defaults") {
+                Button("恢复默认设置") {
                     portText = "\(RemoteCameraHeader.defaultPort)"
                     selectedTransferMode = .h264AllIntra
                     selectedResolution = .p720
                     selectedRotation = .deg0
                     mirrorFront = true
+                    autoFollowCamera = true
                     persistSettings()
                 }
             }
         }
         .navigationBarTitle("Remote Camera", displayMode: .inline)
-        .onChange(of: portText) { _ in persistSettings() }
-        .onChange(of: selectedTransferMode) { _ in persistSettings() }
-        .onChange(of: selectedResolution) { _ in persistSettings() }
-        .onChange(of: selectedRotation) { _ in persistSettings() }
-        .onChange(of: mirrorFront) { _ in persistSettings() }
+        .onAppear {
+            loadFromStore()
+        }
+        .onChange(of: portText) { _ in persistIfNotLoading() }
+        .onChange(of: selectedTransferMode) { _ in persistIfNotLoading() }
+        .onChange(of: selectedResolution) { _ in persistIfNotLoading() }
+        .onChange(of: selectedRotation) { _ in persistIfNotLoading() }
+        .onChange(of: mirrorFront) { _ in persistIfNotLoading() }
+        .onChange(of: autoFollowCamera) { _ in persistIfNotLoading() }
+    }
+
+    private func loadFromStore() {
+        isLoadingFromStore = true
+        portText = "\(RemoteCameraSettings.defaultPort)"
+        selectedTransferMode = RemoteCameraSettings.transferMode
+        selectedResolution = RemoteCameraSettings.preferredResolution
+        selectedRotation = RemoteCameraSettings.defaultRotation
+        mirrorFront = RemoteCameraSettings.mirrorFrontCamera
+        autoFollowCamera = RemoteCameraSettings.autoFollowCamera
+        DispatchQueue.main.async {
+            isLoadingFromStore = false
+        }
+    }
+
+    private func persistIfNotLoading() {
+        guard !isLoadingFromStore else { return }
+        persistSettings()
     }
 
     private func persistSettings() {
+        var parsedPort: UInt16?
         if let parsed = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
             RemoteCameraSettings.defaultPort = parsed
+            parsedPort = parsed
         }
         RemoteCameraSettings.transferMode = selectedTransferMode
         RemoteCameraSettings.preferredResolution = selectedResolution
         RemoteCameraSettings.defaultRotation = selectedRotation
         RemoteCameraSettings.mirrorFrontCamera = mirrorFront
+        RemoteCameraSettings.autoFollowCamera = autoFollowCamera
         RemoteCameraOverlayController.shared.applyLiveSettings(
             transferMode: selectedTransferMode,
             resolution: selectedResolution,
-            rotation: selectedRotation
+            rotation: selectedRotation,
+            mirrorFront: mirrorFront,
+            port: parsedPort,
+            autoFollow: autoFollowCamera
         )
     }
 }

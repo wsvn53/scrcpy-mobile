@@ -212,7 +212,7 @@ struct SessionCreateView: View {
                             }
                         Picker("Video Codec", selection: $selectedVideoCodec) {
                             ForEach(ADBVideoCodec.allCases, id: \.self) { codec in
-                                Text(codec.rawValue)
+                                Text(codec.displayName).tag(codec)
                             }
                         }
                         .onChange(of: selectedVideoCodec) { newValue in
@@ -236,8 +236,9 @@ struct SessionCreateView: View {
                                 HStack {
                                     Text("Video Encoder")
                                     Spacer()
-                                    Text(sessionModel.adbOptions.videoEncoder.isEmpty ? NSLocalizedString("Default", comment: "Default option label") : sessionModel.adbOptions.videoEncoder)
+                                    Text(sessionModel.adbOptions.videoEncoder.isEmpty ? "默认（自动硬件编码）" : sessionModel.adbOptions.videoEncoder)
                                         .foregroundColor(sessionModel.adbOptions.videoEncoder.isEmpty ? .secondary : .primary)
+                                        .lineLimit(1)
                                 }
                             }
                         }
@@ -655,11 +656,16 @@ struct VideoEncoderSelectionView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Form {
-                    Section(header: Text("Encoder Options")) {
+                    Section(header: Text("推荐默认选项")) {
                         HStack {
-                            Text("Default Encoder")
-                                .font(.body)
-                                .foregroundColor(.primary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(ADBVideoEncoderAnnotation.defaultOptionLabel)
+                                    .font(.body)
+                                    .foregroundColor(.primary)
+                                Text("由 scrcpy 自动匹配当前编码格式最优硬件编码器")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                             Spacer()
                             if selectedEncoder.isEmpty {
                                 Image(systemName: "checkmark")
@@ -668,7 +674,6 @@ struct VideoEncoderSelectionView: View {
                         }
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            // Add haptic feedback
                             let impactFeedback = UIImpactFeedbackGenerator(style: .light)
                             impactFeedback.impactOccurred()
                             
@@ -687,15 +692,23 @@ struct VideoEncoderSelectionView: View {
                     }
                     
                     if !encoders.isEmpty {
-                        Section(header: Text("Detected Encoders")) {
+                        Section(header: Text("已检测到的编码器（硬件优先 · 软编沉底）")) {
                             ForEach(encoders, id: \.encoderName) { encoder in
+                                let info = ADBVideoEncoderAnnotation.describe(
+                                    encoderName: encoder.encoderName,
+                                    mediaType: encoder.mediaType
+                                )
                                 HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: 3) {
                                         Text(encoder.encoderName)
                                             .font(.body)
-                                            .foregroundColor(.primary)
-                                        Text(encoder.mediaType)
+                                            .foregroundColor(info.isSoftware ? .secondary : .primary)
+                                        Text(info.label)
                                             .font(.caption)
+                                            .fontWeight(.medium)
+                                            .foregroundColor(info.isSoftware ? .orange : .green)
+                                        Text(encoder.mediaType)
+                                            .font(.caption2)
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
@@ -706,7 +719,6 @@ struct VideoEncoderSelectionView: View {
                                 }
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    // Add haptic feedback
                                     let impactFeedback = UIImpactFeedbackGenerator(style: .light)
                                     impactFeedback.impactOccurred()
                                     
@@ -764,10 +776,19 @@ struct VideoEncoderSelectionView: View {
                 isLoading = false
                 
                 if success {
-                    // Filter to only show video encoders (mediaType starts with "video/")
-                    encoders = detector.mediaEncoders.filter { encoder in
-                        encoder.mediaType.lowercased().hasPrefix("video/")
-                    }
+                    // Filter to video encoders and sort: hardware encoders first, software encoders last.
+                    encoders = detector.mediaEncoders
+                        .filter { encoder in
+                            encoder.mediaType.lowercased().hasPrefix("video/")
+                        }
+                        .sorted { lhs, rhs in
+                            let leftInfo = ADBVideoEncoderAnnotation.describe(encoderName: lhs.encoderName, mediaType: lhs.mediaType)
+                            let rightInfo = ADBVideoEncoderAnnotation.describe(encoderName: rhs.encoderName, mediaType: rhs.mediaType)
+                            if leftInfo.sortRank != rightInfo.sortRank {
+                                return leftInfo.sortRank < rightInfo.sortRank
+                            }
+                            return lhs.encoderName.localizedCaseInsensitiveCompare(rhs.encoderName) == .orderedAscending
+                        }
                 } else {
                     var fullErrorMessage = error?.localizedDescription ?? NSLocalizedString("Failed to detect encoders. Please check your connection and try again.", comment: "Detection failure default message")
                     

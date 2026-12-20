@@ -220,6 +220,11 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 // 我们用 .playback + .mixWithOthers 覆盖,与 scrcpy/VNC 音频共存）。
                 BackgroundKeepAliveManager.shared.sessionConnected()
 
+                // Android 会话连通后，若开启了「自动跟随 Android 摄像头」，启动轻量 SCMC 控制连接。
+                if self.currentSession?.deviceType == .adb {
+                    RemoteCameraOverlayController.shared.handleScrcpySessionConnected(host: self.defaultRemoteCameraHost())
+                }
+
                 // 连接成功后,如果启用了自动重连,保存当前会话
                 self.saveCurrentSessionIfAutoReconnectEnabled()
 
@@ -242,6 +247,10 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 }
 
                 BackgroundKeepAliveManager.shared.sessionConnected()
+
+                if self.currentSession?.deviceType == .adb {
+                    RemoteCameraOverlayController.shared.handleScrcpySessionConnected(host: self.defaultRemoteCameraHost())
+                }
 
                 // 连接成功后,如果启用了自动重连,保存当前会话
                 self.saveCurrentSessionIfAutoReconnectEnabled()
@@ -775,8 +784,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         isConnecting = false
         connectionStartTime = nil
 
-        // Stop remote camera streaming and dismiss PiP overlay cleanly when session disconnects.
-        RemoteCameraOverlayController.shared.stopAndDismiss()
+        // Stop remote camera streaming, SCMC control link, and dismiss PiP overlay cleanly when session disconnects.
+        RemoteCameraOverlayController.shared.handleScrcpySessionDisconnected()
 
         // Stop the silent-audio keep-alive engine if it was running —
         // there is nothing left to keep alive once the session is gone.
