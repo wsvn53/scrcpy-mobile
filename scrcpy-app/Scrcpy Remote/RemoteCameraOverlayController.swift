@@ -84,7 +84,7 @@ private extension RemoteCameraLens {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.syncAutoFollowControlConnection()
+                self?.syncControlChannelConnection()
             }
 
             self.becameActiveObserver = NotificationCenter.default.addObserver(
@@ -124,11 +124,12 @@ private extension RemoteCameraLens {
             let trimmed = host?.trimmingCharacters(in: .whitespacesAndNewlines)
             self.activeSessionHost = (trimmed?.isEmpty == false) ? trimmed : nil
             self.isScrcpySessionConnected = true
+            RemoteHapticPlayer.shared.setSessionActive(true)
 
             if RemoteCameraSettings.autoFollowCamera {
                 self.requestNotificationPermissionIfNeeded()
             }
-            self.syncAutoFollowControlConnection()
+            self.syncControlChannelConnection()
         }
     }
 
@@ -140,6 +141,7 @@ private extension RemoteCameraLens {
             self.customHost = nil
             self.customPort = nil
             self.pendingNotificationTapLens = nil
+            RemoteHapticPlayer.shared.setSessionActive(false)
             self.controlClient.stop()
             self.autoFollowStateMachine.resetAll()
             self.clearBackgroundCameraNotification()
@@ -154,13 +156,27 @@ private extension RemoteCameraLens {
             if enabled {
                 self.configureLifecycleAndNotifications()
                 self.requestNotificationPermissionIfNeeded()
-                self.syncAutoFollowControlConnection()
             } else {
-                self.controlClient.stop()
                 self.autoFollowStateMachine.resetAll()
                 self.pendingNotificationTapLens = nil
                 self.clearBackgroundCameraNotification()
             }
+            self.syncControlChannelConnection()
+        }
+    }
+
+    /// Called when the user toggles「同步安卓震动反馈」in Settings.
+    /// Applies immediately without reconnecting Scrcpy.
+    public func setHapticSyncEnabled(_ enabled: Bool) {
+        RemoteHapticSettings.syncAndroidHaptics = enabled
+        runOnMain {
+            let currentEnabled = RemoteHapticSettings.syncAndroidHaptics
+            if !currentEnabled {
+                RemoteHapticPlayer.shared.stopActiveContinuous()
+            } else {
+                self.configureLifecycleAndNotifications()
+            }
+            self.syncControlChannelConnection()
         }
     }
 
@@ -209,7 +225,7 @@ private extension RemoteCameraLens {
 
             if let port = port, port > 0, self.customPort == nil {
                 // Rebuild lightweight control connection when default port changes.
-                self.syncAutoFollowControlConnection()
+                self.syncControlChannelConnection()
                 if self.isActive, !self.streamer.targetHost.isEmpty, self.streamer.targetPort != port {
                     self.streamer.updateEndpoint(host: self.streamer.targetHost, port: port)
                 }
@@ -321,20 +337,35 @@ private extension RemoteCameraLens {
         }
     }
 
-    // MARK: - SCMC Auto-Follow Orchestration
+    // MARK: - SCMC Control Channel (Camera Auto-Follow + Android Haptics)
 
     private func setupControlClientCallbacks() {
         controlClient.onConnected = { [weak self] in
             self?.autoFollowStateMachine.onControlConnected()
         }
 
+        controlClient.onDisconnected = {
+            RemoteHapticPlayer.shared.stopActiveContinuous()
+        }
+
         controlClient.onCameraStateEvent = { [weak self] event in
             self?.handleControlCameraStateEvent(event)
         }
+
+        controlClient.onHapticEvent = { event in
+            RemoteHapticPlayer.shared.handleEvent(event)
+        }
     }
 
-    private func syncAutoFollowControlConnection() {
-        guard isScrcpySessionConnected, RemoteCameraSettings.autoFollowCamera else {
+    /// Keeps SCMC connected during an active ADB session whenever either camera auto-follow
+    /// or Android haptic sync is enabled; disconnects cleanly when both are off or session ends.
+    private func syncControlChannelConnection() {
+        let shouldConnect = SCMCControlPolicy.shouldConnect(
+            isScrcpySessionConnected: isScrcpySessionConnected,
+            autoFollowCamera: RemoteCameraSettings.autoFollowCamera,
+            syncAndroidHaptics: RemoteHapticSettings.syncAndroidHaptics
+        )
+        guard shouldConnect else {
             controlClient.stop()
             return
         }
@@ -547,7 +578,7 @@ private extension RemoteCameraLens {
             self.customPort = parsedPort
 
             // Rebuild lightweight SCMC control connection when endpoint changes.
-            self.syncAutoFollowControlConnection()
+            self.syncControlChannelConnection()
 
             if self.streamer.state.isActive {
                 self.streamer.updateEndpoint(host: hostText, port: parsedPort)

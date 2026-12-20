@@ -583,6 +583,209 @@ struct RemoteCameraProtocolTests {
         }
     }
 
+    // MARK: - SCMC v1 EVT_HAPTIC (0x11) Real Capture Vectors, Bounds & Policy
+
+    @Test func scmcHaptic_realDeviceCaptureVectorsRoundTripAndFragmentedStream() throws {
+        // Real PKX110 capture #1: transient click/touch
+        let transientHex: [UInt8] = [
+            0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0C,
+            0x01, 0x80, 0xBF, 0x01, 0x00, 0x0C, 0x00, 0x07,
+            0x00, 0x00, 0x00, 0x05
+        ]
+        let expectedTransient = RemoteHapticEvent(
+            kind: .transient,
+            intensity: 128,
+            sharpness: 191,
+            usage: .touch,
+            durationMs: 12,
+            effectId: 7,
+            seq: 5
+        )
+        #expect([UInt8](RemoteCameraControlPacket.makeHapticPacket(expectedTransient)) == transientHex)
+
+        // Real PKX110 capture #2: continuous notification vibration (signed effect_id = -1)
+        let continuousHex: [UInt8] = [
+            0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0C,
+            0x02, 0xD9, 0x6B, 0x03, 0x00, 0xC8, 0xFF, 0xFF,
+            0x00, 0x00, 0x00, 0x0A
+        ]
+        let expectedContinuous = RemoteHapticEvent(
+            kind: .continuous,
+            intensity: 217,
+            sharpness: 107,
+            usage: .notification,
+            durationMs: 200,
+            effectId: -1,
+            seq: 10
+        )
+        #expect([UInt8](RemoteCameraControlPacket.makeHapticPacket(expectedContinuous)) == continuousHex)
+
+        // Real PKX110 capture #3: stop continuous vibration
+        let stopHex: [UInt8] = [
+            0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0C,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+            0x00, 0x00, 0x00, 0x0B
+        ]
+        let expectedStop = RemoteHapticEvent(
+            kind: .stop,
+            intensity: 0,
+            sharpness: 0,
+            usage: .unknown,
+            durationMs: 0,
+            effectId: -1,
+            seq: 11
+        )
+        #expect([UInt8](RemoteCameraControlPacket.makeHapticPacket(expectedStop)) == stopHex)
+
+        // Multiplexed stream (pong + camera state + 3 haptic frames) fed byte-by-byte
+        let camEvent = RemoteCameraControlEvent(state: .backActive, flags: [], targetWidth: 1280, targetHeight: 720, activeStreams: 1, seq: 1)
+        var combined = Data()
+        combined.append(RemoteCameraControlPacket.makePongPacket())
+        combined.append(RemoteCameraControlPacket.makeCameraStatePacket(camEvent))
+        combined.append(contentsOf: transientHex)
+        combined.append(contentsOf: continuousHex)
+        combined.append(contentsOf: stopHex)
+
+        var parser = RemoteCameraControlFrameParser()
+        var decoded: [RemoteCameraControlMessage] = []
+        for byte in combined {
+            decoded.append(contentsOf: try parser.append(Data([byte])))
+        }
+
+        #expect(parser.bufferedByteCount == 0)
+        #expect(decoded == [
+            .pong,
+            .cameraState(camEvent),
+            .haptic(expectedTransient),
+            .haptic(expectedContinuous),
+            .haptic(expectedStop)
+        ])
+    }
+
+    @Test func scmcHaptic_boundsTruncatedInvalidPayloadLengthUnknownKindAndSignedEffectId() throws {
+        // Truncated 19-byte haptic frame buffers until final byte arrives
+        let validFrame: [UInt8] = [
+            0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0C,
+            0x01, 0x80, 0xBF, 0x02, 0x00, 0x0F, 0x80, 0x00, // effect_id = -32768 (Int16.min), usage = ime(2)
+            0x00, 0x00, 0x00, 0x2A
+        ]
+        var truncParser = RemoteCameraControlFrameParser()
+        let partial = try truncParser.append(Data(validFrame.prefix(19)))
+        #expect(partial.isEmpty)
+        #expect(truncParser.bufferedByteCount == 19)
+        let completed = try truncParser.append(Data(validFrame.suffix(1)))
+        #expect(truncParser.bufferedByteCount == 0)
+        #expect(completed == [.haptic(RemoteHapticEvent(
+            kind: .transient,
+            intensity: 0x80,
+            sharpness: 0xBF,
+            usage: .ime,
+            durationMs: 15,
+            effectId: Int16.min,
+            seq: 42
+        ))])
+
+        // Positive signed Int16.max effect_id + unknown future usage falls back to .unknown
+        let maxEffectFrame: [UInt8] = [
+            0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0C,
+            0x01, 0xFF, 0x00, 0x7F, 0x00, 0x14, 0x7F, 0xFF, // usage=0x7F -> .unknown, effect_id=32767
+            0x00, 0x00, 0x00, 0x2B
+        ]
+        var maxParser = RemoteCameraControlFrameParser()
+        let maxMsgs = try maxParser.append(Data(maxEffectFrame))
+        #expect(maxMsgs == [.haptic(RemoteHapticEvent(
+            kind: .transient,
+            intensity: 255,
+            sharpness: 0,
+            usage: .unknown,
+            durationMs: 20,
+            effectId: Int16.max,
+            seq: 43
+        ))])
+
+        // Invalid payload_len (11 bytes instead of 12)
+        var shortLenParser = RemoteCameraControlFrameParser()
+        #expect(throws: RemoteCameraControlProtocolError.invalidHapticPayloadLength(11)) {
+            _ = try shortLenParser.append(Data([
+                0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0B,
+                0x01, 0x80, 0x80, 0x01, 0x00, 0x0C, 0xFF, 0xFF, 0x00, 0x00, 0x00
+            ]))
+        }
+
+        // Invalid payload_len (13 bytes instead of 12)
+        var longLenParser = RemoteCameraControlFrameParser()
+        #expect(throws: RemoteCameraControlProtocolError.invalidHapticPayloadLength(13)) {
+            _ = try longLenParser.append(Data([
+                0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0D,
+                0x01, 0x80, 0x80, 0x01, 0x00, 0x0C, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00
+            ]))
+        }
+
+        // Unknown haptic kind (0x03)
+        var badKindParser = RemoteCameraControlFrameParser()
+        #expect(throws: RemoteCameraControlProtocolError.invalidHapticKind(0x03)) {
+            _ = try badKindParser.append(Data([
+                0x53, 0x43, 0x4D, 0x43, 0x01, 0x11, 0x00, 0x0C,
+                0x03, 0x80, 0x80, 0x01, 0x00, 0x0C, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01
+            ]))
+        }
+
+        // Unsupported protocol version (0x02) on haptic frame
+        var badVerParser = RemoteCameraControlFrameParser()
+        #expect(throws: RemoteCameraControlProtocolError.unsupportedVersion(0x02)) {
+            _ = try badVerParser.append(Data([
+                0x53, 0x43, 0x4D, 0x43, 0x02, 0x11, 0x00, 0x0C,
+                0x01, 0x80, 0x80, 0x01, 0x00, 0x0C, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01
+            ]))
+        }
+    }
+
+    @Test func remoteHapticMath_scalingAndClampingBounds() {
+        // Real transient vector at 100% scale: intensity=128/255, sharpness=191/255, duration=12ms -> clamped 0.03s
+        let p1 = RemoteHapticMath.resolve(intensityByte: 128, sharpnessByte: 191, durationMs: 12, userScale: 1.0)
+        #expect(abs(p1.intensity - (128.0 / 255.0)) < 0.0001)
+        #expect(abs(p1.sharpness - (191.0 / 255.0)) < 0.0001)
+        #expect(abs(p1.duration - 0.03) < 0.0001)
+
+        // Real continuous notification vector at 150% scale: 217/255 * 1.5 = 1.276 -> clamped to 1.0, duration=200ms -> 0.2s
+        let p2 = RemoteHapticMath.resolve(intensityByte: 217, sharpnessByte: 107, durationMs: 200, userScale: 1.5)
+        #expect(abs(p2.intensity - 1.0) < 0.0001)
+        #expect(abs(p2.sharpness - (107.0 / 255.0)) < 0.0001)
+        #expect(abs(p2.duration - 0.2) < 0.0001)
+
+        // Lower bound clamping: intensity=0 -> 0.05; duration=0 -> 0.03; out-of-range userScale=0.1 -> clamped to 0.5
+        let pLow = RemoteHapticMath.resolve(intensityByte: 0, sharpnessByte: 0, durationMs: 0, userScale: 0.1)
+        #expect(abs(pLow.intensity - 0.05) < 0.0001)
+        #expect(abs(pLow.sharpness - 0.0) < 0.0001)
+        #expect(abs(pLow.duration - 0.03) < 0.0001)
+
+        // 50% scale on mid-high intensity (200/255 * 0.5 = 0.39215)
+        let pHalf = RemoteHapticMath.resolve(intensityByte: 200, sharpnessByte: 255, durationMs: 6500, userScale: 0.5)
+        #expect(abs(pHalf.intensity - ((200.0 / 255.0) * 0.5)) < 0.0001)
+        #expect(abs(pHalf.sharpness - 1.0) < 0.0001)
+        #expect(abs(pHalf.duration - 5.0) < 0.0001)
+
+        // User scale clamp boundaries
+        #expect(RemoteHapticMath.clampScale(0.2) == 0.5)
+        #expect(RemoteHapticMath.clampScale(1.0) == 1.0)
+        #expect(RemoteHapticMath.clampScale(2.5) == 1.5)
+        #expect(RemoteHapticMath.clampScale(.nan) == 1.0)
+    }
+
+    @Test func scmcControlPolicy_allFourFeatureCombinationsAndDisconnectedSession() {
+        // Active ADB session: connect whenever EITHER autoFollowCamera OR syncAndroidHaptics is enabled
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: true, autoFollowCamera: false, syncAndroidHaptics: true) == true)
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: true, autoFollowCamera: true, syncAndroidHaptics: false) == true)
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: true, autoFollowCamera: true, syncAndroidHaptics: true) == true)
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: true, autoFollowCamera: false, syncAndroidHaptics: false) == false)
+
+        // Disconnected session: always disconnect regardless of toggles
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: false, autoFollowCamera: true, syncAndroidHaptics: true) == false)
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: false, autoFollowCamera: true, syncAndroidHaptics: false) == false)
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: false, autoFollowCamera: false, syncAndroidHaptics: true) == false)
+        #expect(SCMCControlPolicy.shouldConnect(isScrcpySessionConnected: false, autoFollowCamera: false, syncAndroidHaptics: false) == false)
+    }
+
     // MARK: - Auto-Follow State Machine (Option 1)
 
     @Test func autoFollow_fullAutoStartSwitchStopAndManualOverride() {

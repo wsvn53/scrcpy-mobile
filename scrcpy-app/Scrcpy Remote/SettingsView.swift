@@ -160,6 +160,23 @@ class AppSettings: ObservableObject {
             )
         }
     }
+
+    @AppStorage(RemoteHapticSettings.syncEnabledKey)
+    var syncAndroidHaptics: Bool = RemoteHapticSettings.defaultSyncEnabled {
+        didSet {
+            RemoteCameraOverlayController.shared.setHapticSyncEnabled(syncAndroidHaptics)
+        }
+    }
+
+    @AppStorage(RemoteHapticSettings.intensityScaleKey)
+    var hapticIntensityScale: Double = RemoteHapticSettings.defaultIntensityScale {
+        didSet {
+            let clamped = RemoteHapticMath.clampScale(hapticIntensityScale)
+            if abs(clamped - hapticIntensityScale) > 0.0001 {
+                hapticIntensityScale = clamped
+            }
+        }
+    }
     
     // Logging related settings
     @AppStorage("settings.logging.enabled")
@@ -428,6 +445,29 @@ struct SettingsView: View {
                         NSLocalizedString("Prevent Accidental Edge Gestures (Swipe Twice to Exit)", comment: "Defer screen edge gestures toggle"),
                         isOn: $appSettings.deferEdgeGestures
                     )
+
+                    Toggle(
+                        NSLocalizedString("Sync Android Haptics", comment: "Sync Android haptics toggle"),
+                        isOn: $appSettings.syncAndroidHaptics
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Haptic Intensity")
+                            Spacer()
+                            Text("\(Int((RemoteHapticMath.clampScale(appSettings.hapticIntensityScale) * 100).rounded()))%")
+                                .foregroundColor(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(
+                            value: $appSettings.hapticIntensityScale,
+                            in: RemoteHapticMath.minScale...RemoteHapticMath.maxScale,
+                            step: 0.1
+                        )
+                    }
+                    .padding(.vertical, 2)
+                    .disabled(!appSettings.syncAndroidHaptics)
+                    .opacity(appSettings.syncAndroidHaptics ? 1.0 : 0.5)
 
                     Picker("Background Active", selection: $appSettings.backgroundActiveDuration) {
                         ForEach(BackgroundActiveDuration.allCases) {

@@ -1145,6 +1145,63 @@ public enum RemoteCameraControlCommandType: UInt8, Equatable, Sendable {
     case ping = 0x02
     case pong = 0x03
     case cameraState = 0x10
+    case haptic = 0x11
+}
+
+public enum RemoteHapticKind: UInt8, Equatable, Sendable {
+    case stop = 0x00
+    case transient = 0x01
+    case continuous = 0x02
+}
+
+public enum RemoteHapticUsage: UInt8, Equatable, Sendable {
+    case unknown = 0
+    case touch = 1
+    case ime = 2
+    case notification = 3
+    case ringtone = 4
+    case alarm = 5
+    case media = 6
+}
+
+public struct RemoteHapticEvent: Equatable, Sendable {
+    public let kind: RemoteHapticKind
+    public let intensity: UInt8
+    public let sharpness: UInt8
+    public let usage: RemoteHapticUsage
+    public let durationMs: UInt16
+    public let effectId: Int16
+    public let seq: UInt32
+
+    public init(
+        kind: RemoteHapticKind,
+        intensity: UInt8 = 0,
+        sharpness: UInt8 = 0,
+        usage: RemoteHapticUsage = .unknown,
+        durationMs: UInt16 = 0,
+        effectId: Int16 = -1,
+        seq: UInt32 = 0
+    ) {
+        self.kind = kind
+        self.intensity = intensity
+        self.sharpness = sharpness
+        self.usage = usage
+        self.durationMs = durationMs
+        self.effectId = effectId
+        self.seq = seq
+    }
+}
+
+public enum SCMCControlPolicy {
+    /// Returns true when the lightweight SCMC TCP channel should remain connected.
+    /// Decouples SCMC lifecycle from camera auto-follow so haptic sync works independently.
+    public static func shouldConnect(
+        isScrcpySessionConnected: Bool,
+        autoFollowCamera: Bool,
+        syncAndroidHaptics: Bool
+    ) -> Bool {
+        isScrcpySessionConnected && (autoFollowCamera || syncAndroidHaptics)
+    }
 }
 
 public enum RemoteCameraLens: String, Equatable, Sendable {
@@ -1218,6 +1275,7 @@ public struct RemoteCameraControlEvent: Equatable, Sendable {
 public enum RemoteCameraControlMessage: Equatable, Sendable {
     case pong
     case cameraState(RemoteCameraControlEvent)
+    case haptic(RemoteHapticEvent)
     case unknown(type: UInt8, payload: Data)
 }
 
@@ -1227,6 +1285,8 @@ public enum RemoteCameraControlProtocolError: Error, Equatable, LocalizedError, 
     case payloadTooLarge(UInt16)
     case invalidCameraStatePayloadLength(UInt16)
     case invalidAndroidCameraState(UInt8)
+    case invalidHapticPayloadLength(UInt16)
+    case invalidHapticKind(UInt8)
 
     public var errorDescription: String? {
         switch self {
@@ -1240,6 +1300,10 @@ public enum RemoteCameraControlProtocolError: Error, Equatable, LocalizedError, 
             return "EVT_CAMERA_STATE requires 12-byte payload, got \(length)"
         case .invalidAndroidCameraState(let raw):
             return "Unknown Android camera state: \(raw)"
+        case .invalidHapticPayloadLength(let length):
+            return "EVT_HAPTIC requires 12-byte payload, got \(length)"
+        case .invalidHapticKind(let raw):
+            return "Unknown SCMC haptic kind: 0x\(String(raw, radix: 16))"
         }
     }
 }
@@ -1249,6 +1313,7 @@ public enum RemoteCameraControlPacket {
     public static let currentVersion: UInt8 = 0x01
     public static let headerByteCount: Int = 8
     public static let cameraStatePayloadByteCount: Int = 12
+    public static let hapticPayloadByteCount: Int = 12
     public static let maxPayloadByteCount: UInt16 = 4096
 
     /// 8-byte `CMD_SUBSCRIBE` handshake (`"SCMC"` + `0x01` + `0x01` + `0x00 0x00`).
@@ -1301,6 +1366,34 @@ public enum RemoteCameraControlPacket {
         bytes[13] = UInt8(event.targetHeight & 0xFF)
         bytes[14] = UInt8((event.activeStreams >> 8) & 0xFF)
         bytes[15] = UInt8(event.activeStreams & 0xFF)
+        bytes[16] = UInt8((event.seq >> 24) & 0xFF)
+        bytes[17] = UInt8((event.seq >> 16) & 0xFF)
+        bytes[18] = UInt8((event.seq >> 8) & 0xFF)
+        bytes[19] = UInt8(event.seq & 0xFF)
+        return Data(bytes)
+    }
+
+    /// 20-byte `EVT_HAPTIC` frame (8-byte header + 12-byte Big-Endian payload).
+    public static func makeHapticPacket(_ event: RemoteHapticEvent) -> Data {
+        var bytes = [UInt8](repeating: 0, count: headerByteCount + hapticPayloadByteCount)
+        bytes[0] = magic[0]
+        bytes[1] = magic[1]
+        bytes[2] = magic[2]
+        bytes[3] = magic[3]
+        bytes[4] = currentVersion
+        bytes[5] = RemoteCameraControlCommandType.haptic.rawValue
+        bytes[6] = 0x00
+        bytes[7] = UInt8(hapticPayloadByteCount) // 0x0C
+
+        bytes[8] = event.kind.rawValue
+        bytes[9] = event.intensity
+        bytes[10] = event.sharpness
+        bytes[11] = event.usage.rawValue
+        bytes[12] = UInt8((event.durationMs >> 8) & 0xFF)
+        bytes[13] = UInt8(event.durationMs & 0xFF)
+        let effectBits = UInt16(bitPattern: event.effectId)
+        bytes[14] = UInt8((effectBits >> 8) & 0xFF)
+        bytes[15] = UInt8(effectBits & 0xFF)
         bytes[16] = UInt8((event.seq >> 24) & 0xFF)
         bytes[17] = UInt8((event.seq >> 16) & 0xFF)
         bytes[18] = UInt8((event.seq >> 8) & 0xFF)
@@ -1390,6 +1483,35 @@ public struct RemoteCameraControlFrameParser: Sendable {
                     seq: seq
                 )
                 messages.append(.cameraState(event))
+            } else if rawType == RemoteCameraControlCommandType.haptic.rawValue {
+                guard payloadLength == UInt16(RemoteCameraControlPacket.hapticPayloadByteCount) else {
+                    throw RemoteCameraControlProtocolError.invalidHapticPayloadLength(payloadLength)
+                }
+                guard let kind = RemoteHapticKind(rawValue: payloadBytes[0]) else {
+                    throw RemoteCameraControlProtocolError.invalidHapticKind(payloadBytes[0])
+                }
+                let intensity = payloadBytes[1]
+                let sharpness = payloadBytes[2]
+                let usage = RemoteHapticUsage(rawValue: payloadBytes[3]) ?? .unknown
+                let durationMs = (UInt16(payloadBytes[4]) << 8) | UInt16(payloadBytes[5])
+                let effectBits = (UInt16(payloadBytes[6]) << 8) | UInt16(payloadBytes[7])
+                let effectId = Int16(bitPattern: effectBits)
+                let seq =
+                    (UInt32(payloadBytes[8]) << 24) |
+                    (UInt32(payloadBytes[9]) << 16) |
+                    (UInt32(payloadBytes[10]) << 8) |
+                    UInt32(payloadBytes[11])
+
+                let event = RemoteHapticEvent(
+                    kind: kind,
+                    intensity: intensity,
+                    sharpness: sharpness,
+                    usage: usage,
+                    durationMs: durationMs,
+                    effectId: effectId,
+                    seq: seq
+                )
+                messages.append(.haptic(event))
             } else {
                 messages.append(.unknown(type: rawType, payload: Data(payloadBytes)))
             }

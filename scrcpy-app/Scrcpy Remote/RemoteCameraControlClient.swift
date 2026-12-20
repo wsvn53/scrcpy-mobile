@@ -14,8 +14,9 @@ public final class RemoteCameraControlClient {
     public var onConnected: (() -> Void)?
     public var onDisconnected: (() -> Void)?
     public var onCameraStateEvent: ((RemoteCameraControlEvent) -> Void)?
+    public var onHapticEvent: ((RemoteHapticEvent) -> Void)?
 
-    private let queue = DispatchQueue(label: "com.scrcpy.remote.camera.control", qos: .utility)
+    private let queue = DispatchQueue(label: "com.scrcpy.remote.camera.control", qos: .userInteractive)
 
     private var isDesired = false
     private var targetHost: String = ""
@@ -279,6 +280,10 @@ public final class RemoteCameraControlClient {
             print("📷 [RemoteCameraControl] EVT_CAMERA_STATE state=\(event.state) flags=0x\(String(event.flags.rawValue, radix: 16)) size=\(event.targetWidth)x\(event.targetHeight) streams=\(event.activeStreams) seq=\(event.seq)")
             DispatchQueue.main.async { [weak self] in
                 self?.onCameraStateEvent?(event)
+            }
+        case .haptic(let event):
+            DispatchQueue.main.async { [weak self] in
+                self?.onHapticEvent?(event)
             }
         case .unknown(let type, let payload):
             print("ℹ️ [RemoteCameraControl] Ignoring unknown SCMC message type=0x\(String(type, radix: 16)) len=\(payload.count)")

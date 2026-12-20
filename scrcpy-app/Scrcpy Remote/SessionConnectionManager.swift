@@ -220,7 +220,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 // 我们用 .playback + .mixWithOthers 覆盖,与 scrcpy/VNC 音频共存）。
                 BackgroundKeepAliveManager.shared.sessionConnected()
 
-                // Android 会话连通后，若开启了「自动跟随 Android 摄像头」，启动轻量 SCMC 控制连接。
+                // Android 会话连通后，若开启了「自动跟随 Android 摄像头」或「同步安卓震动反馈」，启动轻量 SCMC 控制连接。
                 if self.currentSession?.deviceType == .adb {
                     RemoteCameraOverlayController.shared.handleScrcpySessionConnected(host: self.defaultRemoteCameraHost())
                 }

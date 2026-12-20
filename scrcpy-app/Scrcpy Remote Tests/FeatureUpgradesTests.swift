@@ -205,6 +205,47 @@ struct FeatureUpgradesTests {
         #expect(defaults.bool(forKey: kUserDefaultsDeferEdgeGestures) == true)
     }
 
+    @Test @MainActor func hapticSettings_defaultsPersistenceAndClamping() {
+        let defaults = UserDefaults.standard
+        let originalSync = defaults.object(forKey: RemoteHapticSettings.syncEnabledKey)
+        let originalScale = defaults.object(forKey: RemoteHapticSettings.intensityScaleKey)
+        defer {
+            if let originalSync { defaults.set(originalSync, forKey: RemoteHapticSettings.syncEnabledKey) }
+            else { defaults.removeObject(forKey: RemoteHapticSettings.syncEnabledKey) }
+            if let originalScale { defaults.set(originalScale, forKey: RemoteHapticSettings.intensityScaleKey) }
+            else { defaults.removeObject(forKey: RemoteHapticSettings.intensityScaleKey) }
+        }
+
+        defaults.removeObject(forKey: RemoteHapticSettings.syncEnabledKey)
+        defaults.removeObject(forKey: RemoteHapticSettings.intensityScaleKey)
+
+        // Defaults: enabled = true, intensityScale = 1.0 (100%)
+        #expect(RemoteHapticSettings.syncAndroidHaptics == true)
+        #expect(abs(RemoteHapticSettings.intensityScale - 1.0) < 0.0001)
+
+        let settings = AppSettings()
+        #expect(settings.syncAndroidHaptics == true)
+        #expect(abs(settings.hapticIntensityScale - 1.0) < 0.0001)
+
+        // Toggle & scale persistence
+        settings.syncAndroidHaptics = false
+        #expect(RemoteHapticSettings.syncAndroidHaptics == false)
+        #expect(defaults.bool(forKey: RemoteHapticSettings.syncEnabledKey) == false)
+
+        settings.syncAndroidHaptics = true
+        #expect(RemoteHapticSettings.syncAndroidHaptics == true)
+
+        settings.hapticIntensityScale = 1.3
+        #expect(abs(RemoteHapticSettings.intensityScale - 1.3) < 0.0001)
+
+        // Clamping out-of-range values
+        RemoteHapticSettings.intensityScale = 2.2
+        #expect(abs(RemoteHapticSettings.intensityScale - 1.5) < 0.0001)
+
+        RemoteHapticSettings.intensityScale = 0.1
+        #expect(abs(RemoteHapticSettings.intensityScale - 0.5) < 0.0001)
+    }
+
     // MARK: - 5. Localization & Live Activity Status Classification
 
     @Test func liveActivityStatusClassification_connectingAndFailedNotTreatedAsConnected() {
@@ -281,6 +322,8 @@ struct FeatureUpgradesTests {
         #expect(zhStrings["Audio & Background Music"] == "音频与背景音乐共存")
         #expect(zhStrings["Prevent Accidental Edge Gestures (Swipe Twice to Exit)"] == "投屏防误触边缘手势（需二次滑动退出）")
         #expect(zhStrings["Remote Camera"] == "远端相机")
+        #expect(zhStrings["Sync Android Haptics"] == "同步安卓震动反馈")
+        #expect(zhStrings["Haptic Intensity"] == "震动强度")
 
         let enInfo = try loadStringsDict(lproj: "en", table: "InfoPlist")
         let zhInfo = try loadStringsDict(lproj: "zh-Hans", table: "InfoPlist")
