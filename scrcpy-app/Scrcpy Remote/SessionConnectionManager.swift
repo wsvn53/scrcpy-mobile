@@ -519,31 +519,41 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         
         guard let currentSession = currentSession else {
             print("❌ [SessionConnectionManager] Cannot execute action: no current session")
-            errorCallback("No Active Session", "No active session found. Please connect to a device first.")
+            errorCallback(
+                NSLocalizedString("No Active Session", comment: "Action execution error title"),
+                NSLocalizedString("No active session found. Please connect to a device first.", comment: "Action execution error message")
+            )
             return
         }
         
         guard connectionStatus.isActive else {
             print("❌ [SessionConnectionManager] Cannot execute action: session not active (status: \(connectionStatus))")
-            errorCallback("Session Not Active", "Current session is not active. Please ensure the connection is established.")
+            errorCallback(
+                NSLocalizedString("Session Not Active", comment: "Action execution error title"),
+                NSLocalizedString("Current session is not active. Please ensure the connection is established.", comment: "Action execution error message")
+            )
             return
         }
         
         print("✅ [SessionConnectionManager] Current session is connected, executing action immediately")
-        statusCallback(ScrcpyStatusConnected, "Executing action on current session", false)
+        statusCallback(ScrcpyStatusConnected, NSLocalizedString("Executing action on current session", comment: "Action execution status"), false)
         
         // 根据动作的执行时机决定如何执行
         switch action.executionTiming {
         case .immediate:
             print("⚡ [SessionConnectionManager] Executing action immediately on current session")
             executeAction(action)
-            statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+            statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
         case .delayed:
             print("⏰ [SessionConnectionManager] Executing action after \(action.delaySeconds) seconds delay on current session")
-            statusCallback(ScrcpyStatusConnected, "Action will execute in \(action.delaySeconds) seconds", false)
+            statusCallback(
+                ScrcpyStatusConnected,
+                String(format: NSLocalizedString("Action will execute in %d seconds", comment: "Action delayed status"), action.delaySeconds),
+                false
+            )
             DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(action.delaySeconds)) {
                 self.executeAction(action)
-                statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+                statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
             }
         case .confirmation:
             print("❓ [SessionConnectionManager] Action requires confirmation on current session")
@@ -551,12 +561,12 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 confirmationCallback(action) { [weak self] in
                     print("✅ [SessionConnectionManager] User confirmed action, executing on current session")
                     self?.executeAction(action)
-                    statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+                    statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
                 }
             } else {
                 print("⚠️ [SessionConnectionManager] No confirmation callback, executing directly on current session")
                 executeAction(action)
-                statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+                statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
             }
         }
     }
@@ -574,7 +584,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         print("🔗 [SessionConnectionManager] Performing connection to session: \(session.sessionName)")
 
         isConnecting = true
-        statusCallback(ScrcpyStatusConnecting, "Preparing connection...", true)
+        statusCallback(ScrcpyStatusConnecting, NSLocalizedString("Preparing connection...", comment: "Connection status message"), true)
 
         // Hook up SessionNetworking status callback for Tailscale/OAuth status updates
         SessionNetworking.shared.statusUpdateCallback = { [weak self] message in
@@ -606,8 +616,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                         // Clear the status callback on error
                         SessionNetworking.shared.statusUpdateCallback = nil
                         self.handleConnectionError(
-                            title: "Connection Setup Failed",
-                            message: "Failed to setup connection. Please check your network configuration and try again.",
+                            title: NSLocalizedString("Connection Setup Failed", comment: "Connection setup error title"),
+                            message: NSLocalizedString("Failed to setup connection. Please check your network configuration and try again.", comment: "Connection setup error message"),
                             errorCallback: errorCallback
                         )
                     }
@@ -647,8 +657,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     // Clear the status callback on error
                     SessionNetworking.shared.statusUpdateCallback = nil
                     self.handleConnectionError(
-                        title: "Connection Error",
-                        message: "Failed to establish connection: \(error.localizedDescription)",
+                        title: NSLocalizedString("Connection Error", comment: "Connection error title"),
+                        message: String(format: NSLocalizedString("Failed to establish connection: %@", comment: "Connection error with details"), error.localizedDescription),
                         errorCallback: errorCallback
                     )
                 }
@@ -925,7 +935,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
            manager.hasActiveActivity {
             let duration = connectionDuration
             print("🎭 [SessionConnectionManager] Sync Live Activity on background disconnect, duration: \(duration)s")
-            manager.updateActivity(status: ScrcpyStatusDisconnected, statusMessage: "Disconnected in background", connectionDuration: duration)
+            manager.updateActivity(status: ScrcpyStatusDisconnected, statusMessage: NSLocalizedString("Disconnected in background", comment: "Live Activity background disconnect"), connectionDuration: duration)
         }
 
         // 清理当前会话并停止相关资源（其中包含停止 Live Activity 的保障）
@@ -1586,9 +1596,10 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         print("🚨 [SessionConnectionManager] Showing error alert to user")
         
         // 限制错误消息长度，避免Alert过大
+        let friendlyMessage = ScrcpyErrorLocalizer.localizedMessage(for: errorMessage)
         let maxLength = 500
-        let truncatedMessage = errorMessage.count > maxLength ? 
-            String(errorMessage.prefix(maxLength)) + "..." : errorMessage
+        let truncatedMessage = friendlyMessage.count > maxLength ? 
+            String(friendlyMessage.prefix(maxLength)) + "..." : friendlyMessage
         
         let alert = UIAlertController(
             title: NSLocalizedString("Scrcpy Connection Error", comment: "Alert title when scrcpy connection fails"),

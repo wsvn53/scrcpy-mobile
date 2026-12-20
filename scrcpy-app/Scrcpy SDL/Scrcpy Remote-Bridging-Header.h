@@ -16,6 +16,8 @@
 #import "ScrcpyConstants.h"
 #import "ScrcpyRuntime.h"
 #import "ADBMediaDetector.h"
+#import "ScrcpyMenuView.h"
+#import "ScrcpyADBClient.h"
 
 // Import Tailscale library
 #import "libtsnet-forwarder.h"

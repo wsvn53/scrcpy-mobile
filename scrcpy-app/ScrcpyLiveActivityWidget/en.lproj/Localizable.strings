@@ -1,0 +1,10 @@
+/* Localizable.strings for ScrcpyLiveActivityWidget (English) */
+
+"Connected" = "Connected";
+"Connecting" = "Connecting";
+"Connection Failed" = "Connection Failed";
+"Disconnected" = "Disconnected";
+"ADB Connected" = "ADB Connected";
+"Initializing" = "Initializing";
+"Window Created" = "Window Created";
+"Disconnected in background" = "Disconnected in background";

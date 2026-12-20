@@ -25,6 +25,22 @@ extern NSString * const kIconClipboardSyncButton;
 // UserDefaults Keys
 extern NSString * const kUserDefaultsPositionRatioX;
 extern NSString * const kUserDefaultsPositionRatioY;
+extern NSString * const kUserDefaultsNavBarIconStyle;
+extern NSString * const kUserDefaultsNavBarButtonOrder;
+extern NSString * const kUserDefaultsAudioMixMode;
+extern NSString * const kUserDefaultsDeferEdgeGestures;
+
+// Nav Bar Style & Order Values
+extern NSString * const kNavBarIconStyleClassic;
+extern NSString * const kNavBarIconStyleOriginal;
+extern NSString * const kNavBarButtonOrderBackLeft;
+extern NSString * const kNavBarButtonOrderBackRight;
+
+// Audio Mix Mode Values & SDL Hint
+extern NSString * const kAudioMixModeMix;
+extern NSString * const kAudioMixModeDuck;
+extern NSString * const kAudioMixModeSolo;
+extern NSString * const kSDLHintAudioMixMode;
 
 // Notification Names
 extern NSString * const kNotificationVNCDrag;
@@ -44,6 +60,12 @@ extern NSString * const kNotificationVNCModifierStateUpdated;
 extern NSString * const kNotificationVNCNextKeyAlreadyCombined;
 /// 通知：远程摄像头推流状态变更（userInfo[@"active"] = @(BOOL)）
 extern NSString * const kNotificationRemoteCameraStateChanged;
+/// 通知：导航栏图标样式或顺序变更
+extern NSString * const kNotificationNavBarStyleChanged;
+/// 通知：音频与背景音乐共存模式变更
+extern NSString * const kNotificationAudioMixModeChanged;
+/// 通知：投屏防误触边缘手势开关变更
+extern NSString * const kNotificationDeferEdgeGesturesChanged;
 
 // Device Types
 extern NSString * const kDeviceTypeVNC;
@@ -92,6 +114,7 @@ extern NSString * const kButtonTypeSwitch;
 extern NSString * const kButtonTypeKeyboard;
 extern NSString * const kButtonTypeActions;
 extern NSString * const kButtonTypeCamera;
+extern NSString * const kButtonTypeClipboardSync;
 extern NSString * const kButtonTypeDisconnect;
 extern NSString * const kButtonTypeUnknown;
 

@@ -98,6 +98,19 @@ final class BackgroundKeepAliveManager: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        // Keep AVAudioSession options synchronized when user changes audio mix mode in Settings.
+        NotificationCenter.default.publisher(for: Notification.Name(kNotificationAudioMixModeChanged))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                let mixMode = AudioMixMode.current
+                SDL_SetHint(kSDLHintAudioMixMode, mixMode.rawValue)
+                if self.sessionActive {
+                    self.configureSessionForKeepAlive(reason: "audioMixModeChanged:\(mixMode.rawValue)")
+                }
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: - Session lifecycle hooks
@@ -115,17 +128,17 @@ final class BackgroundKeepAliveManager: ObservableObject {
         evaluate("sessionConnected")
     }
 
-    /// Idempotent AVAudioSession bring-up. .playback + .mixWithOthers
-    /// is the combination that:
-    ///   - qualifies us for the UIBackgroundModes=audio entitlement
-    ///   - does NOT preempt any audio scrcpy / VNC is already playing
+    /// Idempotent AVAudioSession bring-up using the same coexistence mode
+    /// configured for SDL3 (SCRCPY_IOS_AUDIO_MIX_MODE) so neither overwrites
+    /// the other's AVAudioSession category options.
     private func configureSessionForKeepAlive(reason: String) {
         do {
+            let mixMode = AudioMixMode.current
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default,
-                                     options: [.mixWithOthers])
+                                     options: mixMode.avAudioSessionCategoryOptions)
             try session.setActive(true)
-            print("🔋 BackgroundKeepAlive: session configured for keep-alive (reason=\(reason))")
+            print("🔋 BackgroundKeepAlive: session configured for keep-alive (reason=\(reason), mixMode=\(mixMode.rawValue))")
         } catch {
             print("🔋 BackgroundKeepAlive: configure session FAILED (reason=\(reason)): \(error.localizedDescription)")
         }

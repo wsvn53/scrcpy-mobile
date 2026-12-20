@@ -25,6 +25,8 @@ struct SessionCreateView: View {
     @State private var selectedQualityLevel: VNCQualityLevel = .standard
     @State private var selectedVideoCodec: ADBVideoCodec = .h264
     @State private var selectedAudioCodec: ADBAudioCodec = .opus
+    @State private var selectedAudioBitRate: ADBAudioBitRate = .k128
+    @State private var selectedAudioBuffer: ADBAudioBuffer = .ms150
     @State private var selectedVolumeScale: Double = 1.0
     // Local state for toggles that control show/hide to ensure UI refresh
     @State private var useTailscale: Bool = false
@@ -73,6 +75,8 @@ struct SessionCreateView: View {
         _selectedQualityLevel = State(initialValue: sessionModel.vncOptions.qualityLevel)
         _selectedVideoCodec = State(initialValue: sessionModel.adbOptions.videoCodec)
         _selectedAudioCodec = State(initialValue: sessionModel.adbOptions.audioCodec)
+        _selectedAudioBitRate = State(initialValue: ADBAudioBitRate(rawValue: sessionModel.adbOptions.audioBitRate) ?? .k128)
+        _selectedAudioBuffer = State(initialValue: ADBAudioBuffer(rawValue: sessionModel.adbOptions.audioBuffer) ?? .ms150)
         _selectedVolumeScale = State(initialValue: sessionModel.adbOptions.volumeScale)
         // Initialize toggle states
         _useTailscale = State(initialValue: sessionModel.useTailscale)
@@ -186,7 +190,10 @@ struct SessionCreateView: View {
                                 .keyboardType(.numberPad)
 
                             Stepper(value: $sessionModel.vncOptions.audioBufferMs, in: 50...500, step: 50) {
-                                Text("Buffer: \(sessionModel.vncOptions.audioBufferMs) ms")
+                                Text(String(
+                                    format: NSLocalizedString("Buffer: %d ms", comment: "VNC audio buffer stepper"),
+                                    sessionModel.vncOptions.audioBufferMs
+                                ))
                             }
 
                             Text("Receives MP3 audio stream over TCP. Increase buffer if audio breaks.")
@@ -251,11 +258,29 @@ struct SessionCreateView: View {
                         if enableADBaudio {
                             Picker("Audio Codec", selection: $selectedAudioCodec) {
                                 ForEach(ADBAudioCodec.allCases, id: \.self) { codec in
-                                    Text(codec.rawValue)
+                                    Text(codec.rawValue).tag(codec)
                                 }
                             }
                             .onChange(of: selectedAudioCodec) { newValue in
                                 sessionModel.adbOptions.audioCodec = newValue
+                            }
+                            if selectedAudioCodec.supportsBitRate {
+                                Picker("Audio Bit Rate", selection: $selectedAudioBitRate) {
+                                    ForEach(ADBAudioBitRate.allCases) { bitRate in
+                                        Text(bitRate.displayName).tag(bitRate)
+                                    }
+                                }
+                                .onChange(of: selectedAudioBitRate) { newValue in
+                                    sessionModel.adbOptions.audioBitRate = newValue.rawValue
+                                }
+                            }
+                            Picker("Audio Buffer", selection: $selectedAudioBuffer) {
+                                ForEach(ADBAudioBuffer.allCases) { buffer in
+                                    Text(buffer.displayName).tag(buffer)
+                                }
+                            }
+                            .onChange(of: selectedAudioBuffer) { newValue in
+                                sessionModel.adbOptions.audioBuffer = newValue.rawValue
                             }
                             if hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || portInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 HStack {
@@ -373,7 +398,7 @@ struct SessionCreateView: View {
                     }
                 }
             }
-            .navigationBarTitle(isEditMode ? "Edit Session" : "Create Session", displayMode: .inline)
+            .navigationBarTitle(isEditMode ? LocalizedStringKey("Edit Session") : LocalizedStringKey("Create Session"), displayMode: .inline)
             .onAppear {
                 // Always initialize local inputs from session model when view appears.
                 // This ensures values are populated when reopening the editor.
@@ -385,6 +410,8 @@ struct SessionCreateView: View {
                 selectedQualityLevel = sessionModel.vncOptions.qualityLevel
                 selectedVideoCodec = sessionModel.adbOptions.videoCodec
                 selectedAudioCodec = sessionModel.adbOptions.audioCodec
+                selectedAudioBitRate = ADBAudioBitRate(rawValue: sessionModel.adbOptions.audioBitRate) ?? .k128
+                selectedAudioBuffer = ADBAudioBuffer(rawValue: sessionModel.adbOptions.audioBuffer) ?? .ms150
                 selectedVolumeScale = sessionModel.adbOptions.volumeScale
 
                 // Initialize toggle state variables

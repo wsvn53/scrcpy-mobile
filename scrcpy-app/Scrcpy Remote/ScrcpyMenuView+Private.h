@@ -74,12 +74,22 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, nullable) UITapGestureRecognizer *dismissGestureRecognizer;
 @property (nonatomic, strong, nullable) UIView *actionConfirmationView;
 
+// File Transfer State Enum (language-independent status tracking)
+typedef NS_ENUM(NSInteger, ScrcpyFileTransferState) {
+    ScrcpyFileTransferStateWaiting = 0,
+    ScrcpyFileTransferStateTransferring = 1,
+    ScrcpyFileTransferStateCompleted = 2,
+    ScrcpyFileTransferStateFailed = 3,
+    ScrcpyFileTransferStateCancelled = 4
+};
+
 // File Transfer Properties
 @property (nonatomic, strong, nullable) UIView *fileTransferPopupView;
 @property (nonatomic, strong, nullable) UIScrollView *fileTransferScrollView;
 @property (nonatomic, strong, nullable) NSMutableArray<NSURL *> *pendingFileURLs;
 @property (nonatomic, strong, nullable) NSMutableDictionary<NSString *, UIProgressView *> *fileProgressViews;
 @property (nonatomic, strong, nullable) NSMutableDictionary<NSString *, UILabel *> *fileStatusLabels;
+@property (nonatomic, strong, nullable) NSMutableDictionary<NSString *, NSNumber *> *fileTransferStates;
 @property (nonatomic, assign) BOOL isFileTransferCancelled;
 @property (nonatomic, assign) NSInteger currentTransferIndex;
 @property (nonatomic, assign) BOOL hasFileTransferError;

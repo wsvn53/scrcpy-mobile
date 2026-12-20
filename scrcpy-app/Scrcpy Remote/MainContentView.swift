@@ -174,7 +174,7 @@ struct MainContentView: View {
                         .tag(1)
                 }
                 .navigationTitle(
-                    selectedTab == 0 ? "Scrcpy Sessions" : "Scrcpy Actions"
+                    selectedTab == 0 ? LocalizedStringKey("Scrcpy Sessions") : LocalizedStringKey("Scrcpy Actions")
                 )
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -344,7 +344,11 @@ struct MainContentView: View {
                     }
                 } message: {
                     if let deviceInfo = legacyDeviceInfo {
-                        Text("We found device settings from the previous versions:\n\n📱 Device: \(deviceInfo.host):\(deviceInfo.port)\n\nWould you like to migrate this device to the new app? A new ADB device will be created with your previous settings.")
+                        Text(String(
+                            format: NSLocalizedString("We found device settings from the previous versions:\n\n📱 Device: %@:%@\n\nWould you like to migrate this device to the new app? A new ADB device will be created with your previous settings.", comment: "Legacy migration prompt with device info"),
+                            deviceInfo.host,
+                            deviceInfo.port
+                        ))
                     } else {
                         Text("We found settings from the previous versions. Would you like to migrate them to the new version?")
                     }
@@ -384,7 +388,7 @@ struct MainContentView: View {
                         .tag(1)
                 }
                 .navigationBarTitle(
-                    selectedTab == 0 ? "Scrcpy Sessions" : "Scrcpy Actions",
+                    selectedTab == 0 ? LocalizedStringKey("Scrcpy Sessions") : LocalizedStringKey("Scrcpy Actions"),
                     displayMode: .inline
                 )
                 .navigationBarItems(leading: Button(action: {
@@ -537,12 +541,16 @@ struct MainContentView: View {
                 }
                 // Migration prompt
                 .alert(isPresented: $showMigrationAlert) {
-                    let title = "Legacy Data Found"
+                    let title = NSLocalizedString("Legacy Data Found", comment: "Migration alert title")
                     let message: String
                     if let deviceInfo = legacyDeviceInfo {
-                        message = "We found device settings from the previous scrcpy-ios app:\n\n📱 Device: \(deviceInfo.host):\(deviceInfo.port)\n\nWould you like to migrate this device to the new app? A new ADB device will be created with your previous settings."
+                        message = String(
+                            format: NSLocalizedString("We found device settings from the previous versions:\n\n📱 Device: %@:%@\n\nWould you like to migrate this device to the new app? A new ADB device will be created with your previous settings.", comment: "Legacy migration prompt with device info"),
+                            deviceInfo.host,
+                            deviceInfo.port
+                        )
                     } else {
-                        message = "We found settings from the previous scrcpy-ios app. Would you like to migrate them to the new version?"
+                        message = NSLocalizedString("We found settings from the previous versions. Would you like to migrate them to the new version?", comment: "Legacy migration prompt fallback")
                     }
                     
                     return Alert(

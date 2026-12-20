@@ -1,0 +1,292 @@
+//
+//  FeatureUpgradesTests.swift
+//  Scrcpy Remote Tests
+//
+//  Unit tests covering:
+//  1. Comprehensive Simplified Chinese localization & Live Activity status classification
+//  2. Android 3-button navigation bar styles, ordering, and invariant logical identifiers
+//  3. Audio coexistence (DuckOthers fix) & ADB --audio-bit-rate / --audio-buffer mapping
+//  4. Screen edge gesture anti-accidental-touch toggle default & persistence
+//
+
+import AVFoundation
+import Foundation
+import Testing
+import UIKit
+@testable import Scrcpy_Remote
+
+@Suite(.serialized)
+struct FeatureUpgradesTests {
+
+    // MARK: - 1. ADB Audio Parameters & Backward Compatibility
+
+    @Test func adbSessionOptions_legacyDecodeDefaults() throws {
+        // Legacy JSON missing audioBitRate and audioBuffer fields
+        let legacyJSON = """
+        {
+            "maxScreenSize": "1280",
+            "bitRate": "4M",
+            "maxFPS": "60",
+            "enableAudio": true,
+            "audioCodec": "opus"
+        }
+        """
+        let decoded = try JSONDecoder().decode(ADBSessionOptions.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.audioBitRate == "128K")
+        #expect(decoded.audioBuffer == "150")
+        #expect(decoded.audioCodec == .opus)
+        #expect(decoded.enableAudio == true)
+    }
+
+    @Test func scrcpyArgs_audioBitRateAndBufferMapping() {
+        // Opus with custom bit rate and low-latency buffer
+        let opusArgs = ScrcpyADBClient.buildScrcpyArgs(
+            forSerial: "192.168.1.50:5555",
+            sessionArguments: [
+                "adbOptions": [
+                    "enableAudio": true,
+                    "audioCodec": "opus",
+                    "audioBitRate": "256K",
+                    "audioBuffer": "50"
+                ]
+            ]
+        )
+        #expect(opusArgs.contains("--audio-codec=opus"))
+        #expect(opusArgs.contains("--audio-bit-rate=256K"))
+        #expect(opusArgs.contains("--audio-buffer=50"))
+        #expect(!opusArgs.contains("--no-audio"))
+
+        // AAC with 320K and 100ms buffer
+        let aacArgs = ScrcpyADBClient.buildScrcpyArgs(
+            forSerial: "192.168.1.50:5555",
+            sessionArguments: [
+                "adbOptions": [
+                    "enableAudio": true,
+                    "audioCodec": "aac",
+                    "audioBitRate": "320K",
+                    "audioBuffer": "100"
+                ]
+            ]
+        )
+        #expect(aacArgs.contains("--audio-codec=aac"))
+        #expect(aacArgs.contains("--audio-bit-rate=320K"))
+        #expect(aacArgs.contains("--audio-buffer=100"))
+
+        // Lossless codecs (flac / raw) must NOT receive --audio-bit-rate
+        let flacArgs = ScrcpyADBClient.buildScrcpyArgs(
+            forSerial: "192.168.1.50:5555",
+            sessionArguments: [
+                "adbOptions": [
+                    "enableAudio": true,
+                    "audioCodec": "flac",
+                    "audioBitRate": "320K",
+                    "audioBuffer": "150"
+                ]
+            ]
+        )
+        #expect(flacArgs.contains("--audio-codec=flac"))
+        #expect(!flacArgs.contains(where: { $0.hasPrefix("--audio-bit-rate=") }))
+        #expect(flacArgs.contains("--audio-buffer=150"))
+
+        // Disabled audio passes --no-audio and omits --audio-bit-rate
+        let mutedArgs = ScrcpyADBClient.buildScrcpyArgs(
+            forSerial: "192.168.1.50:5555",
+            sessionArguments: [
+                "adbOptions": [
+                    "enableAudio": false,
+                    "audioCodec": "opus",
+                    "audioBitRate": "192K"
+                ]
+            ]
+        )
+        #expect(mutedArgs.contains("--no-audio"))
+        #expect(!mutedArgs.contains(where: { $0.hasPrefix("--audio-bit-rate=") }))
+    }
+
+    // MARK: - 2. Audio Coexistence Mode (DuckOthers Fix)
+
+    @Test func audioMixMode_avAudioSessionOptionsAndSDLResolution() {
+        // AVAudioSession options
+        #expect(AudioMixMode.mix.avAudioSessionCategoryOptions == [.mixWithOthers])
+        #expect(!AudioMixMode.mix.avAudioSessionCategoryOptions.contains(.duckOthers))
+        #expect(AudioMixMode.duck.avAudioSessionCategoryOptions == [.mixWithOthers, .duckOthers])
+        #expect(AudioMixMode.solo.avAudioSessionCategoryOptions.isEmpty)
+
+        // ObjC / SDL hint resolution
+        #expect(ScrcpyADBClient.resolvedAudioMixMode(forRawValue: nil) == "mix")
+        #expect(ScrcpyADBClient.resolvedAudioMixMode(forRawValue: "") == "mix")
+        #expect(ScrcpyADBClient.resolvedAudioMixMode(forRawValue: "unknown") == "mix")
+        #expect(ScrcpyADBClient.resolvedAudioMixMode(forRawValue: "mix") == "mix")
+        #expect(ScrcpyADBClient.resolvedAudioMixMode(forRawValue: "duck") == "duck")
+        #expect(ScrcpyADBClient.resolvedAudioMixMode(forRawValue: "DUCK") == "duck")
+        #expect(ScrcpyADBClient.resolvedAudioMixMode(forRawValue: "solo") == "solo")
+
+        // Persistence via UserDefaults
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: kUserDefaultsAudioMixMode)
+        defer {
+            if let original { defaults.set(original, forKey: kUserDefaultsAudioMixMode) }
+            else { defaults.removeObject(forKey: kUserDefaultsAudioMixMode) }
+        }
+
+        defaults.removeObject(forKey: kUserDefaultsAudioMixMode)
+        #expect(AudioMixMode.current == .mix)
+
+        defaults.set(AudioMixMode.duck.rawValue, forKey: kUserDefaultsAudioMixMode)
+        #expect(AudioMixMode.current == .duck)
+
+        defaults.set(AudioMixMode.solo.rawValue, forKey: kUserDefaultsAudioMixMode)
+        #expect(AudioMixMode.current == .solo)
+    }
+
+    // MARK: - 3. Android 3-Button Nav Bar Style, Order & Logical IDs
+
+    @Test @MainActor func navBarIcons_classicRenderingAndOrderWithInvariantIDs() {
+        // CoreGraphics template icons for all three buttons
+        for buttonType in [kButtonTypeBack, kButtonTypeHome, kButtonTypeSwitch] {
+            let icon = ScrcpyMenuView.classicNavIcon(forButtonType: buttonType)
+            #expect(icon.renderingMode == .alwaysTemplate)
+            #expect(icon.size.width == 22.0)
+            #expect(icon.size.height == 22.0)
+        }
+
+        // Ordering helper
+        #expect(ScrcpyMenuView.orderedNavButtonTypes(forOrder: nil) == [kButtonTypeBack, kButtonTypeHome, kButtonTypeSwitch])
+        #expect(ScrcpyMenuView.orderedNavButtonTypes(forOrder: kNavBarButtonOrderBackLeft) == [kButtonTypeBack, kButtonTypeHome, kButtonTypeSwitch])
+        #expect(ScrcpyMenuView.orderedNavButtonTypes(forOrder: kNavBarButtonOrderBackRight) == [kButtonTypeSwitch, kButtonTypeHome, kButtonTypeBack])
+
+        // Live ScrcpyMenuView button ordering & invariant accessibilityIdentifier
+        let defaults = UserDefaults.standard
+        let oldStyle = defaults.object(forKey: kUserDefaultsNavBarIconStyle)
+        let oldOrder = defaults.object(forKey: kUserDefaultsNavBarButtonOrder)
+        defer {
+            if let oldStyle { defaults.set(oldStyle, forKey: kUserDefaultsNavBarIconStyle) }
+            else { defaults.removeObject(forKey: kUserDefaultsNavBarIconStyle) }
+            if let oldOrder { defaults.set(oldOrder, forKey: kUserDefaultsNavBarButtonOrder) }
+            else { defaults.removeObject(forKey: kUserDefaultsNavBarButtonOrder) }
+        }
+
+        defaults.set(kNavBarIconStyleClassic, forKey: kUserDefaultsNavBarIconStyle)
+        defaults.set(kNavBarButtonOrderBackLeft, forKey: kUserDefaultsNavBarButtonOrder)
+
+        let menuView = ScrcpyMenuView(frame: .zero)
+        menuView.configure(for: .ADB)
+
+        let leftOrderIDs = menuView.visibleMenuButtons().prefix(3).compactMap { $0.accessibilityIdentifier }
+        #expect(leftOrderIDs == [kButtonTypeBack, kButtonTypeHome, kButtonTypeSwitch])
+
+        // Switch style to original AND order to back_right, then refresh live
+        defaults.set(kNavBarIconStyleOriginal, forKey: kUserDefaultsNavBarIconStyle)
+        defaults.set(kNavBarButtonOrderBackRight, forKey: kUserDefaultsNavBarButtonOrder)
+        menuView.refreshNavBarAppearanceAndOrder()
+
+        let rightOrderIDs = menuView.visibleMenuButtons().prefix(3).compactMap { $0.accessibilityIdentifier }
+        #expect(rightOrderIDs == [kButtonTypeSwitch, kButtonTypeHome, kButtonTypeBack])
+    }
+
+    // MARK: - 4. Edge Gesture Anti-Accidental-Touch Toggle
+
+    @Test func deferEdgeGestures_defaultAndPersistence() {
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: kUserDefaultsDeferEdgeGestures)
+        defer {
+            if let original { defaults.set(original, forKey: kUserDefaultsDeferEdgeGestures) }
+            else { defaults.removeObject(forKey: kUserDefaultsDeferEdgeGestures) }
+        }
+
+        defaults.removeObject(forKey: kUserDefaultsDeferEdgeGestures)
+        let settings = AppSettings()
+        #expect(settings.deferEdgeGestures == true)
+
+        settings.deferEdgeGestures = false
+        #expect(defaults.bool(forKey: kUserDefaultsDeferEdgeGestures) == false)
+
+        settings.deferEdgeGestures = true
+        #expect(defaults.bool(forKey: kUserDefaultsDeferEdgeGestures) == true)
+    }
+
+    // MARK: - 5. Localization & Live Activity Status Classification
+
+    @Test func liveActivityStatusClassification_connectingAndFailedNotTreatedAsConnected() {
+        if #available(iOS 16.1, *) {
+            let connecting = ScrcpyLiveActivityAttributes.ContentState(
+                sessionName: "Pixel",
+                deviceType: "adb",
+                hostAddress: "192.168.1.2",
+                port: "5555",
+                connectionStatus: "Connecting",
+                connectionStatusCode: 4, // connecting
+                isConnected: false
+            )
+            #expect(connecting.isConnectingState == true)
+            #expect(connecting.isConnectedState == false)
+            #expect(connecting.isFailedState == false)
+
+            let failed = ScrcpyLiveActivityAttributes.ContentState(
+                sessionName: "Pixel",
+                deviceType: "adb",
+                hostAddress: "192.168.1.2",
+                port: "5555",
+                connectionStatus: "Connection Failed",
+                connectionStatusCode: 5, // connectingFailed
+                isConnected: false
+            )
+            #expect(failed.isFailedState == true)
+            #expect(failed.isConnectedState == false)
+            #expect(failed.isConnectingState == false)
+
+            let connected = ScrcpyLiveActivityAttributes.ContentState(
+                sessionName: "Pixel",
+                deviceType: "adb",
+                hostAddress: "192.168.1.2",
+                port: "5555",
+                connectionStatus: "Connected",
+                connectionStatusCode: 7, // sdlWindowAppeared
+                isConnected: true
+            )
+            #expect(connected.isConnectedState == true)
+            #expect(connected.isFailedState == false)
+            #expect(connected.isConnectingState == false)
+        }
+    }
+
+    @Test func errorLocalizer_friendlyGuidanceForLowLevelErrors() {
+        let refused = ScrcpyErrorLocalizer.localizedMessage(for: "unable to connect to 192.168.1.10:5555: Connection refused")
+        #expect(refused.contains("Connection refused"))
+        #expect(refused.count > "unable to connect to 192.168.1.10:5555: Connection refused".count)
+
+        let unauthorized = ScrcpyErrorLocalizer.localizedMessage(for: "device unauthorized")
+        #expect(unauthorized.contains("device unauthorized"))
+        #expect(unauthorized.count > "device unauthorized".count)
+
+        let timeout = ScrcpyErrorLocalizer.localizedMessage(for: "Operation timed out")
+        #expect(timeout.contains("Operation timed out"))
+        #expect(timeout.count > "Operation timed out".count)
+    }
+
+    @Test func localizationBundles_enAndZhHansParityAndInfoPlist() throws {
+        let appBundle = Bundle(for: ScrcpySessionModel.self)
+
+        func loadStringsDict(lproj: String, table: String) throws -> [String: String] {
+            let url = try #require(appBundle.url(forResource: table, withExtension: "strings", subdirectory: "\(lproj).lproj"))
+            let dict = try #require(NSDictionary(contentsOf: url) as? [String: String])
+            return dict
+        }
+
+        let enStrings = try loadStringsDict(lproj: "en", table: "Localizable")
+        let zhStrings = try loadStringsDict(lproj: "zh-Hans", table: "Localizable")
+        #expect(enStrings.count > 600)
+        #expect(Set(enStrings.keys) == Set(zhStrings.keys))
+        #expect(zhStrings["Navigation Bar Icon Style"] == "导航栏图标样式")
+        #expect(zhStrings["Audio & Background Music"] == "音频与背景音乐共存")
+        #expect(zhStrings["Prevent Accidental Edge Gestures (Swipe Twice to Exit)"] == "投屏防误触边缘手势（需二次滑动退出）")
+        #expect(zhStrings["Remote Camera"] == "远端相机")
+
+        let enInfo = try loadStringsDict(lproj: "en", table: "InfoPlist")
+        let zhInfo = try loadStringsDict(lproj: "zh-Hans", table: "InfoPlist")
+        #expect(Set(enInfo.keys) == Set(zhInfo.keys))
+        #expect(zhInfo["NSCameraUsageDescription"]?.isEmpty == false)
+        #expect(zhInfo["NSLocalNetworkUsageDescription"]?.isEmpty == false)
+        #expect(zhInfo["NSBluetoothAlwaysUsageDescription"]?.isEmpty == false)
+    }
+}

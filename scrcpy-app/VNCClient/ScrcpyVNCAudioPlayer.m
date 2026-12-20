@@ -454,6 +454,17 @@ static void sdlAudioCallback(void *userdata, SDL_AudioStream *stream,
 }
 
 - (BOOL)initSDLAudio {
+    // Apply user's audio coexistence preference BEFORE SDL initializes CoreAudio
+    NSString *storedMixMode = [[[NSUserDefaults standardUserDefaults] stringForKey:@"settings.audio.mix_mode"] lowercaseString];
+    NSString *mixMode = @"mix";
+    if ([storedMixMode isEqualToString:@"duck"]) {
+        mixMode = @"duck";
+    } else if ([storedMixMode isEqualToString:@"solo"]) {
+        mixMode = @"solo";
+    }
+    SDL_SetHint("SCRCPY_IOS_AUDIO_MIX_MODE", mixMode.UTF8String);
+    NSLog(@"🔊 [VNCAudioPlayer] Set SCRCPY_IOS_AUDIO_MIX_MODE=%@", mixMode);
+
     if (!SDL_WasInit(SDL_INIT_AUDIO)) {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             NSLog(@"❌ [VNCAudioPlayer] Failed to initialize SDL audio: %s", SDL_GetError());

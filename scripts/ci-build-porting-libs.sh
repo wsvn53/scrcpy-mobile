@@ -12,7 +12,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORTING_DIR="$REPO_ROOT/porting"
 LIBS_DIR="$PORTING_DIR/libs"
 TOOLCHAIN="$REPO_ROOT/ios-cmake/ios.toolchain.cmake"
-JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
 # CMake 4.x compatibility for older submodule CMakeLists.txt (lz4/zstd/brotli/protobuf/libvncserver)
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -149,7 +149,19 @@ fi
 # ----------------------------------------------------------------------------
 # 3. SDL3 (libSDL3.a + SDL3 headers + sdl3.pc)
 # ----------------------------------------------------------------------------
+need_sdl_rebuild=0
 if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libSDL3.a" || ! -f "$LIBS_DIR/iphonesimulator/arm64/libSDL3.a" || ! -f "$LIBS_DIR/lib/pkgconfig/sdl3.pc" ]]; then
+    need_sdl_rebuild=1
+else
+    for sdk in iphoneos iphonesimulator; do
+        if ! strings "$LIBS_DIR/$sdk/arm64/libSDL3.a" 2>/dev/null | grep -q "SCRCPY_IOS_AUDIO_MIX_MODE"; then
+            echo "Cached $LIBS_DIR/$sdk/arm64/libSDL3.a lacks SCRCPY_IOS_AUDIO_MIX_MODE patch; rebuilding SDL3..."
+            need_sdl_rebuild=1
+        fi
+    done
+fi
+
+if [[ "$need_sdl_rebuild" -eq 1 ]]; then
     log "Building SDL3 (iphoneos/arm64 + iphonesimulator/arm64)"
     SDL_TAG="release-3.4.8"
     SDL_BUILD_DIR="$PORTING_DIR/build/libsdl"
@@ -159,7 +171,7 @@ if [[ ! -f "$LIBS_DIR/iphoneos/arm64/libSDL3.a" || ! -f "$LIBS_DIR/iphonesimulat
     rm -rf SDL-source
     git clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git SDL-source
 
-    # Apply the exact same two patches from porting/scripts/make-libsdl.sh
+    # Apply the exact same patches from porting/scripts/make-libsdl.sh
     python3 - <<'PY'
 import re, pathlib
 p = pathlib.Path("SDL-source/src/video/uikit/SDL_uikitview.m")
@@ -193,6 +205,32 @@ new2 = """            if (data.mtlcmdencoder != nil) {
             DestroyAllPipelines(data.allpipelines, data.pipelinescount);"""
 assert src2.count(old) == 1, "METAL_DestroyRenderer patch site not found"
 p2.write_text(src2.replace(old, new2))
+
+p3 = pathlib.Path("SDL-source/src/audio/coreaudio/SDL_coreaudio.m")
+src3 = p3.read_text()
+old3 = """        if (category == AVAudioSessionCategoryPlayback ||
+            category == AVAudioSessionCategoryPlayAndRecord) {
+            options |= AVAudioSessionCategoryOptionDuckOthers;
+        }"""
+new3 = """        /* scrcpy-mobile: control iOS background audio coexistence via
+           SCRCPY_IOS_AUDIO_MIX_MODE ("mix" default / "duck" / "solo")
+           instead of unconditionally ducking other apps' audio. */
+        if (category == AVAudioSessionCategoryPlayback ||
+            category == AVAudioSessionCategoryPlayAndRecord) {
+            const char *mix_mode = SDL_GetHint("SCRCPY_IOS_AUDIO_MIX_MODE");
+            if (mix_mode && SDL_strcasecmp(mix_mode, "duck") == 0) {
+                options |= AVAudioSessionCategoryOptionMixWithOthers |
+                           AVAudioSessionCategoryOptionDuckOthers;
+            } else if (mix_mode && SDL_strcasecmp(mix_mode, "solo") == 0) {
+                options &= ~(AVAudioSessionCategoryOptionMixWithOthers |
+                             AVAudioSessionCategoryOptionDuckOthers);
+            } else {
+                options |= AVAudioSessionCategoryOptionMixWithOthers;
+                options &= ~AVAudioSessionCategoryOptionDuckOthers;
+            }
+        }"""
+assert src3.count(old3) == 1, "SDL_coreaudio UpdateAudioSession DuckOthers patch site not found"
+p3.write_text(src3.replace(old3, new3))
 PY
 
     build_sdl_target() {
@@ -207,7 +245,7 @@ PY
         cmake -G "Unix Makefiles" \
             -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
             -DPLATFORM="$platform" \
-            -DDEPLOYMENT_TARGET=13.0 \
+            -DDEPLOYMENT_TARGET=15.0 \
             -DARCHS="$arch" \
             -DENABLE_BITCODE=OFF \
             -DSDL_SHARED=OFF \
@@ -323,8 +361,8 @@ EOF
         popd >/dev/null
     }
 
-    build_ffmpeg_target "iphoneos-arm64" "arm64" "iphoneos" "13.0"
-    build_ffmpeg_target "iphonesimulator-arm64" "arm64" "iphonesimulator" "13.0"
+    build_ffmpeg_target "iphoneos-arm64" "arm64" "iphoneos" "15.0"
+    build_ffmpeg_target "iphonesimulator-arm64" "arm64" "iphonesimulator" "15.0"
     popd >/dev/null
 else
     log "FFmpeg already cached, skipping"

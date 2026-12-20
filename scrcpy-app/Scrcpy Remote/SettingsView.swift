@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AVFoundation
 import UniformTypeIdentifiers
 import SafariServices
 
@@ -15,6 +16,73 @@ enum Appearance: String, Codable, CaseIterable, Identifiable {
     case light = "Light"
 
     var id: String { self.rawValue }
+}
+
+enum NavBarIconStyle: String, Codable, CaseIterable, Identifiable {
+    case classic = "classic"
+    case original = "original"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .classic:
+            return NSLocalizedString("Classic 3-Button (Recommended)", comment: "Nav bar icon style option")
+        case .original:
+            return NSLocalizedString("Original Icons", comment: "Nav bar icon style option")
+        }
+    }
+}
+
+enum NavBarButtonOrder: String, Codable, CaseIterable, Identifiable {
+    case backLeft = "back_left"
+    case backRight = "back_right"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .backLeft:
+            return NSLocalizedString("Back on Left (◁ ○ □)", comment: "Nav bar button order option")
+        case .backRight:
+            return NSLocalizedString("Back on Right (□ ○ ◁)", comment: "Nav bar button order option")
+        }
+    }
+}
+
+enum AudioMixMode: String, Codable, CaseIterable, Identifiable {
+    case mix = "mix"
+    case duck = "duck"
+    case solo = "solo"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .mix:
+            return NSLocalizedString("Normal Mix", comment: "Audio mix mode: mix 1:1 with background music")
+        case .duck:
+            return NSLocalizedString("Duck Background Music", comment: "Audio mix mode: lower background music volume")
+        case .solo:
+            return NSLocalizedString("Solo Playback", comment: "Audio mix mode: pause other apps audio")
+        }
+    }
+
+    var avAudioSessionCategoryOptions: AVAudioSession.CategoryOptions {
+        switch self {
+        case .mix:
+            return [.mixWithOthers]
+        case .duck:
+            return [.mixWithOthers, .duckOthers]
+        case .solo:
+            return []
+        }
+    }
+
+    static var current: AudioMixMode {
+        let raw = UserDefaults.standard.string(forKey: kUserDefaultsAudioMixMode)
+        return raw.flatMap { AudioMixMode(rawValue: $0.lowercased()) } ?? .mix
+    }
 }
 
 enum BackgroundActiveDuration: String, Codable, CaseIterable, Identifiable {
@@ -50,6 +118,48 @@ class AppSettings: ObservableObject {
     
     @AppStorage("settings.background_active_duration")
     var backgroundActiveDuration: BackgroundActiveDuration = .fiveMinutes
+
+    @AppStorage("settings.navbar.icon_style")
+    var navBarIconStyle: NavBarIconStyle = .classic {
+        didSet {
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationNavBarStyleChanged),
+                object: nil
+            )
+        }
+    }
+
+    @AppStorage("settings.navbar.button_order")
+    var navBarButtonOrder: NavBarButtonOrder = .backLeft {
+        didSet {
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationNavBarStyleChanged),
+                object: nil
+            )
+        }
+    }
+
+    @AppStorage("settings.audio.mix_mode")
+    var audioMixMode: AudioMixMode = .mix {
+        didSet {
+            SDL_SetHint(kSDLHintAudioMixMode, audioMixMode.rawValue)
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationAudioMixModeChanged),
+                object: nil
+            )
+        }
+    }
+
+    @AppStorage("settings.screen.defer_edge_gestures")
+    var deferEdgeGestures: Bool = true {
+        didSet {
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationDeferEdgeGesturesChanged),
+                object: nil,
+                userInfo: ["enabled": deferEdgeGestures]
+            )
+        }
+    }
     
     // Logging related settings
     @AppStorage("settings.logging.enabled")
@@ -271,7 +381,9 @@ struct SettingsView: View {
         let mode = RemoteCameraTransferMode(rawValue: remoteCamModeRaw) ?? RemoteCameraSettings.transferMode
         let res = RemoteCameraResolution(rawValue: remoteCamResolutionRaw) ?? RemoteCameraSettings.preferredResolution
         let port = (remoteCamPortStored > 0 && remoteCamPortStored <= Int(UInt16.max)) ? remoteCamPortStored : Int(RemoteCameraHeader.defaultPort)
-        let followTag = remoteCamAutoFollow ? "自动跟随" : "手动"
+        let followTag = remoteCamAutoFollow
+            ? NSLocalizedString("Auto Follow", comment: "Remote camera auto follow summary tag")
+            : NSLocalizedString("Manual", comment: "Remote camera manual summary tag")
         return "\(mode.shortLabel) · \(res.shortLabel) · \(followTag) · :\(port)"
     }
 
@@ -289,9 +401,37 @@ struct SettingsView: View {
                         Text("Appearance")
                     }
 
+                    Picker("Navigation Bar Icon Style", selection: $appSettings.navBarIconStyle) {
+                        ForEach(NavBarIconStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+
+                    Picker("3-Button Navigation Order", selection: $appSettings.navBarButtonOrder) {
+                        ForEach(NavBarButtonOrder.allCases) { order in
+                            Text(order.displayName).tag(order)
+                        }
+                    }
+
+                    NavBarPreviewRow(
+                        iconStyle: appSettings.navBarIconStyle,
+                        buttonOrder: appSettings.navBarButtonOrder
+                    )
+
+                    Picker("Audio & Background Music", selection: $appSettings.audioMixMode) {
+                        ForEach(AudioMixMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
+                    Toggle(
+                        NSLocalizedString("Prevent Accidental Edge Gestures (Swipe Twice to Exit)", comment: "Defer screen edge gestures toggle"),
+                        isOn: $appSettings.deferEdgeGestures
+                    )
+
                     Picker("Background Active", selection: $appSettings.backgroundActiveDuration) {
                         ForEach(BackgroundActiveDuration.allCases) {
-                            Text($0.rawValue).tag($0)
+                            Text(LocalizedStringKey($0.rawValue)).tag($0)
                         }
                     }
 
@@ -447,6 +587,37 @@ struct SettingsView: View {
     }
 }
 
+struct NavBarPreviewRow: View {
+    let iconStyle: NavBarIconStyle
+    let buttonOrder: NavBarButtonOrder
+
+    var body: some View {
+        let orderedTypes = ScrcpyMenuView.orderedNavButtonTypes(forOrder: buttonOrder.rawValue)
+        HStack {
+            Text("Navigation Bar Preview")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+            HStack(spacing: 18) {
+                ForEach(orderedTypes, id: \.self) { buttonType in
+                    let uiImage = ScrcpyMenuView.navIcon(forButtonType: buttonType, style: iconStyle.rawValue)
+                    Image(uiImage: uiImage)
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 18, height: 18)
+                        .foregroundColor(.white)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color(white: 0.16))
+            .clipShape(Capsule())
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 struct AppearanceSettingsView: View {
     @EnvironmentObject var appSettings: AppSettings
 
@@ -457,7 +628,7 @@ struct AppearanceSettingsView: View {
                     appSettings.apperance = mode
                 }) {
                     HStack {
-                        Text(mode.rawValue)
+                        Text(LocalizedStringKey(mode.rawValue))
                         if mode == appSettings.apperance {
                             Spacer()
                             Image(systemName: "checkmark")
@@ -540,7 +711,10 @@ struct TailscaleAuthSettingsView: View {
                                 Text("Generated via OAuth")
                                     .font(.caption2)
                                     .foregroundColor(.green)
-                                Text("• Expires: \(formatExpiryDate(appSettings.tailscaleAuthKeyExpiresAt))")
+                                Text(String(
+                                    format: NSLocalizedString("• Expires: %@", comment: "OAuth key expiry date"),
+                                    formatExpiryDate(appSettings.tailscaleAuthKeyExpiresAt)
+                                ))
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -626,7 +800,7 @@ struct TailscaleAuthSettingsView: View {
                                 } else {
                                     Image(systemName: "key.viewfinder")
                                 }
-                                Text(isGeneratingKey ? "Generating..." : "Generate Auth Key")
+                                Text(isGeneratingKey ? LocalizedStringKey("Generating...") : LocalizedStringKey("Generate Auth Key"))
                             }
                             .frame(maxWidth: .infinity)
                         }
@@ -733,7 +907,7 @@ struct TailscaleAuthSettingsView: View {
                                 .progressViewStyle(CircularProgressViewStyle())
                                 .scaleEffect(0.8)
                         }
-                        Text(isConnecting ? "Connecting..." : "Connect & Test Tailscale")
+                        Text(isConnecting ? LocalizedStringKey("Connecting...") : LocalizedStringKey("Connect & Test Tailscale"))
                     }
                 }
                 .disabled(isConnecting || appSettings.tailscaleAuthKey.isEmpty)
@@ -899,7 +1073,7 @@ struct TailscaleAuthSettingsView: View {
         guard !appSettings.tailscaleOAuthClientID.isEmpty,
               !appSettings.tailscaleOAuthClientSecret.isEmpty,
               !appSettings.tailscaleOAuthTag.isEmpty else {
-            oauthResult = "Please fill in all OAuth fields"
+            oauthResult = NSLocalizedString("Please fill in all OAuth fields", comment: "OAuth validation error")
             oauthSuccess = false
             return
         }
@@ -918,7 +1092,7 @@ struct TailscaleAuthSettingsView: View {
             ) else {
                 DispatchQueue.main.async {
                     self.isGeneratingKey = false
-                    self.oauthResult = "Failed to set OAuth credentials"
+                    self.oauthResult = NSLocalizedString("Failed to set OAuth credentials", comment: "OAuth error")
                     self.oauthSuccess = false
                 }
                 return
@@ -937,7 +1111,7 @@ struct TailscaleAuthSettingsView: View {
             ) else {
                 DispatchQueue.main.async {
                     self.isGeneratingKey = false
-                    self.oauthResult = "Failed to initiate auth key creation"
+                    self.oauthResult = NSLocalizedString("Failed to initiate auth key creation", comment: "OAuth error")
                     self.oauthSuccess = false
                 }
                 return
@@ -959,23 +1133,23 @@ struct TailscaleAuthSettingsView: View {
                             self.appSettings.tailscaleAuthKey = authKey
                             self.appSettings.tailscaleAuthKeyGeneratedViaOAuth = true
                             self.appSettings.tailscaleAuthKeyExpiresAt = expiresAt
-                            self.oauthResult = "Auth key generated successfully!"
+                            self.oauthResult = NSLocalizedString("Auth key generated successfully!", comment: "OAuth success")
                             self.oauthSuccess = true
                         }
                     } else {
                         DispatchQueue.main.async {
                             self.isGeneratingKey = false
-                            self.oauthResult = "Key generated but could not be retrieved"
+                            self.oauthResult = NSLocalizedString("Key generated but could not be retrieved", comment: "OAuth error")
                             self.oauthSuccess = false
                         }
                     }
                     return
                 } else if status == -1 {
                     // Error
-                    let errorMsg = manager.getOAuthLastError() ?? "Unknown error"
+                    let errorMsg = manager.getOAuthLastError() ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
                     DispatchQueue.main.async {
                         self.isGeneratingKey = false
-                        self.oauthResult = "Failed: \(errorMsg)"
+                        self.oauthResult = String(format: NSLocalizedString("Failed: %@", comment: "Generic failure with message"), errorMsg)
                         self.oauthSuccess = false
                     }
                     return
@@ -988,7 +1162,7 @@ struct TailscaleAuthSettingsView: View {
             // Timeout
             DispatchQueue.main.async {
                 self.isGeneratingKey = false
-                self.oauthResult = "Timeout waiting for auth key generation"
+                self.oauthResult = NSLocalizedString("Timeout waiting for auth key generation", comment: "OAuth timeout")
                 self.oauthSuccess = false
             }
         }
@@ -1007,13 +1181,13 @@ struct TailscaleAuthSettingsView: View {
 
             // Get detailed connection info
             if let info = manager.getConnectionInfo() {
-                connectionResult = "Already connected to Tailscale network!\n\(info)"
+                connectionResult = String(format: NSLocalizedString("Already connected to Tailscale network!\n%@", comment: "Tailscale connected status"), info)
             } else {
-                connectionResult = "Already connected to Tailscale network!"
+                connectionResult = NSLocalizedString("Already connected to Tailscale network!", comment: "Tailscale connected status")
             }
         } else if manager.hasPersistentState() {
             // Show that persistent state exists but not currently connected
-            connectionResult = "Persistent Tailscale state found at: \(manager.getStateDirectoryPath())\nTap 'Connect & Test Tailscale' to restore connection."
+            connectionResult = String(format: NSLocalizedString("Persistent Tailscale state found at: %@\nTap 'Connect & Test Tailscale' to restore connection.", comment: "Tailscale persistent state info"), manager.getStateDirectoryPath())
         }
     }
     
@@ -1023,7 +1197,7 @@ struct TailscaleAuthSettingsView: View {
             
             DispatchQueue.main.async {
                 self.isConnected = false
-                self.connectionResult = "Cleaned up \(cleanedCount) connections. Tailscale disconnected."
+                self.connectionResult = String(format: NSLocalizedString("Cleaned up %d connections. Tailscale disconnected.", comment: "Tailscale cleanup result"), cleanedCount)
                 self.tailscaleIPv4 = ""
                 self.tailscaleIPv6 = ""
                 self.tailscaleMagicDNS = ""
@@ -1048,9 +1222,9 @@ struct TailscaleAuthSettingsView: View {
                 self.tailscaleMagicDNS = ""
                 
                 if success {
-                    self.connectionResult = "Persistent state cleared successfully. Cleaned up \(cleanedCount) connections."
+                    self.connectionResult = String(format: NSLocalizedString("Persistent state cleared successfully. Cleaned up %d connections.", comment: "Tailscale clear state success"), cleanedCount)
                 } else {
-                    self.connectionResult = "Failed to clear persistent state. Cleaned up \(cleanedCount) connections."
+                    self.connectionResult = String(format: NSLocalizedString("Failed to clear persistent state. Cleaned up %d connections.", comment: "Tailscale clear state failure"), cleanedCount)
                 }
             }
         }
@@ -1083,7 +1257,7 @@ struct TailscaleAuthSettingsView: View {
                 DispatchQueue.main.async {
                     self.isConnecting = false
                     self.isConnected = false
-                    self.connectionResult = "Failed to set authentication key. Please check if the key format is correct."
+                    self.connectionResult = NSLocalizedString("Failed to set authentication key. Please check if the key format is correct.", comment: "Tailscale error")
                 }
                 return
             }
@@ -1096,7 +1270,7 @@ struct TailscaleAuthSettingsView: View {
                 DispatchQueue.main.async {
                     self.isConnecting = false
                     self.isConnected = false
-                    self.connectionResult = "Failed to set hostname '\(self.appSettings.tailscaleHostname)'. Please check the hostname format."
+                    self.connectionResult = String(format: NSLocalizedString("Failed to set hostname '%@'. Please check the hostname format.", comment: "Tailscale hostname error"), self.appSettings.tailscaleHostname)
                 }
                 return
             }
@@ -1109,7 +1283,7 @@ struct TailscaleAuthSettingsView: View {
                 DispatchQueue.main.async {
                     self.isConnecting = false
                     self.isConnected = false
-                    self.connectionResult = "Failed to setup persistent state directory. Check app permissions."
+                    self.connectionResult = NSLocalizedString("Failed to setup persistent state directory. Check app permissions.", comment: "Tailscale state dir error")
                 }
                 return
             }
@@ -1158,22 +1332,22 @@ struct TailscaleAuthSettingsView: View {
                         self.tailscaleMagicDNS = magicDNS ?? ""
                         
                         var resultComponents: [String] = []
-                        resultComponents.append("Successfully connected to Tailscale network!")
+                        resultComponents.append(NSLocalizedString("Successfully connected to Tailscale network!", comment: "Tailscale connected"))
                         
                         if let hostname = hostname, !hostname.isEmpty {
-                            resultComponents.append("Hostname: \(hostname)")
+                            resultComponents.append(String(format: NSLocalizedString("Hostname: %@", comment: "Tailscale hostname label"), hostname))
                         }
                         
                         if let magicDNS = magicDNS, !magicDNS.isEmpty {
-                            resultComponents.append("MagicDNS: \(magicDNS)")
+                            resultComponents.append(String(format: NSLocalizedString("MagicDNS: %@", comment: "Tailscale MagicDNS label"), magicDNS))
                         }
                         
                         if manager.isStarted() {
-                            resultComponents.append("TSNet server is running")
+                            resultComponents.append(NSLocalizedString("TSNet server is running", comment: "Tailscale TSNet running"))
                             print("[Tailscale] TSNet server is confirmed running")
                             
                             if let allIPs = manager.getTailscaleIPs(), !allIPs.isEmpty {
-                                resultComponents.append("Available IPs: \(allIPs)")
+                                resultComponents.append(String(format: NSLocalizedString("Available IPs: %@", comment: "Tailscale available IPs"), allIPs))
                                 print("[Tailscale] All available IPs: \(allIPs)")
                             }
                         } else {
@@ -1191,9 +1365,9 @@ struct TailscaleAuthSettingsView: View {
                         self.isConnecting = false
                         self.isConnected = false
 
-                        let errorMessage = manager.getLastError() ?? "Unknown error"
+                        let errorMessage = manager.getLastError() ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
                         print("[Tailscale] Error message: \(errorMessage)")
-                        self.connectionResult = "Connection failed: \(errorMessage)\n\nTroubleshooting:\n• Check if Auth Key is valid and not expired\n• Ensure network connectivity\n• Verify Tailscale account permissions"
+                        self.connectionResult = String(format: NSLocalizedString("Connection failed: %@\n\nTroubleshooting:\n• Check if Auth Key is valid and not expired\n• Ensure network connectivity\n• Verify Tailscale account permissions", comment: "Tailscale failure details"), errorMessage)
                     }
                     return
                 }
@@ -1208,7 +1382,7 @@ struct TailscaleAuthSettingsView: View {
             DispatchQueue.main.async {
                 self.isConnecting = false
                 self.isConnected = false
-                self.connectionResult = "Connection timeout after \(timeoutSeconds) seconds.\n\nPossible causes:\n• Auth Key is invalid or expired\n• Network connectivity issues\n• Tailscale service unavailable\n• Firewall blocking connection\n\nPlease check your Auth Key and network connection."
+                self.connectionResult = String(format: NSLocalizedString("Connection timeout after %d seconds.\n\nPossible causes:\n• Auth Key is invalid or expired\n• Network connectivity issues\n• Tailscale service unavailable\n• Firewall blocking connection\n\nPlease check your Auth Key and network connection.", comment: "Tailscale timeout details"), timeoutSeconds)
             }
         }
     }
@@ -1488,7 +1662,10 @@ struct LogsManagementView: View {
         .alert(isPresented: $showingDeleteAlert) {
             Alert(
                 title: Text("Delete Log File"),
-                message: Text("Are you sure you want to delete \(selectedLogFile?.fileName ?? "this log file")?"),
+                message: Text(String(
+                    format: NSLocalizedString("Are you sure you want to delete %@?", comment: "Delete log file confirmation"),
+                    selectedLogFile?.fileName ?? NSLocalizedString("this log file", comment: "Fallback log file name")
+                )),
                 primaryButton: .destructive(Text("Delete")) {
                     if let logFile = selectedLogFile {
                         logManager.deleteLogFile(logFile.filePath)
@@ -1797,7 +1974,7 @@ struct ADBKeysManagementView: View {
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: showPrivateKey ? "eye.slash" : "eye")
-                                Text(showPrivateKey ? "Hide" : "Show")
+                                Text(showPrivateKey ? LocalizedStringKey("Hide") : LocalizedStringKey("Show"))
                             }
                             .font(.caption)
                         }
@@ -1906,7 +2083,7 @@ struct ADBKeysManagementView: View {
                     importKeys(from: url)
                 }
             case .failure(let error):
-                setStatus("Import failed: \(error.localizedDescription)", isError: true)
+                setStatus(String(format: NSLocalizedString("Import failed: %@", comment: "ADB key import error"), error.localizedDescription), isError: true)
             }
         }
         .fileExporter(
@@ -1919,7 +2096,7 @@ struct ADBKeysManagementView: View {
             case .success(let url):
                 exportKeys(to: url)
             case .failure(let error):
-                setStatus("Export failed: \(error.localizedDescription)", isError: true)
+                setStatus(String(format: NSLocalizedString("Export failed: %@", comment: "ADB key export error"), error.localizedDescription), isError: true)
             }
         }
         .alert("⚠️ Generate New ADB Key Pair", isPresented: $showingGenerateAlert) {
@@ -1945,11 +2122,11 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
                 
                 if loadedPrivateKey.isEmpty && loadedPublicKey.isEmpty {
-                    self.setStatus("No ADB keys found. You may need to generate a new key pair.", isError: false)
+                    self.setStatus(NSLocalizedString("No ADB keys found. You may need to generate a new key pair.", comment: "ADB keys status"), isError: false)
                 } else if loadedPrivateKey.isEmpty || loadedPublicKey.isEmpty {
-                    self.setStatus("Incomplete key pair found. Some keys are missing.", isError: true)
+                    self.setStatus(NSLocalizedString("Incomplete key pair found. Some keys are missing.", comment: "ADB keys status"), isError: true)
                 } else {
-                    self.setStatus("ADB keys loaded successfully", isError: false)
+                    self.setStatus(NSLocalizedString("ADB keys loaded successfully", comment: "ADB keys status"), isError: false)
                 }
             }
         }
@@ -1958,7 +2135,7 @@ struct ADBKeysManagementView: View {
     private func saveKeys() {
         guard !privateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
               !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            setStatus("Both private and public keys must be provided", isError: true)
+            setStatus(NSLocalizedString("Both private and public keys must be provided", comment: "ADB keys validation"), isError: true)
             return
         }
         
@@ -1972,12 +2149,12 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
                 
                 if privateSuccess && publicSuccess {
-                    self.setStatus("ADB keys saved successfully", isError: false)
+                    self.setStatus(NSLocalizedString("ADB keys saved successfully", comment: "ADB keys saved"), isError: false)
                 } else {
-                    var errorMessage = "Failed to save keys:"
-                    if !privateSuccess { errorMessage += " private key" }
-                    if !publicSuccess { errorMessage += " public key" }
-                    self.setStatus(errorMessage, isError: true)
+                    var failedParts: [String] = []
+                    if !privateSuccess { failedParts.append(NSLocalizedString("private key", comment: "Private key label")) }
+                    if !publicSuccess { failedParts.append(NSLocalizedString("public key", comment: "Public key label")) }
+                    self.setStatus(String(format: NSLocalizedString("Failed to save keys: %@", comment: "ADB keys save error"), failedParts.joined(separator: ", ")), isError: true)
                 }
             }
         }
@@ -1993,9 +2170,9 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
 
                 if success {
-                    self.setStatus("ADB keys exported successfully to \(url.lastPathComponent)", isError: false)
+                    self.setStatus(String(format: NSLocalizedString("ADB keys exported successfully to %@", comment: "ADB keys export success"), url.lastPathComponent), isError: false)
                 } else {
-                    self.setStatus("Failed to export ADB keys", isError: true)
+                    self.setStatus(NSLocalizedString("Failed to export ADB keys", comment: "ADB keys export failure"), isError: true)
                 }
             }
         }
@@ -2019,11 +2196,11 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
 
                 if success {
-                    self.setStatus("ADB keys imported successfully from \(url.lastPathComponent)", isError: false)
+                    self.setStatus(String(format: NSLocalizedString("ADB keys imported successfully from %@", comment: "ADB keys import success"), url.lastPathComponent), isError: false)
                     // Reload the keys after import
                     self.loadKeys()
                 } else {
-                    self.setStatus("Failed to import ADB keys. Make sure the folder contains both 'adbkey' and 'adbkey.pub' files.", isError: true)
+                    self.setStatus(NSLocalizedString("Failed to import ADB keys. Make sure the folder contains both 'adbkey' and 'adbkey.pub' files.", comment: "ADB keys import failure"), isError: true)
                 }
             }
         }
@@ -2039,11 +2216,11 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
                 
                 if success {
-                    self.setStatus("New ADB key pair generated successfully", isError: false)
+                    self.setStatus(NSLocalizedString("New ADB key pair generated successfully", comment: "ADB keygen success"), isError: false)
                     // Reload the keys after generation
                     self.loadKeys()
                 } else {
-                    self.setStatus("Failed to generate new ADB key pair", isError: true)
+                    self.setStatus(NSLocalizedString("Failed to generate new ADB key pair", comment: "ADB keygen failure"), isError: true)
                 }
             }
         }
@@ -2194,7 +2371,7 @@ struct ADBPairingView: View {
                         } else {
                             Image(systemName: "link")
                         }
-                        Text(isPairing ? "Pairing..." : "Pair Device")
+                        Text(isPairing ? LocalizedStringKey("Pairing...") : LocalizedStringKey("Pair Device"))
                     }
                 }
                 .disabled(adbPairHostPort.trimmingCharacters(in: .whitespaces).isEmpty || 
@@ -2221,7 +2398,7 @@ struct ADBPairingView: View {
     private func pairADBDevice() {
         guard !adbPairHostPort.trimmingCharacters(in: .whitespaces).isEmpty,
               !adbPairCode.trimmingCharacters(in: .whitespaces).isEmpty else {
-            pairResultMessage = "Please enter both Host:Port and Pairing Code."
+            pairResultMessage = NSLocalizedString("Please enter both Host:Port and Pairing Code.", comment: "ADB pairing validation")
             pairResultIsError = true
             return
         }
@@ -2240,7 +2417,7 @@ struct ADBPairingView: View {
                 isPairing = false
 
                 if returnCode == 0, let output = output, output.lowercased().contains("success") {
-                    pairResultMessage = "Pairing succeeded! You can now connect via ADB wireless."
+                    pairResultMessage = NSLocalizedString("Pairing succeeded! You can now connect via ADB wireless.", comment: "ADB pairing success")
                     pairResultIsError = false
 
                     // Add to pairing history
@@ -2250,8 +2427,8 @@ struct ADBPairingView: View {
                     adbPairHostPort = ""
                     adbPairCode = ""
                 } else {
-                    let errorMessage = output ?? "Unknown error"
-                    pairResultMessage = "Pairing failed: \(errorMessage)"
+                    let errorMessage = output ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
+                    pairResultMessage = String(format: NSLocalizedString("Pairing failed: %@", comment: "ADB pairing failure"), errorMessage)
                     pairResultIsError = true
                 }
             }
@@ -2380,7 +2557,7 @@ struct SendFilesSettingsView: View {
                 editingPath = defaultPath
             }
         } message: {
-            Text("This will reset the path to '\(defaultPath)'.")
+            Text(String(format: NSLocalizedString("This will reset the path to '%@'.", comment: "Reset send files path confirmation"), defaultPath))
         }
     }
 }

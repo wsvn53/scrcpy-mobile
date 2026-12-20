@@ -407,8 +407,14 @@ private extension RemoteCameraLens {
 
     private func scheduleBackgroundCameraNotification(for lens: RemoteCameraLens) {
         let content = UNMutableNotificationContent()
-        content.title = "远程摄像头已就绪"
-        content.body = "Android 正在使用\(lens.chineseNotificationName)，点击立即开启串流"
+        content.title = NSLocalizedString("Remote Camera Ready", comment: "Remote camera notification title")
+        let lensLabel = (lens == .front)
+            ? NSLocalizedString("Front Camera", comment: "Front camera lens name")
+            : NSLocalizedString("Back Camera", comment: "Back camera lens name")
+        content.body = String(
+            format: NSLocalizedString("Android is using %@. Tap to start streaming now.", comment: "Remote camera notification body"),
+            lensLabel
+        )
         content.sound = .default
         content.userInfo = [
             "action": Self.autoFollowActionValue,
@@ -449,8 +455,8 @@ private extension RemoteCameraLens {
 
         let currentMode = streamer.transferMode
         let sheet = UIAlertController(
-            title: "选择传输模式与码率",
-            message: "切换后立即生效并自动保存",
+            title: NSLocalizedString("Select Transfer Mode & Bitrate", comment: "Remote camera mode sheet title"),
+            message: NSLocalizedString("Takes effect immediately and saves automatically", comment: "Remote camera mode sheet message"),
             preferredStyle: .actionSheet
         )
 
@@ -462,7 +468,7 @@ private extension RemoteCameraLens {
             sheet.addAction(action)
         }
 
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        sheet.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: "Cancel button"), style: .cancel))
 
         if let popover = sheet.popoverPresentationController {
             if sourceView.window != nil {
@@ -507,13 +513,13 @@ private extension RemoteCameraLens {
         let currentPort = streamer.targetPort > 0 ? streamer.targetPort : (customPort ?? RemoteCameraSettings.defaultPort)
 
         let alert = UIAlertController(
-            title: "远程摄像头目标地址",
-            message: "Android 接收端 TCP 地址（SCAM / SCMC 复用默认端口 19527）",
+            title: NSLocalizedString("Remote Camera Endpoint", comment: "Remote camera endpoint alert title"),
+            message: NSLocalizedString("Android receiver TCP address (SCAM / SCMC share default port 19527)", comment: "Remote camera endpoint alert message"),
             preferredStyle: .alert
         )
 
         alert.addTextField { field in
-            field.placeholder = "Android IP / Host (例如 192.168.1.50)"
+            field.placeholder = NSLocalizedString("Android IP / Host (e.g. 192.168.1.50)", comment: "Remote camera host placeholder")
             field.text = currentHost
             field.keyboardType = .URL
             field.autocorrectionType = .no
@@ -522,15 +528,15 @@ private extension RemoteCameraLens {
         }
 
         alert.addTextField { field in
-            field.placeholder = "端口 (默认 19527)"
+            field.placeholder = NSLocalizedString("Port (Default 19527)", comment: "Remote camera port placeholder")
             field.text = "\(currentPort)"
             field.keyboardType = .numberPad
             field.clearButtonMode = .whileEditing
         }
 
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: "Cancel button"), style: .cancel))
 
-        alert.addAction(UIAlertAction(title: "连接", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: NSLocalizedString("Connect", comment: "Connect button"), style: .default) { [weak self] _ in
             guard let self = self else { return }
             let hostText = alert.textFields?[0].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let portText = alert.textFields?[1].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

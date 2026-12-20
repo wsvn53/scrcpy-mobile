@@ -290,7 +290,10 @@ struct AnyDeviceTypeCardView: View {
                 .font(.system(size: 28))
                 .foregroundColor(deviceType == .vnc ? .blue : .green)
 
-            Text("Any \(deviceType == .vnc ? "VNC" : "ADB") Device")
+            Text(String(
+                format: NSLocalizedString("Any %@ Device", comment: "Any device type card title"),
+                deviceType == .vnc ? "VNC" : "ADB"
+            ))
                 .font(.subheadline)
                 .fontWeight(.medium)
                 .foregroundColor(.primary)

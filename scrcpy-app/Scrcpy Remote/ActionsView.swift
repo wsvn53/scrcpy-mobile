@@ -1208,7 +1208,7 @@ struct ActionsView: View {
             }
         } message: {
             if let action = actionToDelete {
-                Text("Are you sure you want to delete '\(action.name)'?")
+                Text(String(format: NSLocalizedString("Are you sure you want to delete '%@'?", comment: "Delete action confirmation"), action.name))
             }
         }
         .alert("Execute Action", isPresented: $showingExecutionAlert) {
@@ -1233,7 +1233,7 @@ struct ActionsView: View {
                 copiedURLScheme = ""
             }
         } message: {
-            Text("URL Scheme has been copied to clipboard:\n\n\(copiedURLScheme)")
+            Text(String(format: NSLocalizedString("URL scheme has been copied to clipboard:\n\n%@", comment: "URL scheme copied message"), copiedURLScheme))
         }
         .sheet(item: $deviceSelectorData) { data in
             DeviceSelectorSheet(
@@ -1477,7 +1477,7 @@ struct ActionRowView: View {
     let action: ScrcpyAction
     let onExecute: () -> Void
 
-    @State private var deviceName: String = "Unknown Device"
+    @State private var deviceName: String = NSLocalizedString("Unknown Device", comment: "Fallback device name")
 
     var body: some View {
         HStack {
@@ -1546,11 +1546,11 @@ struct ActionRowView: View {
     private var executionTimingText: String {
         switch action.executionTiming {
         case .confirmation:
-            return "Confirm"
+            return NSLocalizedString("Confirm", comment: "Action execution timing badge")
         case .immediate:
-            return "Immediate"
+            return NSLocalizedString("Immediate", comment: "Action execution timing badge")
         case .delayed:
-            return "\(action.delaySeconds)s"
+            return String(format: NSLocalizedString("%ds", comment: "Delayed seconds badge"), action.delaySeconds)
         }
     }
 
@@ -1558,12 +1558,12 @@ struct ActionRowView: View {
         // Check if this is an "any device" action
         if action.isAnyDeviceAction {
             let deviceTypeName = action.deviceType == .vnc ? "VNC" : "ADB"
-            deviceName = "Any \(deviceTypeName) Device"
+            deviceName = String(format: NSLocalizedString("Any %@ Device", comment: "Any device label"), deviceTypeName)
             return
         }
 
         guard let deviceId = action.deviceId else {
-            deviceName = "No Device"
+            deviceName = NSLocalizedString("No Device", comment: "No device label")
             return
         }
 
@@ -1571,7 +1571,7 @@ struct ActionRowView: View {
         if let session = sessions.first(where: { $0.deviceId == deviceId }) {
             deviceName = session.sessionName.isEmpty ? "\(session.hostReal):\(session.port)" : session.sessionName
         } else {
-            deviceName = "Device Not Found"
+            deviceName = NSLocalizedString("Device Not Found", comment: "Device not found label")
         }
     }
 }
@@ -1608,7 +1608,10 @@ struct DeviceSelectorSheet: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
 
-                    Text("Choose which \(action.deviceType == .vnc ? "VNC" : "ADB") device to execute this action on")
+                    Text(String(
+                        format: NSLocalizedString("Choose which %@ device to execute this action on", comment: "Choose device prompt"),
+                        action.deviceType == .vnc ? "VNC" : "ADB"
+                    ))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)

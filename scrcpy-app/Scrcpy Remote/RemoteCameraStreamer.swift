@@ -25,9 +25,9 @@ public enum RemoteCameraStreamState: Equatable {
 
     public var statusText: String {
         switch self {
-        case .disconnected: return "Stopped"
-        case .connecting: return "Connecting…"
-        case .streaming: return "LIVE"
+        case .disconnected: return NSLocalizedString("Stopped", comment: "Remote camera status: stopped")
+        case .connecting: return NSLocalizedString("Connecting…", comment: "Remote camera status: connecting")
+        case .streaming: return NSLocalizedString("LIVE", comment: "Remote camera status: live")
         case .failed(let message): return message
         }
     }
@@ -724,15 +724,19 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
 
+        // Prevent AVCaptureSession from taking over or reconfiguring AVAudioSession
+        // while remote scrcpy/VNC audio or background music is playing.
+        captureSession.automaticallyConfiguresApplicationAudioSession = false
+
         applySessionPresetLocked(for: activeResolution)
 
         guard let device = Self.cameraDevice(for: activePosition) ?? AVCaptureDevice.default(for: .video) else {
-            throw NSError(domain: "RemoteCamera", code: -1, userInfo: [NSLocalizedDescriptionKey: "No camera device available"])
+            throw NSError(domain: "RemoteCamera", code: -1, userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("No camera device available", comment: "Camera error")])
         }
 
         let input = try AVCaptureDeviceInput(device: device)
         guard captureSession.canAddInput(input) else {
-            throw NSError(domain: "RemoteCamera", code: -2, userInfo: [NSLocalizedDescriptionKey: "Unable to add camera input"])
+            throw NSError(domain: "RemoteCamera", code: -2, userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("Unable to add camera input", comment: "Camera error")])
         }
         captureSession.addInput(input)
         activeVideoDevice = device
@@ -750,7 +754,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         videoDataOutput.setSampleBufferDelegate(self, queue: encodeQueue)
 
         guard captureSession.canAddOutput(videoDataOutput) else {
-            throw NSError(domain: "RemoteCamera", code: -3, userInfo: [NSLocalizedDescriptionKey: "Unable to add video output"])
+            throw NSError(domain: "RemoteCamera", code: -3, userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("Unable to add video output", comment: "Camera error")])
         }
         captureSession.addOutput(videoDataOutput)
 

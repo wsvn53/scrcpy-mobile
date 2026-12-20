@@ -189,6 +189,58 @@ enum ADBAudioCodec: String, Codable, CaseIterable {
     case aac = "aac"
     case flac = "flac"
     case raw = "raw"
+
+    var supportsBitRate: Bool {
+        switch self {
+        case .opus, .aac:
+            return true
+        case .flac, .raw:
+            return false
+        }
+    }
+}
+
+// Audio Bit Rate Enum for ADB Session (--audio-bit-rate, applies to opus / aac)
+enum ADBAudioBitRate: String, Codable, CaseIterable, Identifiable {
+    case k128 = "128K"
+    case k192 = "192K"
+    case k256 = "256K"
+    case k320 = "320K"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .k128:
+            return NSLocalizedString("128K (Default)", comment: "Audio bit rate option")
+        case .k192:
+            return "192K"
+        case .k256:
+            return "256K"
+        case .k320:
+            return "320K"
+        }
+    }
+}
+
+// Audio Buffer Enum for ADB Session (--audio-buffer, in milliseconds)
+enum ADBAudioBuffer: String, Codable, CaseIterable, Identifiable {
+    case ms50 = "50"
+    case ms100 = "100"
+    case ms150 = "150"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .ms50:
+            return NSLocalizedString("50ms (Low Latency)", comment: "Audio buffer option")
+        case .ms100:
+            return NSLocalizedString("100ms (Balanced)", comment: "Audio buffer option")
+        case .ms150:
+            return NSLocalizedString("150ms (Smooth)", comment: "Audio buffer option")
+        }
+    }
 }
 
 // ADB Session Model can be saved to AppStorage
@@ -200,6 +252,8 @@ struct ADBSessionOptions: Codable, Identifiable {
     var videoEncoder: String = ""
     var audioCodec: ADBAudioCodec = .opus
     var audioEncoder: String = ""
+    var audioBitRate: String = ADBAudioBitRate.k128.rawValue
+    var audioBuffer: String = ADBAudioBuffer.ms150.rawValue
     var maxFPS: String = "60"
     var enableAudio: Bool = false
     var enableClipboardSync: Bool = true
@@ -253,6 +307,8 @@ struct ADBSessionOptions: Codable, Identifiable {
         self.videoEncoder = try container.decodeIfPresent(String.self, forKey: .videoEncoder) ?? ""
         self.audioCodec = try container.decodeIfPresent(ADBAudioCodec.self, forKey: .audioCodec) ?? .opus
         self.audioEncoder = try container.decodeIfPresent(String.self, forKey: .audioEncoder) ?? ""
+        self.audioBitRate = try container.decodeIfPresent(String.self, forKey: .audioBitRate) ?? ADBAudioBitRate.k128.rawValue
+        self.audioBuffer = try container.decodeIfPresent(String.self, forKey: .audioBuffer) ?? ADBAudioBuffer.ms150.rawValue
         self.maxFPS = try container.decodeIfPresent(String.self, forKey: .maxFPS) ?? "60"
         self.enableAudio = try container.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? false
         self.videoCodec = try container.decodeIfPresent(ADBVideoCodec.self, forKey: .videoCodec) ?? .h264

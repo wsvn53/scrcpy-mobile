@@ -109,7 +109,7 @@ struct ScrcpyLiveActivityLockScreenView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 8)
-                        if context.state.connectionStatusCode >= 3 { // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+                        if context.state.isConnectedState {
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
                                 Image(systemName: "clock.fill")
                                     .font(.caption)
@@ -188,7 +188,7 @@ struct ScrcpyLiveActivityExpandedTrailingView: View {
                 .fontWeight(.medium)
                 .foregroundStyle(context.state.statusColor)
             
-            if context.state.connectionStatusCode >= 3 { // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+            if context.state.isConnectedState {
                 MinuteTimerView(startDate: context.state.startTime)
                     .font(.caption2)
                     .foregroundStyle(.green)
@@ -249,7 +249,7 @@ struct ScrcpyLiveActivityCompactTrailingView: View {
     let context: ActivityViewContext<ScrcpyLiveActivityAttributes>
     
     var body: some View {
-        if context.state.connectionStatusCode >= 3 { // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+        if context.state.isConnectedState {
             MinuteTimerView(startDate: context.state.startTime)
                 .font(.caption2)
                 .fontWeight(.medium)

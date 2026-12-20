@@ -7,6 +7,69 @@
 
 import SwiftUI
 
+/// Maps common low-level C / ADB / scrcpy / libvncserver error messages
+/// into user-friendly localized guidance while preserving diagnostic context.
+enum ScrcpyErrorLocalizer {
+    static func localizedMessage(for rawMessage: String) -> String {
+        let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rawMessage }
+
+        let lower = trimmed.lowercased()
+
+        // First check if the exact string has a direct localization entry.
+        let direct = NSLocalizedString(trimmed, comment: "Direct status/error localization")
+        if direct != trimmed {
+            return direct
+        }
+
+        // Map high-frequency low-level errors to friendly localized hints.
+        let friendlyPrefix: String?
+        if lower.contains("unauthorized") {
+            friendlyPrefix = NSLocalizedString(
+                "ADB device is unauthorized. Please unlock your Android device and accept the USB/Wireless debugging authorization prompt.",
+                comment: "Friendly error hint: ADB unauthorized"
+            )
+        } else if lower.contains("device offline") || lower.contains("-> offline") {
+            friendlyPrefix = NSLocalizedString(
+                "ADB device is offline. Please reconnect wireless debugging or toggle ADB on the Android device.",
+                comment: "Friendly error hint: ADB offline"
+            )
+        } else if lower.contains("connection refused") || lower.contains("econnrefused") {
+            friendlyPrefix = NSLocalizedString(
+                "Connection refused by target device. Please verify the IP address, port, and that ADB/VNC service is running.",
+                comment: "Friendly error hint: connection refused"
+            )
+        } else if lower.contains("timed out") || lower.contains("timeout") || lower.contains("etimedout") {
+            friendlyPrefix = NSLocalizedString(
+                "Connection timed out. Please check network connectivity, firewall settings, or Tailscale status.",
+                comment: "Friendly error hint: connection timed out"
+            )
+        } else if lower.contains("no route to host") || lower.contains("network is unreachable") || lower.contains("host is down") {
+            friendlyPrefix = NSLocalizedString(
+                "Target device is unreachable on the current network. Please check Wi-Fi, IP address, or Tailscale connection.",
+                comment: "Friendly error hint: host unreachable"
+            )
+        } else if lower.contains("connection reset by peer") || lower.contains("broken pipe") {
+            friendlyPrefix = NSLocalizedString(
+                "Connection was interrupted by the remote device.",
+                comment: "Friendly error hint: connection reset"
+            )
+        } else if lower.contains("could not find any adb device") || lower.contains("no adb devices") {
+            friendlyPrefix = NSLocalizedString(
+                "No ADB device was found. Please check that wireless debugging is active and reachable.",
+                comment: "Friendly error hint: no ADB device"
+            )
+        } else {
+            friendlyPrefix = nil
+        }
+
+        if let prefix = friendlyPrefix, !trimmed.contains(prefix) {
+            return "\(prefix)\n\n\(trimmed)"
+        }
+        return trimmed
+    }
+}
+
 struct ConnectionStatusView: View {
     let session: ScrcpySession
     let connectionStatus: ScrcpyStatus
@@ -337,7 +400,8 @@ struct ConnectionStatusView: View {
         VStack(spacing: 10) {
             // 当前状态消息 - 固定高度区域
             if let message = statusMessage, !message.isEmpty {
-                Text(message)
+                let displayMessage = ScrcpyErrorLocalizer.localizedMessage(for: message)
+                Text(displayMessage)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(.white.opacity(0.8))
                     .multilineTextAlignment(.center)
@@ -348,7 +412,7 @@ struct ConnectionStatusView: View {
                     .frame(minHeight: 60) // 设置最小高度
                     .frame(maxWidth: .infinity) // 确保宽度一致
                     .onAppear {
-                        print("🔍 [ConnectionStatusView] Displaying specific status message: \(message)")
+                        print("🔍 [ConnectionStatusView] Displaying specific status message: \(displayMessage)")
                     }
             } else if connectionStatus == ScrcpyStatusConnectingFailed {
                 // 连接失败时，即使没有具体错误消息，也显示连接失败的提示
@@ -390,7 +454,7 @@ struct ConnectionStatusView: View {
             HStack(spacing: 8) {
                 Image(systemName: connectionStatus == ScrcpyStatusConnectingFailed ? "xmark.circle" : "xmark.circle.fill")
                     .font(.system(size: 16))
-                Text(connectionStatus == ScrcpyStatusConnectingFailed ? "Dismiss" : "Cancel Connection")
+                Text(connectionStatus == ScrcpyStatusConnectingFailed ? LocalizedStringKey("Dismiss") : LocalizedStringKey("Cancel Connection"))
                     .font(.system(size: 16, weight: .medium))
             }
             .foregroundColor(.white)
@@ -432,34 +496,38 @@ struct ConnectionStatusView: View {
     private var connectionStatusText: String {
         switch connectionStatus {
         case ScrcpyStatusConnecting:
-            return "Initializing Connection"
+            return NSLocalizedString("Initializing Connection", comment: "Connection status title")
         case ScrcpyStatusADBConnected:
-            return "ADB Connected"
+            return NSLocalizedString("ADB Connected", comment: "Connection status title")
         case ScrcpyStatusSDLWindowCreated:
-            return "Creating Display Window"
+            return NSLocalizedString("Creating Display Window", comment: "Connection status title")
         case ScrcpyStatusConnected, ScrcpyStatusSDLWindowAppeared:
-            return "Connected Successfully"
+            return NSLocalizedString("Connected Successfully", comment: "Connection status title")
         case ScrcpyStatusConnectingFailed:
-            return "Connection Failed"
+            return NSLocalizedString("Connection Failed", comment: "Connection status title")
         default:
-            return "Preparing Connection"
+            return NSLocalizedString("Preparing Connection", comment: "Connection status title")
         }
     }
     
     private var defaultStatusMessage: String {
         switch connectionStatus {
         case ScrcpyStatusConnecting:
-            return "Establishing network connection to \(displaySession.sessionModel.hostReal):\(displaySession.sessionModel.port)"
+            return String(
+                format: NSLocalizedString("Establishing network connection to %@:%@", comment: "Connection status message"),
+                displaySession.sessionModel.hostReal,
+                displaySession.sessionModel.port
+            )
         case ScrcpyStatusADBConnected:
-            return "ADB protocol connection established successfully"
+            return NSLocalizedString("ADB protocol connection established successfully", comment: "Connection status message")
         case ScrcpyStatusSDLWindowCreated:
-            return "Creating display window for remote screen"
+            return NSLocalizedString("Creating display window for remote screen", comment: "Connection status message")
         case ScrcpyStatusConnected, ScrcpyStatusSDLWindowAppeared:
-            return "Connection established successfully"
+            return NSLocalizedString("Connection established successfully", comment: "Connection status message")
         case ScrcpyStatusConnectingFailed:
-            return "Failed to establish connection"
+            return NSLocalizedString("Failed to establish connection", comment: "Connection status message")
         default:
-            return "Preparing connection..."
+            return NSLocalizedString("Preparing connection...", comment: "Connection status message")
         }
     }
     

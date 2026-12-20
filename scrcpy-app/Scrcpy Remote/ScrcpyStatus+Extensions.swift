@@ -55,21 +55,21 @@ extension ScrcpyStatus {
     var description: String {
         switch self {
         case ScrcpyStatusDisconnected:
-            return "Disconnected"
+            return NSLocalizedString("Disconnected", comment: "Connection status")
         case ScrcpyStatusConnecting:
-            return "Connecting"
+            return NSLocalizedString("Connecting", comment: "Connection status")
         case ScrcpyStatusADBConnected:
-            return "ADB Connected"
+            return NSLocalizedString("ADB Connected", comment: "Connection status")
         case ScrcpyStatusConnected:
-            return "Connected"
+            return NSLocalizedString("Connected", comment: "Connection status")
         case ScrcpyStatusSDLWindowCreated:
-            return "Window Created"
+            return NSLocalizedString("Window Created", comment: "Connection status")
         case ScrcpyStatusSDLWindowAppeared:
-            return "Connected"
+            return NSLocalizedString("Connected", comment: "Connection status")
         case ScrcpyStatusConnectingFailed:
-            return "Connection Failed"
+            return NSLocalizedString("Connection Failed", comment: "Connection status")
         default:
-            return "Unknown (\(self.rawValue))"
+            return String(format: NSLocalizedString("Unknown (%u)", comment: "Unknown connection status"), self.rawValue)
         }
     }
 } 

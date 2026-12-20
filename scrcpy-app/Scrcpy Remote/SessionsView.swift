@@ -240,7 +240,10 @@ struct SessionsView: View {
         .alert(isPresented: $showingDeleteAlert) {
             Alert(
                 title: Text("Delete Session"),
-                message: Text("Are you sure you want to delete '\(sessionToDelete?.title ?? "")'?\n\nThis action cannot be undone."),
+                message: Text(String(
+                    format: NSLocalizedString("Are you sure you want to delete '%@'?\n\nThis action cannot be undone.", comment: "Delete session confirmation"),
+                    sessionToDelete?.title ?? ""
+                )),
                 primaryButton: .destructive(Text("Delete")) {
                     if let session = sessionToDelete {
                         // Remove from UI immediately for responsive feedback
@@ -259,7 +262,10 @@ struct SessionsView: View {
         .alert("URL Scheme Copied", isPresented: $showingCopyConfirmation) {
             Button("OK") { }
         } message: {
-            Text("URL scheme has been copied to clipboard:\n\n\(copiedURLScheme)")
+            Text(String(
+                format: NSLocalizedString("URL scheme has been copied to clipboard:\n\n%@", comment: "URL scheme copied message"),
+                copiedURLScheme
+            ))
         }
     }
     
@@ -432,7 +438,7 @@ struct SessionsView: View {
         if session.sessionModel.useTailscale {
             // Check if Tailscale configuration is valid
             guard TailscaleManager.shared.isConfigurationValid() else {
-                latencyErrors[session.id] = "Tailscale not configured. Please set Auth Key in Settings."
+                latencyErrors[session.id] = NSLocalizedString("Tailscale not configured. Please set Auth Key in Settings.", comment: "Latency test error")
                 testingLatencySessionId = nil
                 return
             }
@@ -443,11 +449,11 @@ struct SessionsView: View {
                         // Provide more specific error message based on Tailscale status
                         let manager = TailscaleManager.shared
                         if !manager.isConfigurationValid() {
-                            latencyErrors[session.id] = "Tailscale configuration invalid"
+                            latencyErrors[session.id] = NSLocalizedString("Tailscale configuration invalid", comment: "Latency test error")
                         } else if let lastError = manager.getLastError() {
-                            latencyErrors[session.id] = "Tailscale error: \(lastError)"
+                            latencyErrors[session.id] = String(format: NSLocalizedString("Tailscale error: %@", comment: "Tailscale error"), lastError)
                         } else {
-                            latencyErrors[session.id] = "Failed to setup Tailscale connection"
+                            latencyErrors[session.id] = NSLocalizedString("Failed to setup Tailscale connection", comment: "Latency test error")
                         }
                         testingLatencySessionId = nil
                     }

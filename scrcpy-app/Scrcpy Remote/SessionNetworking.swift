@@ -125,7 +125,7 @@ class SessionNetworking {
         // Check if auth key needs regeneration before connecting
         if manager.isAuthKeyExpired() {
             if manager.canAutoRegenerateAuthKey() {
-                statusUpdateCallback?("Auth key expired, regenerating...")
+                statusUpdateCallback?(NSLocalizedString("Auth key expired, regenerating...", comment: "Tailscale status"))
                 print("[SessionNetworking] Auth key expired, attempting auto-regeneration")
 
                 let regenerated = await withCheckedContinuation { continuation in
@@ -138,16 +138,16 @@ class SessionNetworking {
                 }
 
                 if regenerated {
-                    statusUpdateCallback?("Auth key regenerated successfully")
+                    statusUpdateCallback?(NSLocalizedString("Auth key regenerated successfully", comment: "Tailscale status"))
                     print("[SessionNetworking] Auth key regenerated successfully")
                 } else {
-                    statusUpdateCallback?("Failed to regenerate auth key")
+                    statusUpdateCallback?(NSLocalizedString("Failed to regenerate auth key", comment: "Tailscale status"))
                     print("[SessionNetworking] Failed to regenerate auth key, connection may fail")
                     // Continue anyway - the old key might still work
                 }
             } else {
                 print("[SessionNetworking] Auth key expired but OAuth not configured for auto-regeneration")
-                statusUpdateCallback?("Auth key expired - configure OAuth for auto-renewal")
+                statusUpdateCallback?(NSLocalizedString("Auth key expired - configure OAuth for auto-renewal", comment: "Tailscale status"))
             }
         }
 
@@ -156,23 +156,23 @@ class SessionNetworking {
             print("[SessionNetworking] Tailscale configuration is invalid")
             let configStatus = manager.getConfigurationStatus()
             print("[SessionNetworking] Configuration status: \(configStatus)")
-            statusUpdateCallback?("Tailscale configuration invalid")
+            statusUpdateCallback?(NSLocalizedString("Tailscale configuration invalid", comment: "Tailscale status"))
             return nil
         }
 
-        statusUpdateCallback?("Connecting to Tailscale...")
+        statusUpdateCallback?(NSLocalizedString("Connecting to Tailscale...", comment: "Tailscale status"))
 
         // Ensure Tailscale is connected
         guard manager.ensureConnected() else {
             print("[SessionNetworking] Failed to ensure Tailscale connection")
             if let lastError = manager.getLastError() {
                 print("[SessionNetworking] Tailscale error: \(lastError)")
-                statusUpdateCallback?("Tailscale error: \(lastError)")
+                statusUpdateCallback?(String(format: NSLocalizedString("Tailscale error: %@", comment: "Tailscale error"), lastError))
             }
             return nil
         }
 
-        statusUpdateCallback?("Waiting for Tailscale connection...")
+        statusUpdateCallback?(NSLocalizedString("Waiting for Tailscale connection...", comment: "Tailscale status"))
 
         // Wait for connection to be established
         let connected = await waitForTailscaleConnection(timeout: 30.0)
@@ -180,19 +180,19 @@ class SessionNetworking {
             print("[SessionNetworking] Tailscale connection timeout")
             if let lastError = manager.getLastError() {
                 print("[SessionNetworking] Tailscale error after timeout: \(lastError)")
-                statusUpdateCallback?("Connection timeout: \(lastError)")
+                statusUpdateCallback?(String(format: NSLocalizedString("Connection timeout: %@", comment: "Tailscale timeout"), lastError))
             } else {
-                statusUpdateCallback?("Tailscale connection timeout")
+                statusUpdateCallback?(NSLocalizedString("Tailscale connection timeout", comment: "Tailscale timeout"))
             }
             return nil
         }
 
-        statusUpdateCallback?("Setting up port forwarding...")
+        statusUpdateCallback?(NSLocalizedString("Setting up port forwarding...", comment: "Tailscale status"))
 
         // Find available local port
         guard let localPort = findAvailablePort() else {
             print("[SessionNetworking] No available ports in range \(forwardPortMin)-\(forwardPortMax)")
-            statusUpdateCallback?("No available ports")
+            statusUpdateCallback?(NSLocalizedString("No available ports", comment: "Tailscale status"))
             return nil
         }
 
@@ -210,7 +210,7 @@ class SessionNetworking {
             print("[SessionNetworking] Failed to start port forwarding: \(remoteHost):\(remotePort) -> 127.0.0.1:\(localPort)")
             if let lastError = manager.getLastError() {
                 print("[SessionNetworking] Port forwarding error: \(lastError)")
-                statusUpdateCallback?("Port forwarding failed: \(lastError)")
+                statusUpdateCallback?(String(format: NSLocalizedString("Port forwarding failed: %@", comment: "Tailscale port forwarding error"), lastError))
             }
             return nil
         }
@@ -219,7 +219,7 @@ class SessionNetworking {
         activeSessionForwards[sessionId] = (host: remoteHost, port: remotePort, localPort: localPort)
 
         print("[SessionNetworking] Started port forwarding: \(remoteHost):\(remotePort) -> 127.0.0.1:\(localPort)")
-        statusUpdateCallback?("Connected via Tailscale")
+        statusUpdateCallback?(NSLocalizedString("Connected via Tailscale", comment: "Tailscale status"))
 
         return NetworkConnectionInfo(
             host: "127.0.0.1",

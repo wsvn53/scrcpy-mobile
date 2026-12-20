@@ -259,15 +259,34 @@ static char orientationLockEnabledKey;
 // homeIndicatorHidden. We set it to "2" so the indicator hides AND the
 // bottom/side edges are deferred — the user must swipe twice to leave.
 
+- (void)applyDeferEdgeGesturesHint {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL deferEdges = ([defaults objectForKey:kUserDefaultsDeferEdgeGestures] == nil)
+        ? YES
+        : [defaults boolForKey:kUserDefaultsDeferEdgeGestures];
+    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, deferEdges ? "2" : "0");
+    NSLog(@"📱 [SDL_uikitviewcontroller] Applied defer edge gestures hint: %@", deferEdges ? @"2 (enabled)" : @"0 (disabled)");
+}
+
+- (void)handleDeferEdgeGesturesChanged:(NSNotification *)notification {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self applyDeferEdgeGesturesHint];
+    });
+}
+
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
 
-    // Hide the home indicator (value 1) AND defer the system screen-edge
-    // gestures (value 2) so a single bottom swipe is captured by scrcpy
-    // instead of bouncing to the iOS home screen. SDL's hint callback
-    // updates its viewcontroller and calls the setNeedsUpdate methods.
-    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
+    // Apply user's edge-gesture anti-accidental-touch preference:
+    // enabled (default) -> "2" (hide indicator + defer all screen edges, swipe twice to exit)
+    // disabled -> "0" (show indicator + normal single-swipe edge gestures)
+    [self applyDeferEdgeGesturesHint];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleDeferEdgeGesturesChanged:)
+                                                 name:kNotificationDeferEdgeGesturesChanged
+                                               object:nil];
 
     // Initialize the ScrappyMenuView with appropriate size
     __weak typeof(self) weakSelf = self;

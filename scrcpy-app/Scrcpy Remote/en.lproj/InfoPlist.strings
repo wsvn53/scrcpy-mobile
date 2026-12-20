@@ -1,0 +1,5 @@
+/* InfoPlist.strings (English) */
+
+"NSCameraUsageDescription" = "Scrcpy Remote uses the camera to stream live video to your connected Android device as a remote virtual camera.";
+"NSLocalNetworkUsageDescription" = "Scrcpy Remote uses the local network to connect to your Android or VNC devices on the same LAN.";
+"NSBluetoothAlwaysUsageDescription" = "This app does not use Bluetooth. Bluetooth permission is required by linked frameworks, and no Bluetooth functionality is accessed.";

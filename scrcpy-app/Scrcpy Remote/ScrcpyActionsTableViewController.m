@@ -23,7 +23,7 @@
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
-        self.title = @"Actions";
+        self.title = NSLocalizedString(@"Actions", nil);
         self.actionsBridge = [ScrcpyActionsBridge shared];
         [self loadActions];
         [self setupNavigationItems];
@@ -64,7 +64,7 @@
 
 - (void)setupNavigationItems {
     // Close button
-    UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithTitle:@"Close"
+    UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithTitle:NSLocalizedString(@"Close", nil)
                                                                     style:UIBarButtonItemStylePlain
                                                                    target:self
                                                                    action:@selector(closeButtonTapped:)];
@@ -113,7 +113,7 @@
 
 - (void)showEmptyState {
     UILabel *emptyLabel = [[UILabel alloc] init];
-    emptyLabel.text = @"No actions available for current device";
+    emptyLabel.text = NSLocalizedString(@"No actions available for current device", nil);
     emptyLabel.textColor = [UIColor secondaryLabelColor];
     emptyLabel.font = [UIFont systemFontOfSize:16];
     emptyLabel.textAlignment = NSTextAlignmentCenter;
@@ -218,11 +218,11 @@
 
 - (NSString *)displayTextForExecutionTiming:(NSString *)timing {
     if ([timing isEqualToString:@"immediate"]) {
-        return @"Execute Immediately";
+        return NSLocalizedString(@"Execute Immediately", nil);
     } else if ([timing isEqualToString:@"delayed"]) {
-        return @"Execute After Delay";
+        return NSLocalizedString(@"Execute After Delay", nil);
     } else {
-        return @"Wait for Confirmation";
+        return NSLocalizedString(@"Wait for Confirmation", nil);
     }
 }
 

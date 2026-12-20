@@ -383,7 +383,7 @@ class PassThroughView: UIView {
 
     private func dumpUI() {
         guard let deviceSerial = getDeviceSerial() else {
-            showError("No ADB device connected")
+            showError(NSLocalizedString("No ADB device connected", comment: "Dump UI error"))
             return
         }
 
@@ -416,7 +416,10 @@ class PassThroughView: UIView {
 
                 if returnCode != 0 {
                     DispatchQueue.main.async {
-                        self.showError("Failed to dump UI: \(output ?? "Unknown error")")
+                        self.showError(String(
+                            format: NSLocalizedString("Failed to dump UI: %@", comment: "Dump UI error"),
+                            output ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
+                        ))
                     }
                     return
                 }
@@ -435,7 +438,10 @@ class PassThroughView: UIView {
 
                     if returnCode != 0 {
                         DispatchQueue.main.async {
-                            self.showError("Failed to pull dump file: \(output ?? "Unknown error")")
+                            self.showError(String(
+                                format: NSLocalizedString("Failed to pull dump file: %@", comment: "Dump UI pull error"),
+                                output ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
+                            ))
                         }
                         return
                     }
@@ -506,7 +512,7 @@ class PassThroughView: UIView {
     private func parseXMLFile(at path: String) {
         guard let data = FileManager.default.contents(atPath: path) else {
             DispatchQueue.main.async {
-                self.showError("Failed to read dump file")
+                self.showError(NSLocalizedString("Failed to read dump file", comment: "Dump UI read error"))
             }
             return
         }
@@ -522,7 +528,7 @@ class PassThroughView: UIView {
             }
         } else {
             DispatchQueue.main.async {
-                self.showError("Failed to parse XML file")
+                self.showError(NSLocalizedString("Failed to parse XML file", comment: "Dump UI parse error"))
             }
         }
     }
