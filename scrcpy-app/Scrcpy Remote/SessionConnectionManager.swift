@@ -300,13 +300,14 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 print("🔄 [SessionConnectionManager] Status update: \(statusValue)")
             }
             
-            // 调用状态回调
+            // 调用状态回调（统一本地化底层回调的进度/错误消息）
+            let localizedStatusMessage = statusMessage.map { ScrcpyErrorLocalizer.localizedMessage(for: $0) }
             if let callback = self.currentConnectionCallback {
-                callback(newStatus, statusMessage, self.isConnecting)
+                callback(newStatus, localizedStatusMessage, self.isConnecting)
             }
             
             // 更新 Live Activity
-            self.updateLiveActivityIfNeeded(status: newStatus, message: statusMessage)
+            self.updateLiveActivityIfNeeded(status: newStatus, message: localizedStatusMessage)
         }
     }
     
@@ -589,8 +590,9 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         // Hook up SessionNetworking status callback for Tailscale/OAuth status updates
         SessionNetworking.shared.statusUpdateCallback = { [weak self] message in
             DispatchQueue.main.async {
-                print("📡 [SessionConnectionManager] Network status: \(message)")
-                statusCallback(ScrcpyStatusConnecting, message, true)
+                let localizedMessage = ScrcpyErrorLocalizer.localizedMessage(for: message)
+                print("📡 [SessionConnectionManager] Network status: \(localizedMessage)")
+                statusCallback(ScrcpyStatusConnecting, localizedMessage, true)
             }
         }
 
@@ -947,7 +949,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     /// 获取当前连接的描述信息
     var connectionDescription: String {
         guard let session = currentSession else {
-            return "No active connection"
+            return NSLocalizedString("No active connection", comment: "Connection description when disconnected")
         }
         
         let deviceType = session.deviceType.rawValue.uppercased()
@@ -957,7 +959,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         var description = "[\(deviceType)] \(sessionName)"
         
         if isUsingTailscale {
-            description += " via Tailscale (\(connectionInfo))"
+            description += String(format: NSLocalizedString(" via Tailscale (%@)", comment: "Connection description Tailscale suffix"), connectionInfo)
         } else if actualHost != session.hostReal || actualPort != session.port {
             description += " → \(connectionInfo)"
         }

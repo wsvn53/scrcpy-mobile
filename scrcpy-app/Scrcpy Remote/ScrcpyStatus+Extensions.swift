@@ -44,6 +44,8 @@ extension ScrcpyStatus {
             return true
         case ScrcpyStatusADBConnected:
             return true
+        case ScrcpyStatusSDLInited:
+            return true
         case ScrcpyStatusSDLWindowCreated:
             return true
         default:
@@ -60,6 +62,8 @@ extension ScrcpyStatus {
             return NSLocalizedString("Connecting", comment: "Connection status")
         case ScrcpyStatusADBConnected:
             return NSLocalizedString("ADB Connected", comment: "Connection status")
+        case ScrcpyStatusSDLInited:
+            return NSLocalizedString("Initializing", comment: "Connection status")
         case ScrcpyStatusConnected:
             return NSLocalizedString("Connected", comment: "Connection status")
         case ScrcpyStatusSDLWindowCreated:

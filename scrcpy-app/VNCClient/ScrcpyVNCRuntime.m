@@ -397,7 +397,7 @@ rfbBool VNCRuntimeMallocFrameBuffer(rfbClient* client, ScrcpyVNCClient *vncClien
 
     // 更新状态
     vncClient.scrcpyStatus = ScrcpyStatusSDLWindowCreated;
-    ScrcpyUpdateStatus(ScrcpyStatusSDLWindowCreated, "SDL window created successfully");
+    ScrcpyUpdateStatus(ScrcpyStatusSDLWindowCreated, NSLocalizedString(@"SDL window created successfully", nil).UTF8String);
 
     // 使用VSync以避免画面撕裂，但配置Metal使用更多缓冲区减少阻塞
     // displaySyncEnabled=0 允许Metal不等待VBlank，但仍使用缓冲区避免撕裂
@@ -674,7 +674,7 @@ static inline void VNCRuntimeFinishedFrameBufferUpdate(rfbClient* cl, SDL_Textur
 
         if (isFirstFrame && vncClient) {
             vncClient.scrcpyStatus = ScrcpyStatusSDLWindowAppeared;
-            ScrcpyUpdateStatus(ScrcpyStatusSDLWindowAppeared, "First frame rendered");
+            ScrcpyUpdateStatus(ScrcpyStatusSDLWindowAppeared, NSLocalizedString(@"First frame rendered", nil).UTF8String);
         }
     });
 

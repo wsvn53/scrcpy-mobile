@@ -1367,30 +1367,30 @@ struct ActionsView: View {
     }
     
     private func getActionExecutionSummary(_ action: ScrcpyAction) -> String {
-        var summary = "About to execute '\(action.name)'\n\n"
+        var summary = String(format: NSLocalizedString("About to execute '%@'\n\n", comment: "Action execution summary header"), action.name)
         
         if action.deviceType == .vnc {
             if !action.vncQuickActions.isEmpty {
-                summary += "VNC Actions:\n"
+                summary += NSLocalizedString("VNC Actions:\n", comment: "VNC actions summary header")
                 for vncAction in action.vncQuickActions {
-                    summary += "• \(vncAction.rawValue)\n"
+                    summary += "• \(NSLocalizedString(vncAction.rawValue, comment: "VNC quick action title"))\n"
                 }
             }
         } else {
             // ADB Action details based on type
             switch action.adbActionType {
             case .homeKey:
-                summary += "ADB Action: Home Key\n"
-                summary += "• Execute 'adb shell input keyevent 3' (KEYCODE_HOME)"
+                summary += NSLocalizedString("ADB Action: Home Key\n", comment: "ADB home key summary")
+                summary += NSLocalizedString("• Execute 'adb shell input keyevent 3' (KEYCODE_HOME)", comment: "ADB home key detail")
                 
             case .switchKey:
-                summary += "ADB Action: Switch Key\n"
-                summary += "• Execute 'adb shell input keyevent 187' (KEYCODE_APP_SWITCH)"
+                summary += NSLocalizedString("ADB Action: Switch Key\n", comment: "ADB switch key summary")
+                summary += NSLocalizedString("• Execute 'adb shell input keyevent 187' (KEYCODE_APP_SWITCH)", comment: "ADB switch key detail")
                 
             case .inputKeys:
-                summary += "ADB Action: Input Keys\n"
+                summary += NSLocalizedString("ADB Action: Input Keys\n", comment: "ADB input keys summary")
                 if !action.adbInputKeysConfig.keys.isEmpty {
-                    summary += "Key sequence (\(action.adbInputKeysConfig.intervalMs)ms interval):\n"
+                    summary += String(format: NSLocalizedString("Key sequence (%dms interval):\n", comment: "Key sequence interval header"), action.adbInputKeysConfig.intervalMs)
                     
                     // Display 4 keys per line to save space
                     let keys = action.adbInputKeysConfig.keys
@@ -1416,17 +1416,17 @@ struct ActionsView: View {
                         summary += currentLine + "\n"
                     }
                 } else {
-                    summary += "• No keys configured"
+                    summary += NSLocalizedString("• No keys configured", comment: "No keys configured")
                 }
                 
             case .shellCommands:
-                summary += "ADB Action: Shell Commands\n"
+                summary += NSLocalizedString("ADB Action: Shell Commands\n", comment: "ADB shell commands summary")
                 if !action.adbShellConfig.commands.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let commandLines = action.adbShellConfig.commands.components(separatedBy: .newlines)
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
                     
-                    summary += "Commands (\(action.adbShellConfig.intervalMs)ms interval):\n"
+                    summary += String(format: NSLocalizedString("Commands (%dms interval):\n", comment: "Shell commands interval header"), action.adbShellConfig.intervalMs)
                     
                     // Show first 5 commands
                     let displayCount = min(commandLines.count, 5)
@@ -1436,16 +1436,16 @@ struct ActionsView: View {
                     
                     // Show "and X more..." if there are more than 5 commands
                     if commandLines.count > 5 {
-                        summary += "... and \(commandLines.count - 5) more commands"
+                        summary += String(format: NSLocalizedString("... and %d more commands", comment: "More commands ellipsis"), commandLines.count - 5)
                     }
                 } else {
-                    summary += "• No commands configured"
+                    summary += NSLocalizedString("• No commands configured", comment: "No commands configured")
                 }
             }
             
             // Show legacy commands if present (for backward compatibility)
             if !action.adbCommands.isEmpty {
-                summary += "\n\nLegacy ADB Commands:\n\(action.adbCommands)"
+                summary += String(format: NSLocalizedString("\n\nLegacy ADB Commands:\n%@", comment: "Legacy ADB commands"), action.adbCommands)
             }
         }
         

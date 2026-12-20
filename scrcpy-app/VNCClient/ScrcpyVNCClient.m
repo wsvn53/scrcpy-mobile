@@ -1138,7 +1138,7 @@ static NSUInteger sSuppressedIncrementalUpdateLogs = 0;
     // 标记为断开连接
     self.connected = NO;
     self.scrcpyStatus = ScrcpyStatusDisconnected;
-    ScrcpyUpdateStatus(ScrcpyStatusDisconnected, "VNC client cleaned up");
+    ScrcpyUpdateStatus(ScrcpyStatusDisconnected, NSLocalizedString(@"VNC client cleaned up", nil).UTF8String);
     
     // 重置清理标志
     self.isCleaningUp = NO;
@@ -1196,7 +1196,7 @@ static NSUInteger sSuppressedIncrementalUpdateLogs = 0;
         // 手动更新状态（因为没有SDL事件循环处理）
         self.connected = NO;
         self.scrcpyStatus = ScrcpyStatusDisconnected;
-        ScrcpyUpdateStatus(ScrcpyStatusDisconnected, "VNC connection cancelled");
+        ScrcpyUpdateStatus(ScrcpyStatusDisconnected, NSLocalizedString(@"VNC connection cancelled", nil).UTF8String);
     } else {
         NSLog(@"🔌 [ScrcpyVNCClient] No active connection to disconnect");
     }

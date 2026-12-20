@@ -8,3 +8,12 @@
 "Initializing" = "Initializing";
 "Window Created" = "Window Created";
 "Disconnected in background" = "Disconnected in background";
+"SDL Inited" = "Display engine initialized";
+"SDL initialized successfully" = "SDL initialized successfully";
+"Scrcpy connected" = "Scrcpy connected";
+"SDL Window Created" = "Display window created";
+"SDL window created successfully" = "Display window created";
+"First frame rendered" = "First frame rendered";
+"Scrcpy connect failed" = "Scrcpy connection failed";
+"Scrcpy disconnected" = "Scrcpy disconnected";
+

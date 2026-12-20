@@ -258,6 +258,13 @@ void ScrcpyTryResetVideo(void) {
     // Update session completion and arguments
     self.sessionCompletion = completion;
     self.sessionArguments = arguments;
+
+    // Report initial ADB connect progress immediately so UI shows localized target address
+    if (host.length > 0 && port.length > 0) {
+        self.scrcpyStatus = ScrcpyStatusConnecting;
+        NSString *connectingMessage = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@:%@", nil), host, port];
+        ScrcpyUpdateStatus(ScrcpyStatusConnecting, connectingMessage.UTF8String);
+    }
     
     // First kill the ADB server before connecting
     __weak typeof(self) weakSelf = self;
@@ -272,6 +279,7 @@ void ScrcpyTryResetVideo(void) {
 
         if (returnCode != 0 || [connectResult containsString:@"failed"]) {
             NSLog(@"❌ ADB connect failed: %@", connectResult);
+            NSString *rawResult = connectResult.length > 0 ? connectResult : NSLocalizedString(@"ADB connection failed", nil);
 
             // A "failed to connect" here means adb could not even reach the
             // target socket — this is a reachability problem, not a pending
@@ -281,9 +289,10 @@ void ScrcpyTryResetVideo(void) {
             // Tailscale forward's upstream address is not reachable inside the
             // tailnet (e.g. a LAN IP after leaving WiFi). Give network-aware
             // guidance instead.
-            BOOL unreachable = [connectResult containsString:@"failed to connect"]
-                            || [connectResult containsString:@"Connection refused"]
-                            || [connectResult containsString:@"cannot connect"];
+            BOOL unreachable = [rawResult containsString:@"failed to connect"]
+                            || [rawResult containsString:@"Connection refused"]
+                            || [rawResult containsString:@"cannot connect"]
+                            || [rawResult containsString:@"unable to connect"];
             NSString *tips = authTips;
             if (unreachable) {
                 BOOL usingTailscale = [arguments[@"isUsingTailscale"] boolValue];
@@ -298,7 +307,7 @@ void ScrcpyTryResetVideo(void) {
                 }
             }
 
-            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, [connectResult stringByAppendingString:tips].UTF8String);
+            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, [rawResult stringByAppendingString:tips].UTF8String);
             return;
         }
         
@@ -313,18 +322,41 @@ void ScrcpyTryResetVideo(void) {
         for (ADBDevice *device in connectedDevices) {
             if ([device.serial isEqualToString:serial] && device.status != ADBDeviceStatusDevice) {
                 NSLog(@"🦺 ADB device connected status: %@", device);
-                NSString *errorMessage = [NSString stringWithFormat:NSLocalizedString(@"Device connect status:\n%@ -> %@%@", nil), device.serial, device.statusText, authTips];
+                NSString *localizedStatus = [self.class localizedADBDeviceStatusText:device.statusText];
+                NSString *errorMessage = [NSString stringWithFormat:NSLocalizedString(@"Device connect status:\n%@ -> %@%@", nil), device.serial, localizedStatus, authTips];
                 ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, errorMessage.UTF8String);
                 return;
             }
         }
         
         // Notify completion when ADB connected
-        strongSelf.sessionCompletion(ScrcpyStatusADBConnected, connectResult);
+        if (strongSelf.sessionCompletion) {
+            strongSelf.sessionCompletion(ScrcpyStatusADBConnected, connectResult ?: @"");
+        }
         
         // Perform selector to prevent runloop hang, this will cause view not rendering
         [self performSelectorOnMainThread:@selector(startScrcpy:) withObject:serial waitUntilDone:NO];
     }];
+}
+
++ (NSString *)localizedADBDeviceStatusText:(nullable NSString *)statusText {
+    NSString *lower = [statusText lowercaseString];
+    if ([lower isEqualToString:@"unauthorized"]) {
+        return NSLocalizedString(@"unauthorized", nil);
+    }
+    if ([lower isEqualToString:@"offline"]) {
+        return NSLocalizedString(@"offline", nil);
+    }
+    if ([lower isEqualToString:@"recovery"]) {
+        return NSLocalizedString(@"recovery", nil);
+    }
+    if ([lower isEqualToString:@"bootloader"]) {
+        return NSLocalizedString(@"bootloader", nil);
+    }
+    if ([lower isEqualToString:@"device"]) {
+        return NSLocalizedString(@"device", nil);
+    }
+    return statusText.length > 0 ? statusText : NSLocalizedString(@"unknown", nil);
 }
 
 + (NSString *)resolvedAudioMixModeForRawValue:(nullable NSString *)rawValue {

@@ -140,9 +140,10 @@ class ScrcpyLiveActivityManager: ObservableObject {
         }
 
         // Skip update if nothing changed materially
+        let resolvedStatusMessage = statusMessage.map { ScrcpyErrorLocalizer.localizedMessage(for: $0) } ?? status.description
         if currentState.elapsedMinutesText == newElapsedLabel,
            currentState.connectionStatusCode == Int(status.rawValue),
-           (statusMessage ?? status.description) == currentState.connectionStatus {
+           resolvedStatusMessage == currentState.connectionStatus {
             logger.debug("⏳ [LiveActivity] No visible change; skip update")
             return
         }
@@ -153,7 +154,7 @@ class ScrcpyLiveActivityManager: ObservableObject {
             deviceType: currentState.deviceType,
             hostAddress: currentState.hostAddress,
             port: currentState.port,
-            connectionStatus: statusMessage ?? status.description,
+            connectionStatus: resolvedStatusMessage,
             connectionStatusCode: Int(status.rawValue),
             isConnected: status.isFullyConnected,
             startTime: currentState.startTime,

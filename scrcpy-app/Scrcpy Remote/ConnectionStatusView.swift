@@ -7,66 +7,269 @@
 
 import SwiftUI
 
-/// Maps common low-level C / ADB / scrcpy / libvncserver error messages
-/// into user-friendly localized guidance while preserving diagnostic context.
+/// Maps common low-level C / ADB / scrcpy / libvncserver progress and error messages
+/// into user-friendly localized text while preserving diagnostic context on errors.
 enum ScrcpyErrorLocalizer {
-    static func localizedMessage(for rawMessage: String) -> String {
+    private static let missingSentinel = "\u{0000}__SCRCPY_LOCALIZER_MISSING__\u{0000}"
+
+    private static func exactLocalized(_ key: String, bundle: Bundle) -> String? {
+        let value = bundle.localizedString(forKey: key, value: missingSentinel, table: nil)
+        return value == missingSentinel ? nil : value
+    }
+
+    private static func localized(_ key: String, bundle: Bundle) -> String {
+        exactLocalized(key, bundle: bundle) ?? key
+    }
+
+    static func localizedMessage(for rawMessage: String, bundle: Bundle = .main) -> String {
         let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return rawMessage }
 
-        let lower = trimmed.lowercased()
-
-        // First check if the exact string has a direct localization entry.
-        let direct = NSLocalizedString(trimmed, comment: "Direct status/error localization")
-        if direct != trimmed {
+        // 1. Direct exact lookup (covers static progress & status strings from C/ObjC/Swift layers,
+        //    such as "SDL Inited", "Scrcpy connected", "SDL Window Created", "First frame rendered", etc.)
+        if let direct = exactLocalized(trimmed, bundle: bundle) {
             return direct
         }
 
-        // Map high-frequency low-level errors to friendly localized hints.
+        // 2. Dynamic progress / connection stage messages (IP:port, device name, stage/percentage, etc.)
+        if let progress = localizedProgressMessage(for: trimmed, bundle: bundle) {
+            return progress
+        }
+
+        // 3. Map high-frequency low-level errors to friendly localized hints.
+        let lower = trimmed.lowercased()
         let friendlyPrefix: String?
-        if lower.contains("unauthorized") {
-            friendlyPrefix = NSLocalizedString(
+        if lower.contains("unauthorized") || lower.contains("failed to authenticate") {
+            friendlyPrefix = localized(
                 "ADB device is unauthorized. Please unlock your Android device and accept the USB/Wireless debugging authorization prompt.",
-                comment: "Friendly error hint: ADB unauthorized"
+                bundle: bundle
             )
         } else if lower.contains("device offline") || lower.contains("-> offline") {
-            friendlyPrefix = NSLocalizedString(
+            friendlyPrefix = localized(
                 "ADB device is offline. Please reconnect wireless debugging or toggle ADB on the Android device.",
-                comment: "Friendly error hint: ADB offline"
+                bundle: bundle
             )
         } else if lower.contains("connection refused") || lower.contains("econnrefused") {
-            friendlyPrefix = NSLocalizedString(
+            friendlyPrefix = localized(
                 "Connection refused by target device. Please verify the IP address, port, and that ADB/VNC service is running.",
-                comment: "Friendly error hint: connection refused"
+                bundle: bundle
             )
         } else if lower.contains("timed out") || lower.contains("timeout") || lower.contains("etimedout") {
-            friendlyPrefix = NSLocalizedString(
+            friendlyPrefix = localized(
                 "Connection timed out. Please check network connectivity, firewall settings, or Tailscale status.",
-                comment: "Friendly error hint: connection timed out"
+                bundle: bundle
             )
-        } else if lower.contains("no route to host") || lower.contains("network is unreachable") || lower.contains("host is down") {
-            friendlyPrefix = NSLocalizedString(
+        } else if lower.contains("no route to host") || lower.contains("network is unreachable") || lower.contains("host is down") || lower.contains("nodename nor servname") {
+            friendlyPrefix = localized(
                 "Target device is unreachable on the current network. Please check Wi-Fi, IP address, or Tailscale connection.",
-                comment: "Friendly error hint: host unreachable"
+                bundle: bundle
             )
         } else if lower.contains("connection reset by peer") || lower.contains("broken pipe") {
-            friendlyPrefix = NSLocalizedString(
+            friendlyPrefix = localized(
                 "Connection was interrupted by the remote device.",
-                comment: "Friendly error hint: connection reset"
+                bundle: bundle
             )
         } else if lower.contains("could not find any adb device") || lower.contains("no adb devices") {
-            friendlyPrefix = NSLocalizedString(
+            friendlyPrefix = localized(
                 "No ADB device was found. Please check that wireless debugging is active and reachable.",
-                comment: "Friendly error hint: no ADB device"
+                bundle: bundle
             )
         } else {
             friendlyPrefix = nil
         }
 
         if let prefix = friendlyPrefix, !trimmed.contains(prefix) {
+            // Avoid stacking a duplicate network-unreachable hint when ScrcpyADBClient
+            // has already appended its own localized guidance block.
+            let alreadyHasGuidance =
+                trimmed.contains("Tailscale could not reach") ||
+                trimmed.contains("Tailscale 无法在 tailnet 内访问") ||
+                trimmed.contains("Could not reach the device.") ||
+                trimmed.contains("无法连接到目标设备。") ||
+                trimmed.contains("Please check and accept the ADB authorization request") ||
+                trimmed.contains("请在 Android 设备上查看并允许 ADB 调试授权弹窗")
+            if alreadyHasGuidance {
+                return trimmed
+            }
             return "\(prefix)\n\n\(trimmed)"
         }
         return trimmed
+    }
+
+    /// Translates dynamic connection progress sentences emitted by C / ADB / Scrcpy / VNC callbacks.
+    private static func localizedProgressMessage(for text: String, bundle: Bundle) -> String? {
+        // Case-insensitive exact match for static progress phrases (e.g. "sdl inited", "starting adb...")
+        let normalizedKey = text.lowercased()
+        let staticAliases: [String: String] = [
+            "sdl inited": "SDL Inited",
+            "sdl initialized": "SDL Inited",
+            "sdl window created": "SDL Window Created",
+            "sdl window created successfully": "SDL window created successfully",
+            "scrcpy connected": "Scrcpy connected",
+            "scrcpy connect failed": "Scrcpy connect failed",
+            "scrcpy disconnected": "Scrcpy disconnected",
+            "first frame rendered": "First frame rendered",
+            "vnc client cleaned up": "VNC client cleaned up",
+            "vnc connection cancelled": "VNC connection cancelled",
+            "establishing network connection...": "Establishing network connection...",
+            "starting adb...": "Starting ADB...",
+            "starting adb server...": "Starting ADB...",
+            "waiting for device...": "Waiting for device...",
+            "authorizing...": "Authorizing...",
+            "pushing scrcpy server...": "Pushing scrcpy server...",
+            "launching scrcpy...": "Launching scrcpy...",
+        ]
+        if let canonical = staticAliases[normalizedKey] {
+            return localized(canonical, bundle: bundle)
+        }
+
+        // 1. "Establishing (network )?connection to <host>:<port>..."
+        if let groups = matchRegex(#"^establishing\s+(?:network\s+)?connection\s+to\s+(.+):(\d+)\s*(?:\.{1,3}|…)?$"#, in: text) {
+            return String(
+                format: localized("Establishing network connection to %@:%@", bundle: bundle),
+                groups[0], groups[1]
+            )
+        }
+
+        // 2. "Connecting to <host>:<port>..."
+        if let groups = matchRegex(#"^connecting\s+to\s+(.+):(\d+)\s*(?:\.{1,3}|…)?$"#, in: text) {
+            return String(
+                format: localized("Connecting to %@:%@", bundle: bundle),
+                groups[0], groups[1]
+            )
+        }
+
+        // 3. "Connecting to <target>..."
+        if let groups = matchRegex(#"^connecting\s+to\s+(.+?)\s*(?:\.{1,3}|…)?$"#, in: text) {
+            return String(
+                format: localized("Connecting to %@", bundle: bundle),
+                groups[0]
+            )
+        }
+
+        // 4. "already connected to <target>"
+        if let groups = matchRegex(#"^already\s+connected\s+to\s+(.+?)\s*\.?$"#, in: text) {
+            return String(
+                format: localized("Already connected to %@", bundle: bundle),
+                groups[0]
+            )
+        }
+
+        // 5. "connected to <target>"
+        if let groups = matchRegex(#"^connected\s+to\s+(.+?)\s*\.?$"#, in: text) {
+            return String(
+                format: localized("Connected to %@", bundle: bundle),
+                groups[0]
+            )
+        }
+
+        // 6. "Pushing scrcpy server (<percent>)..." or "Pushing scrcpy server... <percent>"
+        if let groups = matchRegex(#"^pushing\s+scrcpy(?:-|\s+)server(?:\s*\((\d{1,3}%)\)|\s*(?:\.{1,3}|…)?\s*(\d{1,3}%))\s*(?:\.{1,3}|…)?$"#, in: text) {
+            let progress = groups[0].isEmpty ? groups[1] : groups[0]
+            return String(
+                format: localized("Pushing scrcpy server (%@)...", bundle: bundle),
+                progress
+            )
+        }
+        if matchRegex(#"^pushing\s+scrcpy(?:-|\s+)server\s*(?:\.{1,3}|…)?$"#, in: text) != nil {
+            return localized("Pushing scrcpy server...", bundle: bundle)
+        }
+
+        // 7. "Launching scrcpy on <device>..." or "Launching scrcpy..."
+        if let groups = matchRegex(#"^launching\s+scrcpy(?:\s+server)?\s+on\s+(.+?)\s*(?:\.{1,3}|…)?$"#, in: text) {
+            return String(
+                format: localized("Launching scrcpy on %@...", bundle: bundle),
+                groups[0]
+            )
+        }
+        if matchRegex(#"^launching\s+scrcpy(?:\s+server)?\s*(?:\.{1,3}|…)?$"#, in: text) != nil {
+            return localized("Launching scrcpy...", bundle: bundle)
+        }
+
+        // 8. "Waiting for device (<device>)..." or "Waiting for device <device>..."
+        if let groups = matchRegex(#"^waiting\s+for\s+device\s*(?:\((.+?)\)|(.+?))\s*(?:\.{1,3}|…)?$"#, in: text) {
+            let device = groups[0].isEmpty ? groups[1] : groups[0]
+            return String(
+                format: localized("Waiting for device (%@)...", bundle: bundle),
+                device
+            )
+        }
+
+        // 9. "Authorizing <device>..."
+        if let groups = matchRegex(#"^authorizing\s+(.+?)\s*(?:\.{1,3}|…)?$"#, in: text) {
+            return String(
+                format: localized("Authorizing %@...", bundle: bundle),
+                groups[0]
+            )
+        }
+
+        // 10. "Establishing <stage>..." (e.g. "Establishing ADB tunnel...", "Establishing video stream (50%)...")
+        if let groups = matchRegex(#"^establishing\s+(.+?)\s*(?:\((\d{1,3}%)\))?\s*(?:\.{1,3}|…)?$"#, in: text) {
+            let localizedStage = localizedStageName(groups[0], bundle: bundle)
+            if groups.count > 1 && !groups[1].isEmpty {
+                return String(
+                    format: localized("Establishing %@ (%@)...", bundle: bundle),
+                    localizedStage, groups[1]
+                )
+            }
+            return String(
+                format: localized("Establishing %@...", bundle: bundle),
+                localizedStage
+            )
+        }
+
+        // 11. "Device connect status:\n<serial> -> <rawStatus><tail>"
+        if let groups = matchRegex(#"^(?:Device connect status:|设备连接状态：)\n([^\n]+?)\s*->\s*(unauthorized|offline|recovery|bootloader|device|unknown)([\s\S]*)$"#, in: text) {
+            let serial = groups[0]
+            let rawStatus = groups[1].lowercased()
+            let tail = groups[2]
+            let statusWord = localized(rawStatus, bundle: bundle)
+            return String(
+                format: localized("Device connect status:\n%@ -> %@%@", bundle: bundle),
+                serial, statusWord, tail
+            )
+        }
+
+        return nil
+    }
+
+    private static func localizedStageName(_ rawStage: String, bundle: Bundle) -> String {
+        let lower = rawStage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stageKeyMap: [String: String] = [
+            "adb tunnel": "ADB tunnel",
+            "adb connection": "ADB connection",
+            "video stream": "video stream",
+            "audio stream": "audio stream",
+            "control channel": "control channel",
+            "tailscale tunnel": "Tailscale tunnel",
+            "vnc session": "VNC session",
+            "vnc connection": "VNC connection",
+            "network connection": "network connection",
+        ]
+        if let canonical = stageKeyMap[lower] {
+            return localized(canonical, bundle: bundle)
+        }
+        return rawStage
+    }
+
+    private static func matchRegex(_ pattern: String, in text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range) else {
+            return nil
+        }
+        var results: [String] = []
+        for idx in 1..<match.numberOfRanges {
+            let groupRange = match.range(at: idx)
+            if groupRange.location != NSNotFound, let swiftRange = Range(groupRange, in: text) {
+                results.append(String(text[swiftRange]))
+            } else {
+                results.append("")
+            }
+        }
+        return results
     }
 }
 
@@ -469,7 +672,7 @@ struct ConnectionStatusView: View {
     // MARK: - Computed Properties
     private var connectionStatusIcon: String {
         switch connectionStatus {
-        case ScrcpyStatusConnecting, ScrcpyStatusADBConnected:
+        case ScrcpyStatusConnecting, ScrcpyStatusADBConnected, ScrcpyStatusSDLInited:
             return "inset.filled.circle"
         case ScrcpyStatusConnected, ScrcpyStatusSDLWindowCreated, ScrcpyStatusSDLWindowAppeared:
             return "checkmark.circle.fill"
@@ -482,7 +685,7 @@ struct ConnectionStatusView: View {
     
     private var connectionStatusColor: Color {
         switch connectionStatus {
-        case ScrcpyStatusConnecting, ScrcpyStatusADBConnected:
+        case ScrcpyStatusConnecting, ScrcpyStatusADBConnected, ScrcpyStatusSDLInited:
             return .blue
         case ScrcpyStatusConnected, ScrcpyStatusSDLWindowCreated, ScrcpyStatusSDLWindowAppeared:
             return .green
@@ -499,6 +702,8 @@ struct ConnectionStatusView: View {
             return NSLocalizedString("Initializing Connection", comment: "Connection status title")
         case ScrcpyStatusADBConnected:
             return NSLocalizedString("ADB Connected", comment: "Connection status title")
+        case ScrcpyStatusSDLInited:
+            return NSLocalizedString("Initializing Display", comment: "Connection status title")
         case ScrcpyStatusSDLWindowCreated:
             return NSLocalizedString("Creating Display Window", comment: "Connection status title")
         case ScrcpyStatusConnected, ScrcpyStatusSDLWindowAppeared:
@@ -520,6 +725,8 @@ struct ConnectionStatusView: View {
             )
         case ScrcpyStatusADBConnected:
             return NSLocalizedString("ADB protocol connection established successfully", comment: "Connection status message")
+        case ScrcpyStatusSDLInited:
+            return NSLocalizedString("Initializing display engine...", comment: "Connection status message")
         case ScrcpyStatusSDLWindowCreated:
             return NSLocalizedString("Creating display window for remote screen", comment: "Connection status message")
         case ScrcpyStatusConnected, ScrcpyStatusSDLWindowAppeared:
