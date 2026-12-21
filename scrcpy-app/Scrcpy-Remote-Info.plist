@@ -5,9 +5,15 @@
 	<key>CFBundleDisplayName</key>
 	<string>Scrcpy Remote Cam</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Scrcpy Remote uses the camera to stream live video to your connected Android device as a remote virtual camera.</string>
+	<string>Scrcpy Remote uses the camera to scan Android wireless debugging pairing QR codes and to stream live video as a remote virtual camera.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>DEBUG builds expose a local HTTP log server on port 4321 for live debugging from a host machine. Release builds do not.</string>
+	<string>Scrcpy Remote uses the local network to automatically discover and connect to Android ADB and VNC devices on the same Wi-Fi network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_adb-tls-pairing._tcp</string>
+		<string>_adb-tls-connect._tcp</string>
+		<string>_adb._tcp</string>
+	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.mobile.scrcpy-ios.remotecam.background-refresh</string>

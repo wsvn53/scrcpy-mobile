@@ -37,6 +37,8 @@ struct SessionCreateView: View {
     @State private var recognizedIdentity: DeviceIdentity? = nil
     @State private var identityProbeStatusMessage: String? = nil
     @State private var identityProbeSucceeded: Bool = true
+    @State private var showingQRPairing: Bool = false
+    @ObservedObject private var discoveryService = ADBDiscoveryService.shared
     private let isEditMode: Bool
     
     // Check if ADB is auto-selected based on input (not forced by user)
@@ -105,6 +107,102 @@ struct SessionCreateView: View {
     
     private var formContent: some View {
         Form {
+            if !isEditMode {
+                Section(
+                    header: HStack {
+                        Text("Quick Add (Recommended)")
+                        Spacer()
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            discoveryService.triggerManualFullScan()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if discoveryService.isScanningLAN {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                Text("Scan")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .disabled(discoveryService.isScanningLAN)
+                    },
+                    footer: Text("Scan an Android wireless debugging QR code or tap a discovered device below to auto-fill IP and port.")
+                ) {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        showingQRPairing = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "qrcode.viewfinder", color: .accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("QR Code Pairing")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text("Pair Android 11+ wireless debugging without typing IP")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    if discoveryService.connectableServices.isEmpty {
+                        HStack(spacing: 8) {
+                            if discoveryService.isScanningLAN {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Scanning local Wi-Fi for ADB devices...")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text("No nearby ADB devices found yet")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    } else {
+                        ForEach(discoveryService.connectableServices) { service in
+                            Button {
+                                applyDiscoveredService(service)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "smartphone")
+                                        .font(.body)
+                                        .foregroundColor(.green)
+                                        .frame(width: 26)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(service.displayTitle)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(service.endpointDisplay)
+                                                .font(.caption.monospaced())
+                                                .foregroundColor(.secondary)
+                                            MetadataCapsuleTag(service.kind.localizedBadgeTitle, tint: .green)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text("Fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if let identity = recognizedIdentity, !identity.isEmpty {
                 Section(header: Text("Recognized Device")) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -587,6 +685,15 @@ struct SessionCreateView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingQRPairing) {
+            ADBQRPairingView(
+                onPairingCompleted: { pairedSession in
+                    if pairedSession != nil {
+                        dismiss()
+                    }
+                }
+            )
+        }
         .sheet(isPresented: $showingTailscaleAuth) {
             NavigationView {
                 TailscaleAuthSettingsView()
@@ -628,7 +735,26 @@ struct SessionCreateView: View {
                 useTailscale = false
                 sessionModel.useTailscale = false
             }
+            if !isEditMode {
+                discoveryService.startMonitoring(triggerLANScan: true)
+            }
         }
+    }
+
+    private func applyDiscoveredService(_ service: DiscoveredADBService) {
+        ScrcpyHaptics.lightImpact()
+        hostInput = "adb://\(service.host)"
+        portInput = String(service.port)
+        forceVNCMode = false
+        sessionModel.discoverySource = service.kind.rawValue
+        if !service.serviceName.isEmpty {
+            sessionModel.discoveryServiceName = service.serviceName
+        }
+        if let inferred = service.inferredIdentity, !inferred.isEmpty {
+            sessionModel.deviceIdentity = inferred
+            recognizedIdentity = inferred
+        }
+        probeCurrentDeviceIdentity()
     }
     
     private func setLocalScreenSize() {

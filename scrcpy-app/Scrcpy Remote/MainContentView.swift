@@ -9,10 +9,17 @@ import SwiftUI
 
 struct MainContentView: View {
     @StateObject private var connectionManager = SessionConnectionManager.shared
+    @ObservedObject private var discoveryService = ADBDiscoveryService.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedTab = 0
     @State private var isSettingsPresented = false
     @State private var isSessionCreatePresented = false
+    @State private var isQRPairingPresented = false
+    @State private var qrPairingInitialMode: ADBPairingEntryMode = .qrCode
+    @State private var qrPairingPrefillHost: String = ""
+    @State private var qrPairingPrefillPort: String = ""
+    @State private var isNearbyDevicesPresented = false
     @State private var isNewActionPresented = false
     @State private var editingSession: ScrcpySession? = nil
     @State private var savedSessions: [ScrcpySession] = []
@@ -131,6 +138,9 @@ struct MainContentView: View {
                 savedSessions: $savedSessions,
                 onDeleteSession: { id in
                     print("Deleting session:", id)
+                    if let deleted = SessionManager.shared.getSession(id: id) {
+                        ADBDiscoveryService.shared.markSessionDeleted(deleted)
+                    }
                     SessionManager.shared.deleteSession(id: id)
                     reloadSessions()
                 },
@@ -148,6 +158,12 @@ struct MainContentView: View {
                 },
                 onCreateSession: {
                     isSessionCreatePresented = true
+                },
+                onQRPairing: {
+                    openQRPairing(mode: .qrCode)
+                },
+                onOpenNearbyDevices: {
+                    isNearbyDevicesPresented = true
                 }
             )
             .tabItem {
@@ -163,6 +179,13 @@ struct MainContentView: View {
             }
             .tag(1)
         }
+    }
+
+    private func openQRPairing(mode: ADBPairingEntryMode = .qrCode, host: String = "", port: String = "") {
+        qrPairingInitialMode = mode
+        qrPairingPrefillHost = host
+        qrPairingPrefillPort = port
+        isQRPairingPresented = true
     }
 
     private func handleCancelConnection() {
@@ -225,7 +248,35 @@ struct MainContentView: View {
                             .accessibilityLabel(Text("Settings"))
                             .disabled(connectionManager.isConnecting)
                         }
-                        ToolbarItem(placement: .navigationBarTrailing) {
+                        ToolbarItemGroup(placement: .navigationBarTrailing) {
+                            if selectedTab == 0 {
+                                Button(action: {
+                                    ScrcpyHaptics.lightImpact()
+                                    openQRPairing(mode: .qrCode)
+                                }) {
+                                    Image(systemName: "qrcode.viewfinder")
+                                        .font(.body.weight(.medium))
+                                }
+                                .accessibilityLabel(Text("QR Code Pairing"))
+                                .disabled(connectionManager.isConnecting)
+
+                                Button(action: {
+                                    ScrcpyHaptics.lightImpact()
+                                    discoveryService.triggerManualFullScan()
+                                    isNearbyDevicesPresented = true
+                                }) {
+                                    if discoveryService.isScanningLAN {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "antenna.radiowaves.left.and.right")
+                                            .font(.body.weight(.medium))
+                                    }
+                                }
+                                .accessibilityLabel(Text("Scan Nearby Devices"))
+                                .disabled(connectionManager.isConnecting)
+                            }
+
                             Button(action: {
                                 ScrcpyHaptics.lightImpact()
                                 if selectedTab == 0 {
@@ -245,6 +296,35 @@ struct MainContentView: View {
                     .sheet(isPresented: $isSettingsPresented) {
                         SettingsView()
                             .environmentObject(appSettings)
+                    }
+                    .sheet(isPresented: $isQRPairingPresented, onDismiss: {
+                        reloadSessions()
+                    }) {
+                        ADBQRPairingView(
+                            initialMode: qrPairingInitialMode,
+                            prefilledHost: qrPairingPrefillHost,
+                            prefilledPort: qrPairingPrefillPort,
+                            onPairedAndConnect: { session in
+                                reloadSessions()
+                                connectToSession(session)
+                            },
+                            onPairingCompleted: { _ in
+                                reloadSessions()
+                            }
+                        )
+                    }
+                    .sheet(isPresented: $isNearbyDevicesPresented, onDismiss: {
+                        reloadSessions()
+                    }) {
+                        NearbyADBDevicesSheet(
+                            onConnectSession: { session in
+                                reloadSessions()
+                                connectToSession(session)
+                            },
+                            onOpenQRPairing: { mode, host, port in
+                                openQRPairing(mode: mode, host: host, port: port)
+                            }
+                        )
                     }
                     .sheet(isPresented: $isSessionCreatePresented, onDismiss: {
                         editingSession = nil
@@ -278,6 +358,17 @@ struct MainContentView: View {
                             reloadSessions()
                         }
                         checkForMigration()
+                        discoveryService.startMonitoring(triggerLANScan: true)
+                    }
+                    .onChange(of: scenePhase) { newPhase in
+                        switch newPhase {
+                        case .active:
+                            discoveryService.startMonitoring(triggerLANScan: false)
+                        case .background:
+                            discoveryService.stopMonitoring()
+                        default:
+                            break
+                        }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ScrcpySessionStoreChanged"))) { _ in
                         reloadSessions()
@@ -346,20 +437,65 @@ struct MainContentView: View {
                         }) {
                             Image(systemName: "gearshape")
                         }.disabled(connectionManager.isConnecting),
-                        trailing: Button(action: {
+                        trailing: HStack(spacing: 14) {
                             if selectedTab == 0 {
-                                isSessionCreatePresented.toggle()
-                            } else if selectedTab == 1 {
-                                isNewActionPresented.toggle()
+                                Button(action: {
+                                    openQRPairing(mode: .qrCode)
+                                }) {
+                                    Image(systemName: "qrcode.viewfinder")
+                                }.disabled(connectionManager.isConnecting)
+
+                                Button(action: {
+                                    discoveryService.triggerManualFullScan()
+                                    isNearbyDevicesPresented = true
+                                }) {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                }.disabled(connectionManager.isConnecting)
                             }
-                        }) {
-                            Image(systemName: "plus")
-                        }.disabled(connectionManager.isConnecting)
+                            Button(action: {
+                                if selectedTab == 0 {
+                                    isSessionCreatePresented.toggle()
+                                } else if selectedTab == 1 {
+                                    isNewActionPresented.toggle()
+                                }
+                            }) {
+                                Image(systemName: "plus")
+                            }.disabled(connectionManager.isConnecting)
+                        }
                     )
                     .navigationBarHidden(isNavigationBarHidden)
                     .sheet(isPresented: $isSettingsPresented) {
                         SettingsView()
                             .environmentObject(appSettings)
+                    }
+                    .sheet(isPresented: $isQRPairingPresented, onDismiss: {
+                        reloadSessions()
+                    }) {
+                        ADBQRPairingView(
+                            initialMode: qrPairingInitialMode,
+                            prefilledHost: qrPairingPrefillHost,
+                            prefilledPort: qrPairingPrefillPort,
+                            onPairedAndConnect: { session in
+                                reloadSessions()
+                                connectToSession(session)
+                            },
+                            onPairingCompleted: { _ in
+                                reloadSessions()
+                            }
+                        )
+                    }
+                    .sheet(isPresented: $isNearbyDevicesPresented, onDismiss: {
+                        reloadSessions()
+                    }) {
+                        NearbyADBDevicesSheet(
+                            onConnectSession: { session in
+                                reloadSessions()
+                                connectToSession(session)
+                            },
+                            onOpenQRPairing: { mode, host, port in
+                                openQRPairing(mode: mode, host: host, port: port)
+                            }
+                        )
                     }
                     .sheet(isPresented: $isSessionCreatePresented, onDismiss: {
                         editingSession = nil
@@ -385,6 +521,17 @@ struct MainContentView: View {
                             reloadSessions()
                         }
                         checkForMigration()
+                        discoveryService.startMonitoring(triggerLANScan: true)
+                    }
+                    .onChange(of: scenePhase) { newPhase in
+                        switch newPhase {
+                        case .active:
+                            discoveryService.startMonitoring(triggerLANScan: false)
+                        case .background:
+                            discoveryService.stopMonitoring()
+                        default:
+                            break
+                        }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ScrcpySessionStoreChanged"))) { _ in
                         reloadSessions()

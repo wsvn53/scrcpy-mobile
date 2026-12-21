@@ -330,6 +330,54 @@ void adb_connect_status_updated(const char *serial, const char *status)
     });
 }
 
+- (void)pairDeviceWithHost:(NSString *)host
+                      port:(NSInteger)port
+               pairingCode:(NSString *)pairingCode
+                completion:(ADBClientCallback)completion
+{
+    NSString *trimmedHost = [host stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *trimmedCode = [pairingCode stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+    if (trimmedHost.length == 0 || port <= 0 || port > 65535 || trimmedCode.length == 0) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(@"Failed: Invalid pairing host, port, or code.", -1);
+            });
+        }
+        return;
+    }
+
+    // Wrap raw IPv6 literals in brackets for `adb pair [ipv6]:port code`
+    NSString *formattedHost = trimmedHost;
+    if ([trimmedHost containsString:@":"] && ![trimmedHost hasPrefix:@"["]) {
+        formattedHost = [NSString stringWithFormat:@"[%@]", trimmedHost];
+    }
+    NSString *address = [NSString stringWithFormat:@"%@:%ld", formattedHost, (long)port];
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        if (!self->_isADBLaunched && ![self ensureADBLaunched]) {
+            NSLog(@"❌ [ADBClient] Pair aborted: ADB server failed to launch");
+            if (completion) {
+                completion(@"Failed: ADB service is not ready.", -1);
+            }
+            return;
+        }
+
+        // Ensure RSA key pair exists so wireless TLS pairing has persistent credentials
+        if (![self adbKeyPairExists]) {
+            NSLog(@"🔑 [ADBClient] No ADB key pair found before pairing; generating new key pair...");
+            [self generateNewADBKeyPair];
+        }
+
+        int returnCode = -1;
+        NSString *output = [self executeADBCommand:@[@"pair", address, trimmedCode] returnCode:&returnCode];
+        NSLog(@"🔐 [ADBClient] Pair result for %@ (code=%d): %@", address, returnCode, output ?: @"");
+        if (completion) {
+            completion(output, returnCode);
+        }
+    });
+}
+
 #pragma mark - Getter & Setter
 
 - (NSArray<ADBDevice *> *)adbDevices

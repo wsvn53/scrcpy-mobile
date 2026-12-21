@@ -112,7 +112,10 @@ struct SessionsView: View {
     var onEditSession: ((ScrcpySession) -> Void)?
     var onDuplicateSession: ((ScrcpySession) -> Void)?
     var onCreateSession: (() -> Void)? = nil
+    var onQRPairing: (() -> Void)? = nil
+    var onOpenNearbyDevices: (() -> Void)? = nil
 
+    @ObservedObject private var discoveryService = ADBDiscoveryService.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var searchText: String = ""
@@ -229,9 +232,19 @@ struct SessionsView: View {
 
     // MARK: - Main Scroll Content
 
+    private var shouldShowDiscoveryBanner: Bool {
+        discoveryService.isScanningLAN ||
+        discoveryService.recentAutoAddedMessage != nil ||
+        !discoveryService.pairingServices.isEmpty
+    }
+
     private var sessionsScrollContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if shouldShowDiscoveryBanner {
+                    discoveryStatusBanner
+                }
+
                 if availableFilters.count > 2 {
                     filterStrip
                 }
@@ -333,6 +346,80 @@ struct SessionsView: View {
         }
     }
 
+    // MARK: - Discovery Status Banner
+
+    private var discoveryStatusBanner: some View {
+        Button {
+            ScrcpyHaptics.lightImpact()
+            onOpenNearbyDevices?()
+        } label: {
+            HStack(spacing: 10) {
+                if discoveryService.isScanningLAN {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if discoveryService.recentAutoAddedMessage != nil {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.green)
+                } else {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    if let bannerMsg = discoveryService.recentAutoAddedMessage {
+                        Text(bannerMsg)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                    } else if discoveryService.isScanningLAN {
+                        Text("Scanning local Wi-Fi for ADB devices...")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                    } else if !discoveryService.pairingServices.isEmpty {
+                        Text(String(
+                            format: NSLocalizedString("%d Android device(s) waiting to pair nearby", comment: "Home banner: nearby pairing devices"),
+                            discoveryService.pairingServices.count
+                        ))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    }
+
+                    Text("Tap to view nearby devices or pair with QR code")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if discoveryService.recentAutoAddedMessage != nil {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        discoveryService.dismissAutoAddedBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.secondary)
+                            .padding(6)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .adaptiveGlassRounded(cornerRadius: 16, tint: nil, interactive: true)
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Empty States
 
     private var emptyStateView: some View {
@@ -347,7 +434,7 @@ struct SessionsView: View {
                         )
                     )
                     .frame(width: 92, height: 92)
-                Image(systemName: "rectangle.on.rectangle.angled")
+                Image(systemName: discoveryService.isScanningLAN ? "antenna.radiowaves.left.and.right" : "qrcode.viewfinder")
                     .font(.system(size: 38, weight: .medium))
                     .foregroundStyle(Color.accentColor)
             }
@@ -356,30 +443,71 @@ struct SessionsView: View {
                 Text("No Scrcpy Sessions")
                     .font(.title2.weight(.bold))
                     .foregroundColor(.primary)
-                Text("Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access.")
+                Text("Pair your Android phone with a QR code or scan your Wi-Fi network to add ADB devices automatically — no manual IP entry required.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
                     .lineSpacing(3)
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 20)
 
-            if let onCreateSession = onCreateSession {
+            if discoveryService.isScanningLAN {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning local Wi-Fi for ADB devices...")
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .adaptiveGlassCapsule()
+            }
+
+            VStack(spacing: 10) {
+                if let onQRPairing = onQRPairing {
+                    Button {
+                        ScrcpyHaptics.mediumImpact()
+                        onQRPairing()
+                    } label: {
+                        Label("QR Code Pairing", systemImage: "qrcode.viewfinder")
+                            .font(.headline)
+                            .frame(maxWidth: 260)
+                            .padding(.vertical, 4)
+                    }
+                    .adaptiveProminentCapsuleButton()
+                    .controlSize(.large)
+                }
+
                 Button {
                     ScrcpyHaptics.lightImpact()
-                    onCreateSession()
+                    discoveryService.triggerManualFullScan()
+                    onOpenNearbyDevices?()
                 } label: {
-                    Label("Add Device", systemImage: "plus")
-                        .font(.headline)
-                        .padding(.horizontal, 10)
+                    Label("Scan Nearby Devices", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: 260)
                         .padding(.vertical, 4)
                 }
-                .adaptiveProminentCapsuleButton()
+                .adaptiveGlassCapsuleButton()
                 .controlSize(.large)
-                .padding(.top, 4)
+
+                if let onCreateSession = onCreateSession {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        onCreateSession()
+                    } label: {
+                        Label("Add Manually", systemImage: "plus")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .padding(.top, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(.top, 4)
         }
-        .padding(32)
+        .padding(28)
         .frame(maxWidth: 420)
     }
 
@@ -680,6 +808,7 @@ struct SessionsView: View {
     @MainActor
     private func performManualRefresh() async {
         isRefreshing = true
+        discoveryService.triggerManualFullScan()
         latencyResults = [:]
         latencyErrors = [:]
 
@@ -1041,6 +1170,15 @@ private struct SessionHomeCardView: View {
                         "Android \(osVer)",
                         systemImage: nil,
                         tint: .secondary
+                    )
+                }
+
+                // Wireless debugging auto-discovered tag
+                if session.sessionModel.isWirelessDebuggingAutoSession {
+                    MetadataCapsuleTag(
+                        NSLocalizedString("Wireless ADB", comment: "Discovery source badge: mDNS TLS wireless debugging"),
+                        systemImage: "wifi",
+                        tint: .teal
                     )
                 }
 

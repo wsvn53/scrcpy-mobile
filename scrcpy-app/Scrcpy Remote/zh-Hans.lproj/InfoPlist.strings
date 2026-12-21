@@ -1,5 +1,5 @@
 /* InfoPlist.strings (Simplified Chinese) */
 
-"NSCameraUsageDescription" = "Scrcpy Remote 需要使用相机，以便将实时画面作为远端虚拟摄像头推流至已连接的 Android 设备。";
-"NSLocalNetworkUsageDescription" = "Scrcpy Remote 需要访问本地网络，以便连接同一局域网内的 Android 或 VNC 设备。";
+"NSCameraUsageDescription" = "Scrcpy Remote 需要使用相机，以便扫描 Android 无线调试配对二维码，以及将实时画面作为远端虚拟摄像头推流至已连接的 Android 设备。";
+"NSLocalNetworkUsageDescription" = "Scrcpy Remote 需要访问本地网络，以便自动发现并连接同一局域网内的 Android ADB 或 VNC 设备。";
 "NSBluetoothAlwaysUsageDescription" = "本应用不会使用蓝牙功能。该权限说明仅因底层依赖框架要求而声明，应用不会访问您的蓝牙设备。";

@@ -388,6 +388,23 @@ enum SessionDeviceType: String, Codable, CaseIterable {
     /// Explicit flag recording whether the user manually customized `sessionName`.
     /// `nil` for legacy sessions decoded before this field existed.
     var hasCustomSessionName: Bool? = nil
+    /// Origin tag for automatically discovered or QR-paired sessions
+    /// (e.g. `"mdns_tls"`, `"mdns_legacy"`, `"lan_5555"`, `"qr_paired"`). `nil` for manually added sessions.
+    var discoverySource: String? = nil
+    /// Bonjour/mDNS service name associated with an auto-discovered wireless ADB session,
+    /// used to smoothly track dynamic port changes without duplicating cards.
+    var discoveryServiceName: String? = nil
+
+    /// True if this session was added via mDNS auto-discovery, LAN 5555 scan, or QR pairing.
+    var isAutoDiscovered: Bool {
+        guard let source = discoverySource, !source.isEmpty else { return false }
+        return true
+    }
+
+    /// True if this session tracks an Android 11+ wireless debugging random-port endpoint.
+    var isWirelessDebuggingAutoSession: Bool {
+        discoverySource == "mdns_tls" || discoverySource == "qr_paired"
+    }
     
     var hostReal: String {
         get {
@@ -532,6 +549,8 @@ enum SessionDeviceType: String, Codable, CaseIterable {
         self.deviceIdentity = try container.decodeIfPresent(DeviceIdentity.self, forKey: .deviceIdentity)
         self.lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         self.hasCustomSessionName = try container.decodeIfPresent(Bool.self, forKey: .hasCustomSessionName)
+        self.discoverySource = try container.decodeIfPresent(String.self, forKey: .discoverySource)
+        self.discoveryServiceName = try container.decodeIfPresent(String.self, forKey: .discoveryServiceName)
         
         // Decode nested objects with error handling
         do {

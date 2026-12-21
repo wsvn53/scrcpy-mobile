@@ -52,6 +52,12 @@ typedef void (^ADBClientCallback)(NSString * _Nullable output, int returnCode);
 // Execute ADB Command Async
 - (void)executeADBCommandAsync:(NSArray<NSString *> *)commands callback:(ADBClientCallback)callback;
 
+// Pair with an Android 11+ wireless debugging device via `adb pair HOST:PORT CODE`
+- (void)pairDeviceWithHost:(NSString *)host
+                      port:(NSInteger)port
+               pairingCode:(NSString *)pairingCode
+                completion:(ADBClientCallback)completion;
+
 // ADB Key Management Methods
 - (NSString *)getADBHomeDirectory;
 - (NSString *)getADBAndroidDirectory;
