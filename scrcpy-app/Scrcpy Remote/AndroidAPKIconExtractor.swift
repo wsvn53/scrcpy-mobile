@@ -759,6 +759,7 @@ public final class AndroidAppIconCache: ObservableObject {
     @Published public private(set) var revision: Int = 0
     @Published public private(set) var discoveredIconPacks: [AndroidIconPackInfo] = []
     @Published public private(set) var activeIconPackName: String? = nil
+    @Published public private(set) var helperDiagnosticSummary: String = ""
 
     private let memoryCache = NSCache<NSString, UIImage>()
     private let diskDirectory: URL
@@ -767,7 +768,7 @@ public final class AndroidAppIconCache: ObservableObject {
     private var failedKeys = Set<String>()
     private var apkPathMap: [String: String] = [:]
     private var activeIconPackIndex: ParsedIconPackIndex? = nil
-    private var helperNamespace: String = "dex_auto"
+    private var helperNamespace: String = "dex2_auto"
     private var isHelperStreaming: Bool = false
     private let helperStreamQueue = DispatchQueue(label: "com.scrcpy.remote.icon.helperstream", qos: .userInitiated)
     private let fetchSemaphore = DispatchSemaphore(value: 4)
@@ -818,6 +819,12 @@ public final class AndroidAppIconCache: ObservableObject {
         return nil
     }
 
+    public func updateHelperDiagnostic(_ summary: String) {
+        DispatchQueue.main.async {
+            self.helperDiagnosticSummary = summary
+        }
+    }
+
     /// Updates discovered icon packs from the Android DEX helper and streams all
     /// authentic home-screen / icon-pack / badged icons rendered natively on Android Canvas.
     public func startHelperIconStream(
@@ -835,26 +842,29 @@ public final class AndroidAppIconCache: ObservableObject {
         switch prefs.iconSourceMode {
         case .originalAppIcons:
             helperMode = "orig"
-            namespace = "dex_orig"
+            namespace = "dex2_orig"
             initialPackLabel = nil
         case .customIconPack:
             let chosen = discoveredPacks.first { $0.packageName == prefs.selectedIconPackPackage } ?? discoveredPacks.first
             if let chosen {
                 helperMode = "custom:\(chosen.packageName)"
-                namespace = "dex_\(chosen.packageName)"
+                namespace = "dex2_\(chosen.packageName)"
                 initialPackLabel = chosen.displayName
             } else {
                 helperMode = "auto"
-                namespace = "dex_auto"
+                namespace = "dex2_auto"
                 initialPackLabel = nil
             }
         case .autoIconPack:
             helperMode = "auto"
             if let active = detectedActivePack {
-                namespace = "dex_\(active.packageName)"
+                namespace = "dex2_\(active.packageName)"
                 initialPackLabel = active.displayName
+            } else if let firstPack = discoveredPacks.first {
+                namespace = "dex2_\(firstPack.packageName)"
+                initialPackLabel = firstPack.displayName
             } else {
-                namespace = "dex_auto"
+                namespace = "dex2_auto"
                 initialPackLabel = NSLocalizedString("System Theme", comment: "System desktop icon theme badge")
             }
         }
@@ -885,7 +895,7 @@ public final class AndroidAppIconCache: ObservableObject {
                 includeSystemApps: includeSystemApps,
                 onBegin: { packPkg, packLabel in
                     if !packPkg.isEmpty {
-                        activeNS = "dex_\(packPkg)"
+                        activeNS = "dex2_\(packPkg)"
                         self.stateLock.lock()
                         self.helperNamespace = activeNS
                         self.stateLock.unlock()
@@ -918,6 +928,8 @@ public final class AndroidAppIconCache: ObservableObject {
             self.stateLock.unlock()
 
             DispatchQueue.main.async {
+                let packDesc = self.activeIconPackName ?? "Original"
+                self.helperDiagnosticSummary = "DEX OK · \(streamedCount) icons · \(discoveredPacks.count) packs · \(packDesc)"
                 if streamedCount > 0 {
                     self.revision &+= 1
                 }

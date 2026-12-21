@@ -38,7 +38,7 @@ public enum AndroidAppHelperProtocolParser {
     public static let mainClassName = "com.scrcpy.helper.AppHelperMain"
 
     public static func buildListCommand() -> String {
-        "CLASSPATH=\(deviceHelperJarPath) app_process / \(mainClassName) list 2>/dev/null"
+        "CLASSPATH=\(deviceHelperJarPath) app_process / \(mainClassName) list 2>&1"
     }
 
     public static func buildIconsCommand(
@@ -49,7 +49,7 @@ public enum AndroidAppHelperProtocolParser {
         let safeMode = mode.replacingOccurrences(of: "'", with: "")
         let clampedSize = max(48, min(192, iconSize))
         let sysFlag = includeSystemApps ? "1" : "0"
-        return "CLASSPATH=\(deviceHelperJarPath) app_process / \(mainClassName) icons mode='\(safeMode)' size=\(clampedSize) system=\(sysFlag) 2>/dev/null"
+        return "CLASSPATH=\(deviceHelperJarPath) app_process / \(mainClassName) icons mode='\(safeMode)' size=\(clampedSize) system=\(sysFlag) 2>&1"
     }
 
     /// Parses the stdout of `AppHelperMain list`.
@@ -197,6 +197,20 @@ public final class AndroidAppHelperBridge {
 
     private let deployQueue = DispatchQueue(label: "com.scrcpy.remote.apphelper.deploy")
     private var verifiedSerialSizes: [String: UInt64] = [:]
+    private let diagLock = NSLock()
+    private var _lastDiagnosticError: String = ""
+
+    public var lastDiagnosticError: String {
+        diagLock.lock()
+        defer { diagLock.unlock() }
+        return _lastDiagnosticError
+    }
+
+    private func setLastDiagnosticError(_ msg: String) {
+        diagLock.lock()
+        _lastDiagnosticError = msg
+        diagLock.unlock()
+    }
 
     private init() {}
 
@@ -238,12 +252,14 @@ public final class AndroidAppHelperBridge {
     public func fetchAppsAndProfiles(
         serial: String,
         listenPort: Int,
-        timeoutSeconds: Double = 10.0
+        timeoutSeconds: Double = 14.0
     ) -> AndroidAppHelperListResult? {
         guard ensureHelperDeployed(serial: serial, listenPort: listenPort) else {
+            setLastDiagnosticError("DEX deploy failed")
             return nil
         }
         guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: timeoutSeconds) else {
+            setLastDiagnosticError("ADB socket unavailable")
             return nil
         }
         defer { sock.close() }
@@ -256,8 +272,19 @@ public final class AndroidAppHelperBridge {
                 if collected.count > 4 * 1024 * 1024 { break }
             }
             let output = String(decoding: collected, as: UTF8.self)
-            return AndroidAppHelperProtocolParser.parseListOutput(output)
+            if let parsed = AndroidAppHelperProtocolParser.parseListOutput(output) {
+                setLastDiagnosticError("")
+                return parsed
+            }
+            let errLine = output
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { $0.contains("HELPER_ERR") || $0.contains("Exception") || $0.contains("Error") }
+                ?? output.prefix(120).trimmingCharacters(in: .whitespacesAndNewlines)
+            setLastDiagnosticError(errLine.isEmpty ? "No HELPER_OK handshake" : errLine)
+            return nil
         } catch {
+            setLastDiagnosticError(error.localizedDescription)
             return nil
         }
     }

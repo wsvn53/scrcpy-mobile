@@ -74,6 +74,13 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     }
                 }
 
+                if !iconCache.helperDiagnosticSummary.isEmpty {
+                    Text(iconCache.helperDiagnosticSummary)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+
                 Button {
                     AndroidAppIconCache.shared.clearAllCachedIcons()
                     cachedIconCount = AndroidAppIconCache.shared.cachedDiskIconCount()

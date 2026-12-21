@@ -982,6 +982,11 @@ public struct DeviceAppLauncherView: View {
                         includeSystemApps: includeSys
                     )
                     return
+                } else {
+                    let diag = AndroidAppHelperBridge.shared.lastDiagnosticError
+                    if !diag.isEmpty {
+                        AndroidAppIconCache.shared.updateHelperDiagnostic("DEX fallback: \(diag)")
+                    }
                 }
 
                 // FALLBACK PATH (if an unusual OEM blocks `app_process`):

@@ -1,5 +1,9 @@
 package com.scrcpy.helper;
 
+import android.annotation.SuppressLint;
+import android.app.Application;
+import android.app.Instrumentation;
+import android.content.AttributionSource;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
@@ -8,35 +12,41 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.content.res.XmlResourceParser;
-import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Looper;
+import android.os.Process;
 import android.os.UserHandle;
 import android.os.UserManager;
-import android.provider.Settings;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserFactory;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -51,21 +61,35 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 
 /**
  * Lightweight Android-side companion DEX executed via `adb shell app_process`
  * (zero APK installation required).
  *
+ * Uses scrcpy's battle-tested `ActivityThread` + `ConfigurationController` + `FakeContext`
+ * bootstrap so it works reliably on Android 8..16 (including ColorOS 14/15/16, OnePlus,
+ * Xiaomi HyperOS, Samsung OneUI, Pixel).
+ *
  * Capabilities:
- * 1. Enumerates primary + cloned/dual/work user profiles (e.g. ColorOS/MIUI user 999, user 10).
- * 2. Resolves real custom cloned-app aliases (e.g. ColorOS OplusMultiAppManager.getMultiAppAlias).
- * 3. Discovers active system/third-party icon packs (ColorOS UXIcon + ADW/Nova/Apex themes).
- * 4. Renders true home-screen icons (AdaptiveIcon, VectorDrawable, OEM theme icon packs,
- *    third-party appfilter.xml icon packs + iconback/iconmask/iconupon, and user clone badges)
- *    directly on Android via Canvas -> 112x112 PNG base64 stream.
+ * 1. Multi-user & cloned/dual app discovery (primary user 0, ColorOS/MIUI user 999, work 10...).
+ * 2. Real cloned-app custom names (e.g. ColorOS "微信 大号") via:
+ *    - `PackageManager.getUserBadgedLabel(label, userHandle)` (official API hooked by OEMs!),
+ *    - `LauncherActivityInfo.getLabel()`,
+ *    - Dynamic reflection across `OplusMultiAppManager` / `ColorMultiAppManager` alias & map methods,
+ *    - `sh -c settings list` & `dumpsys` shell queries (never blocked by ContentResolver restrictions).
+ * 3. True home-screen icon rendering matching installed icon packs & OEM desktop themes:
+ *    - ColorOS `/data/oplus/uxicons/choose/<pkg>.png` & `<pkg>.cfg` per-app overrides,
+ *    - Full appfilter.xml scan across ALL installed packages (catches icon packs without ADW intents!),
+ *    - Active third-party icon pack detection via `settings list system/secure` + `.cfg` files,
+ *    - ColorOS `/data/oplus/uxicons/<pkg>/recbg.png + recfg.png` (ART+) & `/data/theme/icons/`,
+ *    - `LauncherActivityInfo.getBadgedIcon` / `PackageManager` + ColorOS `key_ux_icon_config` corner radius.
  */
+@SuppressLint("PrivateApi,DiscouragedPrivateApi,SoonBlockedPrivateApi,BlockedPrivateApi")
 public final class AppHelperMain {
+
+    private static final String SHELL_PACKAGE = "com.android.shell";
 
     private static final String[] ICON_PACK_ACTIONS = new String[]{
             "org.adw.launcher.THEMES",
@@ -79,6 +103,14 @@ public final class AppHelperMain {
     };
 
     private static final int[] PROBE_CLONE_USER_IDS = new int[]{999, 10, 11, 12, 95, 128};
+
+    private static final String OPLUS_UX_CHOOSE_DIR = "/data/oplus/uxicons/choose";
+    private static final String OPLUS_UX_BASE_DIR = "/data/oplus/uxicons";
+    private static final String[] OEM_THEME_ICON_DIRS = new String[]{
+            "/data/theme/icons",
+            "/data/oplus/theme/icons",
+            "/data/system/theme/icons"
+    };
 
     private static final class UserRecord {
         final int userId;
@@ -146,14 +178,40 @@ public final class AppHelperMain {
         }
     }
 
+    private static final class ChooseOverride {
+        final String iconPackPkg;
+        final String drawableName;
+        final File pngFile;
+
+        ChooseOverride(String iconPackPkg, String drawableName, File pngFile) {
+            this.iconPackPkg = iconPackPkg;
+            this.drawableName = drawableName;
+            this.pngFile = pngFile;
+        }
+    }
+
+    private static final class ShellSettingsCache {
+        final Map<String, String> allSettings = new LinkedHashMap<>();
+        final String rawDump;
+
+        ShellSettingsCache(Map<String, String> allSettings, String rawDump) {
+            this.allSettings.putAll(allSettings);
+            this.rawDump = rawDump;
+        }
+
+        String get(String key) {
+            return allSettings.get(key);
+        }
+    }
+
     public static void main(String[] args) {
         try {
             if (Looper.getMainLooper() == null) {
                 Looper.prepareMainLooper();
             }
-            Context ctx = createShellContext();
+            Context ctx = bootstrapScrcpyStyleContext();
             if (ctx == null) {
-                System.err.println("HELPER_ERR\tFailed to create Android system context");
+                System.err.println("HELPER_ERR\tFailed to bootstrap Android context");
                 System.exit(1);
                 return;
             }
@@ -193,54 +251,175 @@ public final class AppHelperMain {
         return map;
     }
 
-    // MARK: - 1. System Context Bootstrap (matching scrcpy-server Workarounds/FakeContext)
+    // MARK: - 1. Battle-Tested scrcpy-style ActivityThread + FakeContext Bootstrap
 
-    private static Context createShellContext() {
+    private static Context bootstrapScrcpyStyleContext() {
         try {
             Class<?> atClass = Class.forName("android.app.ActivityThread");
-            Object activityThread = null;
-            try {
-                Method systemMain = atClass.getDeclaredMethod("systemMain");
-                systemMain.setAccessible(true);
-                activityThread = systemMain.invoke(null);
-            } catch (Throwable ignored) {
-                Method current = atClass.getDeclaredMethod("currentActivityThread");
-                current.setAccessible(true);
-                activityThread = current.invoke(null);
+            Constructor<?> atCtor = atClass.getDeclaredConstructor();
+            atCtor.setAccessible(true);
+            Object activityThread = atCtor.newInstance();
+
+            Field sCurrentField = atClass.getDeclaredField("sCurrentActivityThread");
+            sCurrentField.setAccessible(true);
+            sCurrentField.set(null, activityThread);
+
+            Field mSysField = atClass.getDeclaredField("mSystemThread");
+            mSysField.setAccessible(true);
+            mSysField.setBoolean(activityThread, true);
+
+            // Android 12+ ConfigurationController (required before getSystemContext on ColorOS/Samsung/Pixel)
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    Class<?> ccClass = Class.forName("android.app.ConfigurationController");
+                    Class<?> atiClass = Class.forName("android.app.ActivityThreadInternal");
+                    Constructor<?> ccCtor = ccClass.getDeclaredConstructor(atiClass);
+                    ccCtor.setAccessible(true);
+                    Object cc = ccCtor.newInstance(activityThread);
+                    Field ccField = atClass.getDeclaredField("mConfigurationController");
+                    ccField.setAccessible(true);
+                    ccField.set(activityThread, cc);
+                } catch (Throwable ignored) {}
             }
-            if (activityThread == null) return null;
+
+            // Fill AppBindData with com.android.shell
+            try {
+                Class<?> abdClass = Class.forName("android.app.ActivityThread$AppBindData");
+                Constructor<?> abdCtor = abdClass.getDeclaredConstructor();
+                abdCtor.setAccessible(true);
+                Object abd = abdCtor.newInstance();
+                ApplicationInfo ai = new ApplicationInfo();
+                ai.packageName = SHELL_PACKAGE;
+                Field appInfoField = abdClass.getDeclaredField("appInfo");
+                appInfoField.setAccessible(true);
+                appInfoField.set(abd, ai);
+                Field mBoundField = atClass.getDeclaredField("mBoundApplication");
+                mBoundField.setAccessible(true);
+                mBoundField.set(activityThread, abd);
+            } catch (Throwable ignored) {}
 
             Method getSysCtx = atClass.getDeclaredMethod("getSystemContext");
             getSysCtx.setAccessible(true);
             Context sysCtx = (Context) getSysCtx.invoke(activityThread);
             if (sysCtx == null) return null;
 
-            return new ContextWrapper(sysCtx) {
-                @Override
-                public String getPackageName() {
-                    return "com.android.shell";
-                }
+            Context fakeCtx = new ShellFakeContext(sysCtx);
 
-                @Override
-                public String getOpPackageName() {
-                    return "com.android.shell";
-                }
-            };
-        } catch (Throwable t) {
-            return null;
+            // Bind mInitialApplication = Application(fakeCtx)
+            try {
+                Application app = Instrumentation.newApplication(Application.class, fakeCtx);
+                Field mInitField = atClass.getDeclaredField("mInitialApplication");
+                mInitField.setAccessible(true);
+                mInitField.set(activityThread, app);
+            } catch (Throwable ignored) {}
+
+            return fakeCtx;
+        } catch (Throwable primaryErr) {
+            // Fallback to ActivityThread.systemMain() for older OEMs
+            try {
+                Class<?> atClass = Class.forName("android.app.ActivityThread");
+                Method sysMain = atClass.getDeclaredMethod("systemMain");
+                sysMain.setAccessible(true);
+                Object at = sysMain.invoke(null);
+                if (at == null) return null;
+                Method getSysCtx = atClass.getDeclaredMethod("getSystemContext");
+                getSysCtx.setAccessible(true);
+                Context sysCtx = (Context) getSysCtx.invoke(at);
+                return sysCtx != null ? new ShellFakeContext(sysCtx) : null;
+            } catch (Throwable ignored) {
+                return null;
+            }
         }
     }
 
-    // MARK: - 2. List Users, Icon Packs & Apps (including Cloned Profiles + Custom Aliases)
+    private static final class ShellFakeContext extends ContextWrapper {
+        ShellFakeContext(Context base) {
+            super(base);
+        }
+
+        @Override
+        public String getPackageName() {
+            return SHELL_PACKAGE;
+        }
+
+        @Override
+        public String getOpPackageName() {
+            return SHELL_PACKAGE;
+        }
+
+        @Override
+        public Context getApplicationContext() {
+            return this;
+        }
+
+        @Override
+        public AttributionSource getAttributionSource() {
+            if (Build.VERSION.SDK_INT >= 31) {
+                return new AttributionSource.Builder(Process.SHELL_UID)
+                        .setPackageName(SHELL_PACKAGE)
+                        .build();
+            }
+            return super.getAttributionSource();
+        }
+
+        public int getDeviceId() {
+            return 0;
+        }
+    }
+
+    // MARK: - 2. Shell-based Settings Reader (100% Reliable on Android 8..16 UID 2000)
+
+    private static ShellSettingsCache loadShellSettings() {
+        String dump = runSh("settings list system 2>/dev/null; echo '---SEC---'; settings list secure 2>/dev/null; echo '---GLB---'; settings list global 2>/dev/null");
+        Map<String, String> map = new LinkedHashMap<>();
+        if (dump != null) {
+            for (String line : dump.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq > 0) {
+                    String k = line.substring(0, eq).trim();
+                    String v = line.substring(eq + 1).trim();
+                    if (!k.isEmpty() && !v.isEmpty() && !"null".equalsIgnoreCase(v)) {
+                        map.put(k, v);
+                    }
+                }
+            }
+        }
+        return new ShellSettingsCache(map, dump != null ? dump : "");
+    }
+
+    private static String runSh(String script) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder("sh", "-c", script);
+            pb.redirectErrorStream(false);
+            java.lang.Process p = pb.start();
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                int totalChars = 0;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line).append('\n');
+                    totalChars += line.length() + 1;
+                    if (totalChars > 512 * 1024) break;
+                }
+            }
+            p.waitFor();
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    // MARK: - 3. List Users, Icon Packs & Apps (including Cloned Profiles + Real Custom Aliases)
 
     private static void runList(Context ctx) {
-        System.out.println("HELPER_OK\t1");
+        System.out.println("HELPER_OK\t2");
 
+        ShellSettingsCache settings = loadShellSettings();
         List<UserRecord> users = discoverUsers(ctx);
-        Map<String, String> cloneAliases = discoverCloneAliases(ctx);
-        Set<String> oplusClonePkgs = discoverOplusClonePackages(ctx);
+        Set<String> oplusClonePkgs = discoverOplusClonePackages(ctx, settings);
+        Map<String, String> cloneAliases = discoverCloneAliases(ctx, settings, oplusClonePkgs);
 
-        // If Oplus reports cloned packages, ensure user 999 exists in our user list
         if (!oplusClonePkgs.isEmpty() && !containsUser(users, 999)) {
             UserHandle h999 = userHandleOf(999);
             if (h999 != null) {
@@ -252,7 +431,8 @@ public final class AppHelperMain {
             System.out.println("USER\t" + u.userId + "\t" + sanitizeSingleLine(u.name));
         }
 
-        List<IconPackMeta> packs = discoverIconPacks(ctx);
+        Map<String, ChooseOverride> chooseOverrides = loadOplusChooseOverrides();
+        List<IconPackMeta> packs = discoverAllIconPacks(ctx, settings, chooseOverrides);
         for (IconPackMeta pack : packs) {
             System.out.println("PACK\t" + pack.packageName + "\t"
                     + b64(pack.displayName) + "\t" + (pack.isActive ? "1" : "0"));
@@ -273,7 +453,7 @@ public final class AppHelperMain {
         System.out.flush();
     }
 
-    // MARK: - 3. Render & Stream Real Home-Screen / Icon-Pack / Badged Icons
+    // MARK: - 4. Render & Stream Authentic Home-Screen / Icon-Pack / ColorOS UXIcon / Badged Icons
 
     private static void runIcons(Context ctx, Map<String, String> opts) {
         String mode = opts.getOrDefault("mode", "auto"); // auto | system | orig | custom:<pkg>
@@ -292,9 +472,10 @@ public final class AppHelperMain {
 
         boolean includeSystem = "1".equals(opts.get("system")) || "true".equalsIgnoreCase(opts.get("system"));
 
+        ShellSettingsCache settings = loadShellSettings();
         List<UserRecord> users = discoverUsers(ctx);
-        Map<String, String> cloneAliases = discoverCloneAliases(ctx);
-        Set<String> oplusClonePkgs = discoverOplusClonePackages(ctx);
+        Set<String> oplusClonePkgs = discoverOplusClonePackages(ctx, settings);
+        Map<String, String> cloneAliases = discoverCloneAliases(ctx, settings, oplusClonePkgs);
         if (!oplusClonePkgs.isEmpty() && !containsUser(users, 999)) {
             UserHandle h999 = userHandleOf(999);
             if (h999 != null) {
@@ -302,22 +483,28 @@ public final class AppHelperMain {
             }
         }
 
-        List<IconPackMeta> packs = discoverIconPacks(ctx);
-        LoadedIconPack loadedPack = null;
+        Map<String, ChooseOverride> chooseOverrides = loadOplusChooseOverrides();
+        List<IconPackMeta> packs = discoverAllIconPacks(ctx, settings, chooseOverrides);
+        float colorOsCornerFraction = parseColorOsUxIconCornerFraction(settings);
 
+        LoadedIconPack loadedPack = null;
         if (mode.startsWith("custom:")) {
             String targetPkg = mode.substring("custom:".length()).trim();
             if (!targetPkg.isEmpty()) {
                 loadedPack = loadIconPack(ctx, targetPkg, findPackLabel(packs, targetPkg));
             }
         } else if ("auto".equals(mode)) {
-            // 1. Prefer explicitly detected active third-party icon pack from OEM settings
             IconPackMeta active = null;
             for (IconPackMeta p : packs) {
                 if (p.isActive) {
                     active = p;
                     break;
                 }
+            }
+            // If ColorOS didn't write an explicit plaintext package key, still auto-apply
+            // the installed third-party icon pack when one is present on the phone!
+            if (active == null && !packs.isEmpty()) {
+                active = packs.get(0);
             }
             if (active != null) {
                 loadedPack = loadIconPack(ctx, active.packageName, active.displayName);
@@ -332,7 +519,12 @@ public final class AppHelperMain {
         PackageManager pm = ctx.getPackageManager();
         List<AppRecord> apps = collectApps(ctx, users, cloneAliases, oplusClonePkgs, false);
 
-        // Pre-load icon pack mask/back/upon bitmaps once if present
+        // Cache loaded packs for per-app `/data/oplus/uxicons/choose/<pkg>.cfg` overrides
+        Map<String, Resources> packResCache = new HashMap<>();
+        if (loadedPack != null) {
+            packResCache.put(loadedPack.packageName, loadedPack.resources);
+        }
+
         Bitmap backBmp = null;
         Bitmap maskBmp = null;
         Bitmap uponBmp = null;
@@ -348,7 +540,7 @@ public final class AppHelperMain {
             }
         }
 
-        boolean skipSystemTheme = "orig".equals(mode);
+        boolean skipTheme = "orig".equals(mode);
 
         for (AppRecord app : apps) {
             if (filterPkgs != null && !filterPkgs.contains(app.packageName)) {
@@ -360,7 +552,8 @@ public final class AppHelperMain {
 
             try {
                 Bitmap rendered = renderAppIcon(
-                        ctx, pm, app, loadedPack, backBmp, maskBmp, uponBmp, iconSize, skipSystemTheme
+                        ctx, pm, app, loadedPack, chooseOverrides, packResCache,
+                        backBmp, maskBmp, uponBmp, iconSize, skipTheme, colorOsCornerFraction
                 );
                 if (rendered != null) {
                     ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
@@ -371,7 +564,7 @@ public final class AppHelperMain {
                     System.out.flush();
                 }
             } catch (Throwable ignored) {
-                // Skip individual bad drawable and continue streaming
+                // Skip individual bad drawable
             }
         }
 
@@ -388,32 +581,55 @@ public final class AppHelperMain {
             PackageManager pm,
             AppRecord app,
             LoadedIconPack iconPack,
+            Map<String, ChooseOverride> chooseOverrides,
+            Map<String, Resources> packResCache,
             Bitmap backBmp,
             Bitmap maskBmp,
             Bitmap uponBmp,
             int size,
-            boolean skipSystemTheme
+            boolean skipTheme,
+            float colorOsCornerFraction
     ) {
         UserHandle userHandle = userHandleOf(app.userId);
-        Drawable drawable = null;
-        boolean fromThirdPartyPack = false;
+        Bitmap resultBitmap = null;
+        boolean alreadyThemed = false;
 
-        // Tier 1: Third-party Icon Pack direct match (renders PNG, WebP, VectorDrawable, AdaptiveIcon!)
-        if (iconPack != null) {
-            String drawableName = resolveIconPackDrawableName(iconPack, app.packageName, app.activityName);
-            if (drawableName != null) {
-                drawable = loadDrawableFromPack(iconPack, drawableName);
-                if (drawable != null) {
-                    fromThirdPartyPack = true;
+        // Tier 1: ColorOS per-app manual desktop override (`/data/oplus/uxicons/choose/<pkg>.png` or `.cfg`)
+        if (!skipTheme) {
+            ChooseOverride ov = chooseOverrides.get(app.packageName);
+            if (ov != null) {
+                resultBitmap = loadChooseOverrideBitmap(pm, ov, packResCache, size);
+                if (resultBitmap != null) {
+                    alreadyThemed = true;
                 }
             }
         }
 
-        // Tier 2: System Launcher / OEM Theme Engine (ColorOS UXIcon, MIUI, OneUI, AdaptiveIcon)
-        if (drawable == null && !skipSystemTheme) {
-            if (app.launcherInfo != null) {
+        // Tier 2: Active Third-Party Icon Pack (`appfilter.xml` match -> renders PNG, WebP, VectorDrawable, AdaptiveIcon!)
+        if (resultBitmap == null && !skipTheme && iconPack != null) {
+            String drawableName = resolveIconPackDrawableName(iconPack, app.packageName, app.activityName);
+            if (drawableName != null) {
+                Drawable d = loadDrawableFromPack(iconPack, drawableName);
+                if (d != null) {
+                    resultBitmap = drawableToBitmap(d, size);
+                    alreadyThemed = true;
+                }
+            }
+        }
+
+        // Tier 3: ColorOS ART+ / OEM Theme Engine filesystem cache (`/data/oplus/uxicons/<pkg>/` or `/data/theme/icons/`)
+        if (resultBitmap == null && !skipTheme) {
+            resultBitmap = loadColorOsUxOrThemeBitmap(app.packageName, size);
+            if (resultBitmap != null) {
+                alreadyThemed = true;
+            }
+        }
+
+        // Tier 4: Android System Launcher / PackageManager icon (with icon pack mask if active)
+        if (resultBitmap == null) {
+            Drawable drawable = null;
+            if (!skipTheme && app.launcherInfo != null) {
                 try {
-                    // getBadgedIcon(0) invokes OEM launcher theme & icon-pack hooks + clone badge!
                     drawable = app.launcherInfo.getBadgedIcon(DisplayMetrics.DENSITY_XXHIGH);
                 } catch (Throwable ignored) {}
                 if (drawable == null) {
@@ -422,7 +638,7 @@ public final class AppHelperMain {
                     } catch (Throwable ignored) {}
                 }
             }
-            if (drawable == null && app.activityName != null && !app.activityName.isEmpty()) {
+            if (drawable == null && !skipTheme && app.activityName != null && !app.activityName.isEmpty()) {
                 try {
                     String act = app.activityName;
                     if (act.startsWith(".")) act = app.packageName + act;
@@ -437,50 +653,210 @@ public final class AppHelperMain {
                     }
                 } catch (Throwable ignored) {}
             }
+            if (drawable == null && app.appInfo != null) {
+                try {
+                    drawable = skipTheme ? app.appInfo.loadUnbadgedIcon(pm) : pm.getApplicationIcon(app.appInfo);
+                } catch (Throwable ignored) {}
+            }
+            if (drawable == null) {
+                try {
+                    drawable = pm.getApplicationIcon(app.packageName);
+                } catch (Throwable ignored) {}
+            }
+            if (drawable == null) return null;
+
+            if (!skipTheme && iconPack != null && (backBmp != null || maskBmp != null || uponBmp != null)) {
+                resultBitmap = compositeWithIconPackMask(drawable, backBmp, maskBmp, uponBmp, iconPack.iconScale, size);
+                alreadyThemed = true;
+            } else {
+                resultBitmap = drawableToBitmap(drawable, size);
+            }
         }
 
-        // Tier 3: ApplicationInfo icon
-        if (drawable == null && app.appInfo != null) {
+        if (resultBitmap == null) return null;
+
+        // Apply ColorOS desktop corner radius shape if configured and icon wasn't a custom transparent pack icon
+        if (!skipTheme && colorOsCornerFraction > 0.0f && !alreadyThemed) {
+            Bitmap shaped = applyRoundedClip(resultBitmap, colorOsCornerFraction);
+            if (shaped != null) {
+                resultBitmap.recycle();
+                resultBitmap = shaped;
+            }
+        }
+
+        // Badge cloned user icon (e.g. user 999) via PackageManager.getUserBadgedIcon when themed/custom
+        if (app.userId != 0 && userHandle != null && (alreadyThemed || app.launcherInfo == null)) {
             try {
-                if (skipSystemTheme) {
-                    drawable = app.appInfo.loadUnbadgedIcon(pm);
-                } else {
-                    drawable = pm.getApplicationIcon(app.appInfo);
-                }
-            } catch (Throwable ignored) {}
-        }
-        if (drawable == null) {
-            try {
-                drawable = pm.getApplicationIcon(app.packageName);
-            } catch (Throwable ignored) {}
-        }
-
-        if (drawable == null) return null;
-
-        // Apply third-party icon pack mask (iconback/iconmask/iconupon) for unthemed icons
-        Bitmap baseBitmap;
-        if (!fromThirdPartyPack && iconPack != null && (backBmp != null || maskBmp != null || uponBmp != null)) {
-            baseBitmap = compositeWithIconPackMask(drawable, backBmp, maskBmp, uponBmp, iconPack.iconScale, size);
-        } else {
-            baseBitmap = drawableToBitmap(drawable, size);
-        }
-
-        // If this is a cloned user (e.g. user 999) and the icon came from third-party pack or
-        // unbadged PM query, badge it cleanly via PackageManager.getUserBadgedIcon if possible
-        if (app.userId != 0 && userHandle != null && (fromThirdPartyPack || app.launcherInfo == null)) {
-            try {
-                Drawable badged = pm.getUserBadgedIcon(new BitmapDrawable(ctx.getResources(), baseBitmap), userHandle);
+                Drawable badged = pm.getUserBadgedIcon(new BitmapDrawable(ctx.getResources(), resultBitmap), userHandle);
                 if (badged != null) {
                     Bitmap badgedBmp = drawableToBitmap(badged, size);
                     if (badgedBmp != null) {
-                        baseBitmap.recycle();
+                        resultBitmap.recycle();
                         return badgedBmp;
                     }
                 }
             } catch (Throwable ignored) {}
         }
 
-        return baseBitmap;
+        return resultBitmap;
+    }
+
+    // MARK: - 5. ColorOS `/data/oplus/uxicons/` & `key_ux_icon_config` Support
+
+    private static Map<String, ChooseOverride> loadOplusChooseOverrides() {
+        Map<String, ChooseOverride> map = new HashMap<>();
+        File dir = new File(OPLUS_UX_CHOOSE_DIR);
+        File[] files = dir.listFiles();
+        if (files == null) return map;
+
+        Map<String, File> pngMap = new HashMap<>();
+        Map<String, File> cfgMap = new HashMap<>();
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            if (name.endsWith(".png")) {
+                String pkg = name.substring(0, name.length() - 4);
+                if (isValidPkg(pkg)) pngMap.put(pkg, f);
+            } else if (name.endsWith(".cfg")) {
+                String pkg = name.substring(0, name.length() - 4);
+                if (isValidPkg(pkg)) cfgMap.put(pkg, f);
+            }
+        }
+
+        Set<String> allPkgs = new HashSet<>(pngMap.keySet());
+        allPkgs.addAll(cfgMap.keySet());
+        for (String pkg : allPkgs) {
+            String packPkg = "";
+            String resName = "";
+            File cfg = cfgMap.get(pkg);
+            if (cfg != null) {
+                try (FileInputStream fis = new FileInputStream(cfg)) {
+                    Properties props = new Properties();
+                    props.load(fis);
+                    // ColorOS uses the spelling "chosse_icon_pack_name"
+                    String p1 = props.getProperty("chosse_icon_pack_name");
+                    if (p1 == null) p1 = props.getProperty("choose_icon_pack_name");
+                    String r1 = props.getProperty("choose_drawable_res_name");
+                    if (p1 != null) packPkg = p1.trim();
+                    if (r1 != null) resName = r1.trim();
+                } catch (Throwable ignored) {}
+            }
+            map.put(pkg, new ChooseOverride(packPkg, resName, pngMap.get(pkg)));
+        }
+        return map;
+    }
+
+    private static Bitmap loadChooseOverrideBitmap(
+            PackageManager pm,
+            ChooseOverride ov,
+            Map<String, Resources> packResCache,
+            int size
+    ) {
+        if (ov.pngFile != null && ov.pngFile.canRead()) {
+            try {
+                Bitmap decoded = BitmapFactory.decodeFile(ov.pngFile.getAbsolutePath());
+                if (decoded != null) {
+                    Bitmap scaled = Bitmap.createScaledBitmap(decoded, size, size, true);
+                    if (scaled != decoded) decoded.recycle();
+                    return scaled;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (isValidPkg(ov.iconPackPkg) && ov.drawableName != null && !ov.drawableName.isEmpty()) {
+            try {
+                Resources res = packResCache.get(ov.iconPackPkg);
+                if (res == null) {
+                    res = pm.getResourcesForApplication(ov.iconPackPkg);
+                    packResCache.put(ov.iconPackPkg, res);
+                }
+                int id = res.getIdentifier(ov.drawableName, "drawable", ov.iconPackPkg);
+                if (id == 0) id = res.getIdentifier(ov.drawableName, "mipmap", ov.iconPackPkg);
+                if (id != 0) {
+                    Drawable d = res.getDrawable(id, null);
+                    if (d != null) return drawableToBitmap(d, size);
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static Bitmap loadColorOsUxOrThemeBitmap(String pkg, int size) {
+        // 1. ColorOS ART+ layered directory: /data/oplus/uxicons/<pkg>/recbg.png + recfg.png
+        File pkgDir = new File(OPLUS_UX_BASE_DIR, pkg);
+        if (pkgDir.isDirectory()) {
+            File fgFile = new File(pkgDir, "recfg.png");
+            File bgFile = new File(pkgDir, "recbg.png");
+            if (fgFile.canRead() || bgFile.canRead()) {
+                try {
+                    Bitmap bg = bgFile.canRead() ? BitmapFactory.decodeFile(bgFile.getAbsolutePath()) : null;
+                    Bitmap fg = fgFile.canRead() ? BitmapFactory.decodeFile(fgFile.getAbsolutePath()) : null;
+                    if (bg != null || fg != null) {
+                        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                        Canvas c = new Canvas(out);
+                        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                        Rect dst = new Rect(0, 0, size, size);
+                        if (bg != null) {
+                            c.drawBitmap(bg, null, dst, p);
+                            bg.recycle();
+                        }
+                        if (fg != null) {
+                            c.drawBitmap(fg, null, dst, p);
+                            fg.recycle();
+                        }
+                        return out;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        // 2. OEM Theme Store icon directories: /data/theme/icons/<pkg>.png etc.
+        for (String dirPath : OEM_THEME_ICON_DIRS) {
+            File png = new File(dirPath, pkg + ".png");
+            if (png.isFile() && png.canRead()) {
+                try {
+                    Bitmap decoded = BitmapFactory.decodeFile(png.getAbsolutePath());
+                    if (decoded != null) {
+                        Bitmap scaled = Bitmap.createScaledBitmap(decoded, size, size, true);
+                        if (scaled != decoded) decoded.recycle();
+                        return scaled;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Decodes ColorOS 64-bit packed `key_ux_icon_config`:
+     * bits [59:48] hold radius (0..75 on a 150px box).
+     */
+    private static float parseColorOsUxIconCornerFraction(ShellSettingsCache settings) {
+        String raw = settings.get("key_ux_icon_config");
+        if (raw == null || raw.isEmpty()) return 0f;
+        try {
+            long cfg = Long.parseLong(raw.trim());
+            if (cfg <= 0) return 0f;
+            int rawRadius = (int) ((cfg >>> 48) & 0xFFFL);
+            int radiusOn150 = rawRadius & 0xFF;
+            if (radiusOn150 >= 75) return 0.50f;
+            if (radiusOn150 >= 1) return Math.min(0.50f, radiusOn150 / 150.0f);
+            return 0.22f;
+        } catch (Throwable t) {
+            return 0f;
+        }
+    }
+
+    private static Bitmap applyRoundedClip(Bitmap src, float cornerFraction) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        Path clip = new Path();
+        float r = Math.min(w, h) * Math.max(0.04f, Math.min(0.50f, cornerFraction));
+        clip.addRoundRect(new RectF(0, 0, w, h), r, r, Path.Direction.CW);
+        c.clipPath(clip);
+        c.drawBitmap(src, 0, 0, new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG));
+        return out;
     }
 
     private static Bitmap drawableToBitmap(Drawable drawable, int size) {
@@ -551,16 +927,14 @@ public final class AppHelperMain {
         return out;
     }
 
-    // MARK: - 4. Multi-User & ColorOS / OEM Clone Discovery
+    // MARK: - 6. Multi-User & ColorOS / OEM Clone Discovery + Real Custom Names
 
     private static List<UserRecord> discoverUsers(Context ctx) {
         Map<Integer, UserRecord> map = new LinkedHashMap<>();
-        UserHandle h0 = userHandleOf(0);
-        map.put(0, new UserRecord(0, "Owner", h0));
+        map.put(0, new UserRecord(0, "Owner", userHandleOf(0)));
 
         UserManager um = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
         if (um != null) {
-            // 1. UserManager.getUserProfiles()
             try {
                 List<UserHandle> profiles = um.getUserProfiles();
                 if (profiles != null) {
@@ -573,7 +947,6 @@ public final class AppHelperMain {
                 }
             } catch (Throwable ignored) {}
 
-            // 2. Hidden UserManager.getUsers() / getUsers(boolean)
             try {
                 List<?> userInfos = null;
                 try {
@@ -596,7 +969,26 @@ public final class AppHelperMain {
             } catch (Throwable ignored) {}
         }
 
-        // 3. Probe common OEM dual-app user IDs (ColorOS 999, MIUI 999, Huawei 128, Samsung 95, Work 10)
+        // Also parse `pm list users` via shell for maximum compatibility
+        String pmUsers = runSh("pm list users 2>/dev/null");
+        if (pmUsers != null) {
+            for (String line : pmUsers.split("\n")) {
+                int idx = line.indexOf("UserInfo{");
+                if (idx >= 0) {
+                    String rest = line.substring(idx + 9);
+                    String[] parts = rest.split(":");
+                    if (parts.length >= 2) {
+                        try {
+                            int uid = Integer.parseInt(parts[0].trim());
+                            if (uid >= 0 && !map.containsKey(uid)) {
+                                map.put(uid, new UserRecord(uid, parts[1].trim(), userHandleOf(uid)));
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }
+
         PackageManager pm = ctx.getPackageManager();
         for (int probeId : PROBE_CLONE_USER_IDS) {
             if (map.containsKey(probeId)) continue;
@@ -622,13 +1014,10 @@ public final class AppHelperMain {
         try {
             Method m = pm.getClass().getMethod("getInstalledApplicationsAsUser", int.class, int.class);
             List<?> apps = (List<?>) m.invoke(pm, 0, userId);
-            if (apps != null && !apps.isEmpty()) {
+            if (apps != null) {
                 for (Object o : apps) {
-                    if (o instanceof ApplicationInfo) {
-                        ApplicationInfo ai = (ApplicationInfo) o;
-                        if ((ai.flags & ApplicationInfo.FLAG_SYSTEM) == 0) {
-                            return true;
-                        }
+                    if (o instanceof ApplicationInfo && (((ApplicationInfo) o).flags & ApplicationInfo.FLAG_SYSTEM) == 0) {
+                        return true;
                     }
                 }
             }
@@ -636,7 +1025,7 @@ public final class AppHelperMain {
         return false;
     }
 
-    private static Set<String> discoverOplusClonePackages(Context ctx) {
+    private static Set<String> discoverOplusClonePackages(Context ctx, ShellSettingsCache settings) {
         Set<String> pkgs = new LinkedHashSet<>();
         String[] managerClasses = new String[]{
                 "com.oplus.multiapp.OplusMultiAppManager",
@@ -648,36 +1037,31 @@ public final class AppHelperMain {
                 Class<?> cls = Class.forName(clsName);
                 Object mgr = cls.getMethod("getInstance").invoke(null);
                 if (mgr == null) continue;
-                try {
-                    Object listObj = cls.getMethod("getMultiAppList", int.class).invoke(mgr, 0);
-                    if (listObj instanceof List) {
-                        for (Object item : (List<?>) listObj) {
-                            if (item instanceof String && isValidPkg((String) item)) {
-                                pkgs.add((String) item);
+                for (Method m : cls.getMethods()) {
+                    if (!m.getName().toLowerCase(Locale.ROOT).contains("multiapplist")) continue;
+                    try {
+                        Object listObj = null;
+                        if (m.getParameterTypes().length == 0) {
+                            listObj = m.invoke(mgr);
+                        } else if (m.getParameterTypes().length == 1 && m.getParameterTypes()[0] == int.class) {
+                            listObj = m.invoke(mgr, 0);
+                        }
+                        if (listObj instanceof List) {
+                            for (Object item : (List<?>) listObj) {
+                                if (item instanceof String && isValidPkg((String) item)) {
+                                    pkgs.add((String) item);
+                                }
                             }
                         }
-                    }
-                } catch (Throwable ignored) {}
-                try {
-                    Object listObj = cls.getMethod("getMultiAppList").invoke(mgr);
-                    if (listObj instanceof List) {
-                        for (Object item : (List<?>) listObj) {
-                            if (item instanceof String && isValidPkg((String) item)) {
-                                pkgs.add((String) item);
-                            }
-                        }
-                    }
-                } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {}
+                }
             } catch (Throwable ignored) {}
         }
 
-        // Also check Settings.Secure / Settings.System clone_app_list
-        String[] keys = new String[]{"clone_app_list", "multi_app_list", "oplus_multi_app_list"};
-        for (String k : keys) {
-            String v = getSettingSafe(ctx, "secure", k);
-            if (v == null || v.isEmpty()) v = getSettingSafe(ctx, "system", k);
-            if (v != null && !v.isEmpty()) {
-                for (String token : v.split("[;,\\s\\[\\]\"'{}:]+")) {
+        for (Map.Entry<String, String> e : settings.allSettings.entrySet()) {
+            String low = e.getKey().toLowerCase(Locale.ROOT);
+            if (low.contains("clone_app_list") || low.contains("multi_app_list") || low.contains("oplus_multi_app")) {
+                for (String token : e.getValue().split("[;,\\s\\[\\]\"'{}:]+")) {
                     if (isValidPkg(token)) pkgs.add(token);
                 }
             }
@@ -688,10 +1072,14 @@ public final class AppHelperMain {
     /**
      * Resolves user-configured custom names for cloned apps (e.g. ColorOS "微信 大号").
      */
-    private static Map<String, String> discoverCloneAliases(Context ctx) {
+    private static Map<String, String> discoverCloneAliases(
+            Context ctx,
+            ShellSettingsCache settings,
+            Set<String> knownClonePkgs
+    ) {
         Map<String, String> aliases = new HashMap<>();
 
-        // 1. ColorOS / OnePlus OplusMultiAppManager reflection
+        // 1. Dynamic reflection across all alias/config methods on OplusMultiAppManager
         String[] managerClasses = new String[]{
                 "com.oplus.multiapp.OplusMultiAppManager",
                 "oplus.content.pm.OplusMultiAppManager",
@@ -703,18 +1091,26 @@ public final class AppHelperMain {
                 Object mgr = cls.getMethod("getInstance").invoke(null);
                 if (mgr == null) continue;
 
-                // Try getMultiAppConfig() -> inspect map fields / methods
-                try {
-                    Object cfg = cls.getMethod("getMultiAppConfig").invoke(mgr);
-                    if (cfg != null) {
-                        extractAliasMapFromObject(cfg, aliases);
+                // Inspect any no-arg method returning Map or Config object
+                for (Method m : cls.getMethods()) {
+                    String mLow = m.getName().toLowerCase(Locale.ROOT);
+                    if (m.getParameterTypes().length == 0) {
+                        if (Map.class.isAssignableFrom(m.getReturnType())) {
+                            try {
+                                Object res = m.invoke(mgr);
+                                extractStringMap(res, aliases);
+                            } catch (Throwable ignored) {}
+                        } else if (mLow.contains("config")) {
+                            try {
+                                Object cfg = m.invoke(mgr);
+                                if (cfg != null) extractAliasMapFromObject(cfg, aliases);
+                            } catch (Throwable ignored) {}
+                        }
                     }
-                } catch (Throwable ignored) {}
+                }
 
-                // Try querying getMultiAppAlias(pkg) for every known clone package
-                Set<String> clonePkgs = discoverOplusClonePackages(ctx);
-                for (String pkg : clonePkgs) {
-                    String alias = invokeMultiAppAlias(cls, mgr, pkg);
+                for (String pkg : knownClonePkgs) {
+                    String alias = invokeAnyMultiAppAliasMethod(cls, mgr, pkg);
                     if (alias != null && !alias.isEmpty() && !alias.equals(pkg)) {
                         aliases.put(pkg, alias);
                     }
@@ -722,75 +1118,110 @@ public final class AppHelperMain {
             } catch (Throwable ignored) {}
         }
 
-        // 2. ColorOS MultiApp ContentProvider (best effort)
-        try {
-            Cursor c = ctx.getContentResolver().query(
-                    Uri.parse("content://com.oplus.multiapp.provider/multiapp"),
-                    null, null, null, null
-            );
-            if (c != null) {
-                try {
-                    int pkgCol = -1;
-                    int aliasCol = -1;
-                    String[] cols = c.getColumnNames();
-                    for (int i = 0; i < cols.length; i++) {
-                        String low = cols[i].toLowerCase(Locale.ROOT);
-                        if (low.contains("pkg") || low.contains("package")) pkgCol = i;
-                        if (low.contains("alias") || low.contains("rename") || low.contains("label") || low.contains("name")) {
-                            if (!low.contains("package") && !low.contains("pkg")) aliasCol = i;
-                        }
+        // 2. Scan shell-loaded Settings (system + secure + global) for any multiapp/clone rename keys
+        for (Map.Entry<String, String> e : settings.allSettings.entrySet()) {
+            String key = e.getKey();
+            String val = e.getValue();
+            String low = key.toLowerCase(Locale.ROOT);
+            if (low.contains("multi_app") || low.contains("multiapp") || low.contains("clone")
+                    || low.contains("dual") || low.contains("parallel")) {
+                if (low.contains("rename") || low.contains("alias") || low.contains("name") || low.contains("label")) {
+                    String pkgInKey = extractAnyPkgFromText(key);
+                    if (pkgInKey != null && !isValidPkg(val) && !"0".equals(val) && !"1".equals(val)) {
+                        aliases.put(pkgInKey, val);
+                    } else {
+                        parseKeyValueAliases(val, aliases);
                     }
-                    if (pkgCol >= 0 && aliasCol >= 0) {
-                        while (c.moveToNext()) {
-                            String pkg = c.getString(pkgCol);
-                            String al = c.getString(aliasCol);
-                            if (isValidPkg(pkg) && al != null && !al.trim().isEmpty() && !isValidPkg(al.trim())) {
-                                aliases.put(pkg, al.trim());
-                            }
-                        }
-                    }
-                } finally {
-                    c.close();
+                } else if (val.contains("=") || val.contains(":")) {
+                    parseKeyValueAliases(val, aliases);
                 }
             }
-        } catch (Throwable ignored) {}
+        }
 
-        // 3. Dynamically scan Settings.Secure & Settings.System for any multi-app / clone rename entries
-        scanSettingsForCloneAliases(ctx, Settings.Secure.CONTENT_URI, aliases);
-        scanSettingsForCloneAliases(ctx, Settings.System.CONTENT_URI, aliases);
+        // 3. Also inspect dumpsys oplus_multi_app / dumpsys multiapp / content provider via shell
+        String dump = runSh("dumpsys oplus_multi_app 2>/dev/null; dumpsys oplus_multiapp 2>/dev/null; dumpsys multiapp 2>/dev/null; content query --uri content://com.oplus.multiapp.provider/multiapp 2>/dev/null");
+        if (dump != null && !dump.isEmpty()) {
+            parseKeyValueAliases(dump, aliases);
+        }
 
         return aliases;
     }
 
-    private static void scanSettingsForCloneAliases(Context ctx, Uri tableUri, Map<String, String> out) {
-        try {
-            Cursor c = ctx.getContentResolver().query(tableUri, new String[]{"name", "value"}, null, null, null);
-            if (c == null) return;
+    private static String invokeAnyMultiAppAliasMethod(Class<?> cls, Object mgr, String pkg) {
+        for (Method m : cls.getMethods()) {
+            String name = m.getName().toLowerCase(Locale.ROOT);
+            if (!name.contains("alias") && !name.contains("label") && !name.contains("rename")) continue;
+            if (m.getReturnType() != String.class && m.getReturnType() != CharSequence.class) continue;
+            Class<?>[] params = m.getParameterTypes();
             try {
-                while (c.moveToNext()) {
-                    String name = c.getString(0);
-                    String val = c.getString(1);
-                    if (name == null || val == null || val.isEmpty() || "null".equalsIgnoreCase(val)) continue;
-                    String low = name.toLowerCase(Locale.ROOT);
-                    if (low.contains("multi_app") || low.contains("multiapp") || low.contains("clone")
-                            || low.contains("dual") || low.contains("parallel")) {
-                        if (low.contains("rename") || low.contains("alias") || low.contains("name") || low.contains("label")) {
-                            // Case A: key itself encodes package name, e.g. multi_app_rename_com.tencent.mm = 微信 大号
-                            String pkgInKey = extractAnyPkgFromText(name);
-                            if (pkgInKey != null && !isValidPkg(val.trim()) && !"0".equals(val.trim()) && !"1".equals(val.trim())) {
-                                out.put(pkgInKey, val.trim());
-                            } else {
-                                parseKeyValueAliases(val, out);
-                            }
-                        } else if (val.contains("=") || val.contains(":")) {
-                            parseKeyValueAliases(val, out);
-                        }
+                Object res = null;
+                if (params.length == 1 && params[0] == String.class) {
+                    res = m.invoke(mgr, pkg);
+                } else if (params.length == 2 && params[0] == String.class && params[1] == int.class) {
+                    res = m.invoke(mgr, pkg, 999);
+                } else if (params.length == 2 && params[0] == int.class && params[1] == String.class) {
+                    res = m.invoke(mgr, 999, pkg);
+                }
+                if (res != null) {
+                    String s = res.toString().trim();
+                    if (!s.isEmpty() && !s.equals(pkg)) return s;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static void extractStringMap(Object obj, Map<String, String> out) {
+        if (!(obj instanceof Map)) return;
+        for (Map.Entry<?, ?> e : ((Map<?, ?>) obj).entrySet()) {
+            if (e.getKey() instanceof String && e.getValue() instanceof String) {
+                String k = ((String) e.getKey()).trim();
+                String v = ((String) e.getValue()).trim();
+                if (isValidPkg(k) && !v.isEmpty() && !isValidPkg(v)) {
+                    out.put(k, v);
+                }
+            }
+        }
+    }
+
+    private static void extractAliasMapFromObject(Object obj, Map<String, String> out) {
+        for (Method m : obj.getClass().getMethods()) {
+            if (m.getParameterTypes().length == 0 && Map.class.isAssignableFrom(m.getReturnType())) {
+                try {
+                    extractStringMap(m.invoke(obj), out);
+                } catch (Throwable ignored) {}
+            }
+        }
+        for (Field f : obj.getClass().getDeclaredFields()) {
+            if (Map.class.isAssignableFrom(f.getType())) {
+                try {
+                    f.setAccessible(true);
+                    extractStringMap(f.get(obj), out);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void parseKeyValueAliases(String raw, Map<String, String> out) {
+        if (raw == null || raw.isEmpty()) return;
+        for (String line : raw.split("\n")) {
+            String trimmed = line.trim();
+            int lb = trimmed.indexOf('{');
+            int rb = trimmed.lastIndexOf('}');
+            String body = (lb >= 0 && rb > lb) ? trimmed.substring(lb + 1, rb) : trimmed;
+            for (String part : body.split("[,;]+")) {
+                String clean = part.trim().replace("\"", "");
+                int sep = clean.indexOf('=');
+                if (sep < 0) sep = clean.indexOf(':');
+                if (sep > 0) {
+                    String k = clean.substring(0, sep).trim();
+                    String v = clean.substring(sep + 1).trim();
+                    if (isValidPkg(k) && !v.isEmpty() && !"null".equalsIgnoreCase(v) && !isValidPkg(v)) {
+                        out.put(k, v);
                     }
                 }
-            } finally {
-                c.close();
             }
-        } catch (Throwable ignored) {}
+        }
     }
 
     private static String extractAnyPkgFromText(String text) {
@@ -807,63 +1238,7 @@ public final class AppHelperMain {
         return null;
     }
 
-    private static String invokeMultiAppAlias(Class<?> cls, Object mgr, String pkg) {
-        try {
-            Object res = cls.getMethod("getMultiAppAlias", String.class).invoke(mgr, pkg);
-            if (res instanceof String && !((String) res).trim().isEmpty()) {
-                return ((String) res).trim();
-            }
-        } catch (Throwable ignored) {}
-        try {
-            Object res = cls.getMethod("getMultiAppAlias", String.class, int.class).invoke(mgr, pkg, 999);
-            if (res instanceof String && !((String) res).trim().isEmpty()) {
-                return ((String) res).trim();
-            }
-        } catch (Throwable ignored) {}
-        return null;
-    }
-
-    private static void extractAliasMapFromObject(Object obj, Map<String, String> out) {
-        for (Method m : obj.getClass().getMethods()) {
-            if (m.getParameterTypes().length == 0 && Map.class.isAssignableFrom(m.getReturnType())) {
-                try {
-                    Object res = m.invoke(obj);
-                    if (res instanceof Map) {
-                        for (Map.Entry<?, ?> e : ((Map<?, ?>) res).entrySet()) {
-                            if (e.getKey() instanceof String && e.getValue() instanceof String) {
-                                String k = ((String) e.getKey()).trim();
-                                String v = ((String) e.getValue()).trim();
-                                if (isValidPkg(k) && !v.isEmpty() && !isValidPkg(v)) {
-                                    out.put(k, v);
-                                }
-                            }
-                        }
-                    }
-                } catch (Throwable ignored) {}
-            }
-        }
-    }
-
-    private static void parseKeyValueAliases(String raw, Map<String, String> out) {
-        String trimmed = raw.trim();
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-            trimmed = trimmed.substring(1, trimmed.length() - 1);
-        }
-        for (String part : trimmed.split("[,;\n]+")) {
-            String clean = part.trim().replace("\"", "");
-            int sep = clean.indexOf('=');
-            if (sep < 0) sep = clean.indexOf(':');
-            if (sep > 0) {
-                String k = clean.substring(0, sep).trim();
-                String v = clean.substring(sep + 1).trim();
-                if (isValidPkg(k) && !v.isEmpty() && !isValidPkg(v)) {
-                    out.put(k, v);
-                }
-            }
-        }
-    }
-
-    // MARK: - 5. App Collection Across All Users
+    // MARK: - 7. App Collection Across All Users (with `pm.getUserBadgedLabel`!)
 
     private static List<AppRecord> collectApps(
             Context ctx,
@@ -875,14 +1250,13 @@ public final class AppHelperMain {
         PackageManager pm = ctx.getPackageManager();
         LauncherApps launcherApps = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
 
-        // Build primary user app map first so clones inherit launcher activity & label cleanly
         Map<String, AppRecord> primaryByPkg = new LinkedHashMap<>();
         List<AppRecord> allApps = new ArrayList<>();
 
         for (UserRecord user : users) {
             Map<String, AppRecord> perUser = new LinkedHashMap<>();
 
-            // Method A: LauncherApps.getActivityList(null, userHandle) — exact desktop app list!
+            // Method A: LauncherApps.getActivityList(null, userHandle)
             if (launcherApps != null && user.handle != null) {
                 try {
                     List<LauncherActivityInfo> list = launcherApps.getActivityList(null, user.handle);
@@ -902,11 +1276,10 @@ public final class AppHelperMain {
 
                             String alias = "";
                             if (user.userId != 0) {
-                                alias = resolveCloneAlias(ctx, pkg, label, primaryByPkg.get(pkg), cloneAliases);
+                                alias = resolveCloneAlias(pm, user.handle, pkg, label, primaryByPkg.get(pkg), cloneAliases);
                             }
 
-                            AppRecord rec = new AppRecord(user.userId, pkg, isSys, act, label, alias, info, ai);
-                            perUser.put(pkg, rec);
+                            perUser.put(pkg, new AppRecord(user.userId, pkg, isSys, act, label, alias, info, ai));
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -932,12 +1305,13 @@ public final class AppHelperMain {
                 }
             }
 
-            // Method C: For cloned users (e.g. user 999), supplement via getInstalledApplicationsAsUser
-            // and Oplus clone list in case LauncherApps filtered out secondary profile under UID 2000
+            // Method C: For cloned users (user 999, 10, etc.), supplement via getInstalledApplicationsAsUser
+            // + `pm list packages --user <uid>` + Oplus clone list
             if (user.userId != 0) {
                 Set<String> extraClonePkgs = new LinkedHashSet<>();
                 if (user.userId == 999) {
                     extraClonePkgs.addAll(oplusClonePkgs);
+                    extraClonePkgs.addAll(cloneAliases.keySet());
                 }
                 try {
                     Method m = pm.getClass().getMethod("getInstalledApplicationsAsUser", int.class, int.class);
@@ -947,7 +1321,6 @@ public final class AppHelperMain {
                             if (o instanceof ApplicationInfo) {
                                 ApplicationInfo ai = (ApplicationInfo) o;
                                 boolean isSys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                                // Include third-party apps (or apps that exist as launchable in primary user)
                                 if (!isSys && primaryByPkg.containsKey(ai.packageName)) {
                                     extraClonePkgs.add(ai.packageName);
                                 }
@@ -955,6 +1328,19 @@ public final class AppHelperMain {
                         }
                     }
                 } catch (Throwable ignored) {}
+
+                String pmUserPkgs = runSh("pm list packages --user " + user.userId + " 2>/dev/null");
+                if (pmUserPkgs != null) {
+                    for (String line : pmUserPkgs.split("\n")) {
+                        String trimmed = line.trim();
+                        if (trimmed.startsWith("package:")) {
+                            String p = trimmed.substring(8).trim();
+                            if (primaryByPkg.containsKey(p) && !primaryByPkg.get(p).isSystem) {
+                                extraClonePkgs.add(p);
+                            }
+                        }
+                    }
+                }
 
                 for (String pkg : extraClonePkgs) {
                     if (perUser.containsKey(pkg)) continue;
@@ -968,7 +1354,7 @@ public final class AppHelperMain {
                     String baseLabel = primary != null ? primary.label : (ai != null ? safeStr(pm.getApplicationLabel(ai)) : pkg);
                     String act = primary != null ? primary.activityName : "";
                     boolean isSys = primary != null && primary.isSystem;
-                    String alias = resolveCloneAlias(ctx, pkg, baseLabel, primary, cloneAliases);
+                    String alias = resolveCloneAlias(pm, user.handle, pkg, baseLabel, primary, cloneAliases);
                     perUser.put(pkg, new AppRecord(user.userId, pkg, isSys, act, baseLabel, alias, null, ai));
                 }
             }
@@ -983,16 +1369,20 @@ public final class AppHelperMain {
     }
 
     private static String resolveCloneAlias(
-            Context ctx,
+            PackageManager pm,
+            UserHandle userHandle,
             String pkg,
             String launcherLabel,
             AppRecord primary,
             Map<String, String> cloneAliases
     ) {
+        String primaryLabel = primary != null ? primary.label : "";
+
+        // Priority 1: Explicit alias from OplusMultiAppManager / Settings / dumpsys
         String known = cloneAliases.get(pkg);
         if (known != null && !known.isEmpty()) return known;
 
-        // Try direct OplusMultiAppManager query for this specific package on-demand
+        // Priority 2: On-demand OplusMultiAppManager reflection for this specific package
         String[] managerClasses = new String[]{
                 "com.oplus.multiapp.OplusMultiAppManager",
                 "oplus.content.pm.OplusMultiAppManager",
@@ -1003,7 +1393,7 @@ public final class AppHelperMain {
                 Class<?> cls = Class.forName(clsName);
                 Object mgr = cls.getMethod("getInstance").invoke(null);
                 if (mgr != null) {
-                    String a = invokeMultiAppAlias(cls, mgr, pkg);
+                    String a = invokeAnyMultiAppAliasMethod(cls, mgr, pkg);
                     if (a != null && !a.isEmpty() && !a.equals(pkg)) {
                         cloneAliases.put(pkg, a);
                         return a;
@@ -1012,20 +1402,42 @@ public final class AppHelperMain {
             } catch (Throwable ignored) {}
         }
 
-        // If LauncherApps returned a distinct label vs primary user (e.g. "微信 大号" vs "微信"), preserve it!
-        if (primary != null && launcherLabel != null && !launcherLabel.isEmpty()
-                && !launcherLabel.equals(primary.label)) {
+        // Priority 3: Official Android API `PackageManager.getUserBadgedLabel(baseLabel, userHandle)`!
+        // On ColorOS/OnePlus/MIUI/Samsung, OEM ApplicationPackageManager overrides this method
+        // to return the user's custom cloned app label (e.g. "微信 大号").
+        if (userHandle != null) {
+            String baseForBadge = !primaryLabel.isEmpty() ? primaryLabel : launcherLabel;
+            if (baseForBadge != null && !baseForBadge.isEmpty()) {
+                try {
+                    CharSequence badged = pm.getUserBadgedLabel(baseForBadge, userHandle);
+                    String badgedStr = safeStr(badged);
+                    if (!badgedStr.isEmpty() && !badgedStr.equals(baseForBadge) && !badgedStr.equals(pkg)) {
+                        cloneAliases.put(pkg, badgedStr);
+                        return badgedStr;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        // Priority 4: LauncherApps returned a distinct label vs primary user
+        if (launcherLabel != null && !launcherLabel.isEmpty() && !primaryLabel.isEmpty()
+                && !launcherLabel.equals(primaryLabel)) {
             return launcherLabel;
         }
         return "";
     }
 
-    // MARK: - 6. Icon Pack Discovery & Android-Native `appfilter.xml` Loading
+    // MARK: - 8. Comprehensive Icon Pack Discovery (Intent Filters + Full `appfilter` Scan!)
 
-    private static List<IconPackMeta> discoverIconPacks(Context ctx) {
+    private static List<IconPackMeta> discoverAllIconPacks(
+            Context ctx,
+            ShellSettingsCache settings,
+            Map<String, ChooseOverride> chooseOverrides
+    ) {
         PackageManager pm = ctx.getPackageManager();
         Map<String, IconPackMeta> found = new LinkedHashMap<>();
 
+        // Method 1: Standard launcher theme intent filters
         for (String action : ICON_PACK_ACTIONS) {
             try {
                 Intent intent = new Intent(action);
@@ -1033,94 +1445,129 @@ public final class AppHelperMain {
                 if (list == null) continue;
                 for (ResolveInfo ri : list) {
                     if (ri.activityInfo == null || ri.activityInfo.packageName == null) continue;
-                    String pkg = ri.activityInfo.packageName;
-                    if (found.containsKey(pkg)) continue;
-                    String label = "";
-                    try {
-                        ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
-                        label = safeStr(pm.getApplicationLabel(ai));
-                    } catch (Throwable ignored) {}
-                    if (label.isEmpty()) label = safeStr(ri.loadLabel(pm));
-                    if (label.isEmpty()) label = pkg;
-                    found.put(pkg, new IconPackMeta(pkg, label, false));
+                    addIconPackCandidate(pm, found, ri.activityInfo.packageName);
                 }
             } catch (Throwable ignored) {}
         }
 
-        String activeHintPkg = detectActiveThirdPartyIconPackPackage(ctx, found.keySet());
-        if (activeHintPkg != null && !activeHintPkg.isEmpty()) {
-            IconPackMeta existing = found.get(activeHintPkg);
-            if (existing != null) {
-                existing.isActive = true;
-            } else {
-                try {
-                    ApplicationInfo ai = pm.getApplicationInfo(activeHintPkg, 0);
-                    String label = safeStr(pm.getApplicationLabel(ai));
-                    found.put(activeHintPkg, new IconPackMeta(activeHintPkg, label.isEmpty() ? activeHintPkg : label, true));
-                } catch (Throwable ignored) {}
-            }
-        }
-
-        return new ArrayList<>(found.values());
-    }
-
-    /**
-     * Checks OEM settings (ColorOS / OnePlus / OxygenOS / Lawnchair / Nova / MIUI) for
-     * the currently active third-party icon pack package name by scanning both known keys
-     * and all Settings.System / Settings.Secure rows matching icon/theme/uxicon.
-     */
-    private static String detectActiveThirdPartyIconPackPackage(Context ctx, Set<String> knownPackPackages) {
-        PackageManager pm = ctx.getPackageManager();
-        Uri[] tables = new Uri[]{Settings.System.CONTENT_URI, Settings.Secure.CONTENT_URI};
-        for (Uri tableUri : tables) {
-            try {
-                Cursor c = ctx.getContentResolver().query(tableUri, new String[]{"name", "value"}, null, null, null);
-                if (c == null) continue;
-                try {
-                    while (c.moveToNext()) {
-                        String name = c.getString(0);
-                        String val = c.getString(1);
-                        if (name == null || val == null || val.isEmpty() || "null".equalsIgnoreCase(val)) continue;
-                        String low = name.toLowerCase(Locale.ROOT);
-                        if (!(low.contains("icon") || low.contains("uxicon") || low.contains("theme"))) continue;
-
-                        // Priority 1: matches a discovered icon pack package directly
-                        for (String packPkg : knownPackPackages) {
-                            if (val.contains(packPkg)) {
-                                return packPkg;
-                            }
-                        }
-                        // Priority 2: explicit icon_pack key containing any installed third-party package
-                        if (low.contains("icon_pack") || low.contains("iconpack") || low.contains("ux_icon_theme")) {
-                            String candidate = extractInstalledPackageFromValue(pm, val);
-                            if (candidate != null) {
-                                return candidate;
-                            }
-                        }
+        // Method 2 (Critical for ColorOS / CoolApk / IconPackStudio packs!):
+        // Scan ALL installed third-party packages for `res/xml/appfilter` or `assets/appfilter.xml`,
+        // matching `opIconChanger/IconPackParser.kt` so packs without ADW intent filters are never missed!
+        try {
+            List<ApplicationInfo> installed = pm.getInstalledApplications(0);
+            if (installed != null) {
+                for (ApplicationInfo ai : installed) {
+                    if (ai == null || ai.packageName == null) continue;
+                    if ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0) continue;
+                    if (found.containsKey(ai.packageName)) continue;
+                    if (packageContainsAppFilter(pm, ai.packageName)) {
+                        addIconPackCandidate(pm, found, ai.packageName);
                     }
-                } finally {
-                    c.close();
                 }
-            } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+
+        // Method 3: Any pack referenced in `/data/oplus/uxicons/choose/*.cfg`
+        Map<String, Integer> choosePackCounts = new HashMap<>();
+        for (ChooseOverride ov : chooseOverrides.values()) {
+            if (isValidPkg(ov.iconPackPkg)) {
+                addIconPackCandidate(pm, found, ov.iconPackPkg);
+                choosePackCounts.put(ov.iconPackPkg, choosePackCounts.getOrDefault(ov.iconPackPkg, 0) + 1);
+            }
         }
-        return null;
+
+        // Detect which pack is currently active on the desktop
+        String activePkg = detectActiveIconPackPackage(pm, settings, found.keySet(), choosePackCounts);
+        if (activePkg != null && !activePkg.isEmpty()) {
+            addIconPackCandidate(pm, found, activePkg);
+            IconPackMeta meta = found.get(activePkg);
+            if (meta != null) meta.isActive = true;
+        }
+
+        // Sort: active pack first, then most recently installed/updated pack first
+        List<IconPackMeta> list = new ArrayList<>(found.values());
+        Collections.sort(list, (a, b) -> {
+            if (a.isActive != b.isActive) return a.isActive ? -1 : 1;
+            long ta = getLastUpdateTime(pm, a.packageName);
+            long tb = getLastUpdateTime(pm, b.packageName);
+            return Long.compare(tb, ta);
+        });
+        return list;
     }
 
-    private static String extractInstalledPackageFromValue(PackageManager pm, String raw) {
-        String trimmed = raw.trim();
-        if (isValidPkg(trimmed) && isPackageInstalled(pm, trimmed)) {
-            return trimmed;
-        }
-        // Scan tokens inside JSON / config strings for an installed non-system package name
-        for (String token : trimmed.split("[^a-zA-Z0-9._]+")) {
-            if (isValidPkg(token) && !token.startsWith("android.") && !token.startsWith("com.android.")
-                    && !token.startsWith("com.oplus.") && !token.startsWith("com.oppo.")) {
-                if (isPackageInstalled(pm, token)) {
-                    return token;
+    private static void addIconPackCandidate(PackageManager pm, Map<String, IconPackMeta> found, String pkg) {
+        if (!isValidPkg(pkg) || found.containsKey(pkg)) return;
+        try {
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            String label = safeStr(pm.getApplicationLabel(ai));
+            found.put(pkg, new IconPackMeta(pkg, label.isEmpty() ? pkg : label, false));
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean packageContainsAppFilter(PackageManager pm, String pkg) {
+        try {
+            Resources res = pm.getResourcesForApplication(pkg);
+            if (res.getIdentifier("appfilter", "xml", pkg) != 0) {
+                return true;
+            }
+            String[] rootAssets = res.getAssets().list("");
+            if (rootAssets != null) {
+                for (String name : rootAssets) {
+                    if ("appfilter.xml".equalsIgnoreCase(name)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static String detectActiveIconPackPackage(
+            PackageManager pm,
+            ShellSettingsCache settings,
+            Set<String> knownPackPackages,
+            Map<String, Integer> choosePackCounts
+    ) {
+        // 1. Check all Settings (system + secure + global) for any icon/theme/ux key referencing a discovered pack
+        for (Map.Entry<String, String> e : settings.allSettings.entrySet()) {
+            String lowKey = e.getKey().toLowerCase(Locale.ROOT);
+            String val = e.getValue();
+            if (!(lowKey.contains("icon") || lowKey.contains("uxicon") || lowKey.contains("theme"))) continue;
+
+            for (String packPkg : knownPackPackages) {
+                if (val.contains(packPkg)) {
+                    return packPkg;
+                }
+            }
+            if (lowKey.contains("icon_pack") || lowKey.contains("iconpack") || lowKey.contains("ux_icon_theme")) {
+                for (String token : val.split("[^a-zA-Z0-9._]+")) {
+                    if (isValidPkg(token) && !token.startsWith("android.") && !token.startsWith("com.android.")
+                            && !token.startsWith("com.oplus.") && isPackageInstalled(pm, token)) {
+                        return token;
+                    }
                 }
             }
         }
-        return null;
+
+        // 2. Most frequently referenced pack in `/data/oplus/uxicons/choose/*.cfg`
+        String topChoosePack = null;
+        int topCount = 0;
+        for (Map.Entry<String, Integer> e : choosePackCounts.entrySet()) {
+            if (e.getValue() > topCount) {
+                topCount = e.getValue();
+                topChoosePack = e.getKey();
+            }
+        }
+        return topChoosePack;
+    }
+
+    private static long getLastUpdateTime(PackageManager pm, String pkg) {
+        try {
+            PackageInfo pi = pm.getPackageInfo(pkg, 0);
+            return pi.lastUpdateTime;
+        } catch (Throwable t) {
+            return 0L;
+        }
     }
 
     private static boolean isPackageInstalled(PackageManager pm, String pkg) {
@@ -1132,13 +1579,14 @@ public final class AppHelperMain {
         }
     }
 
+    // MARK: - 9. Android-Native `appfilter.xml` Loader
+
     private static LoadedIconPack loadIconPack(Context ctx, String packPkg, String displayName) {
         try {
             PackageManager pm = ctx.getPackageManager();
             Resources res = pm.getResourcesForApplication(packPkg);
             LoadedIconPack pack = new LoadedIconPack(packPkg, displayName != null ? displayName : packPkg, res);
 
-            // 1. Try compiled res/xml/appfilter.xml (supports AAPT2 binary XML natively!)
             int xmlId = res.getIdentifier("appfilter", "xml", packPkg);
             if (xmlId != 0) {
                 XmlResourceParser xrp = res.getXml(xmlId);
@@ -1149,7 +1597,6 @@ public final class AppHelperMain {
                 }
             }
 
-            // 2. Also try assets/appfilter.xml if still empty
             if (pack.componentToDrawable.isEmpty() && pack.packageToDrawable.isEmpty()) {
                 AssetManager am = res.getAssets();
                 String[] assetPaths = new String[]{"appfilter.xml", "theme/appfilter.xml", "xml/appfilter.xml"};
@@ -1249,7 +1696,6 @@ public final class AppHelperMain {
         String d = pack.packageToDrawable.get(pkg.toLowerCase(Locale.ROOT));
         if (d != null) return d;
 
-        // Fallback: underscore convention (e.g. com_tencent_mm)
         String underscored = pkg.toLowerCase(Locale.ROOT).replace('.', '_');
         if (pack.resources.getIdentifier(underscored, "drawable", pack.packageName) != 0) {
             return underscored;
@@ -1275,7 +1721,7 @@ public final class AppHelperMain {
         return d != null ? drawableToBitmap(d, size) : null;
     }
 
-    // MARK: - 7. Reflection & Utility Helpers
+    // MARK: - 10. Reflection & Utility Helpers
 
     private static UserHandle userHandleOf(int userId) {
         try {
@@ -1297,7 +1743,7 @@ public final class AppHelperMain {
             return (Integer) m.invoke(uh);
         } catch (Throwable ignored) {}
         try {
-            String s = uh.toString(); // "UserHandle{999}"
+            String s = uh.toString();
             int l = s.indexOf('{');
             int r = s.indexOf('}');
             if (l >= 0 && r > l) {
@@ -1319,20 +1765,6 @@ public final class AppHelperMain {
             if (p.packageName.equals(pkg)) return p.displayName;
         }
         return pkg;
-    }
-
-    private static String getSettingSafe(Context ctx, String table, String key) {
-        try {
-            if ("secure".equals(table)) {
-                return Settings.Secure.getString(ctx.getContentResolver(), key);
-            } else if ("global".equals(table)) {
-                return Settings.Global.getString(ctx.getContentResolver(), key);
-            } else {
-                return Settings.System.getString(ctx.getContentResolver(), key);
-            }
-        } catch (Throwable ignored) {
-            return null;
-        }
     }
 
     private static int getIntField(Object obj, String name, int def) {
