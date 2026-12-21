@@ -425,9 +425,29 @@ static void *kSDLWindowBoundsKVOContext = &kSDLWindowBoundsKVOContext;
     });
 }
 
+- (void)suppressUnexpectedInitialKeyboard {
+    SDL_Window *kbWin = SDL_GetKeyboardFocus();
+    if (kbWin) {
+        SDL_StopTextInput(kbWin);
+    }
+    [self.view.window endEditing:YES];
+    [self.view endEditing:YES];
+}
+
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
+
+    // Prevent scrcpy's screen.c `SDL_StartTextInput(screen->window)` from popping up
+    // the iPad/iOS software keyboard automatically whenever a session connects.
+    // The keyboard only opens when the user explicitly taps the Keyboard button.
+    [self suppressUnexpectedInitialKeyboard];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self suppressUnexpectedInitialKeyboard];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self suppressUnexpectedInitialKeyboard];
+    });
 
     // Apply user's edge-gesture anti-accidental-touch preference:
     // enabled (default) -> "2" (hide indicator + defer all screen edges, swipe twice to exit)

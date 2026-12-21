@@ -138,13 +138,14 @@ public enum RemoteAppListParser {
         "com.tencent.tmgp.pubgmhd": "Peacekeeper Elite · 和平精英",
     ]
 
-    /// Parses `pm list users` output (e.g. `UserInfo{0:Owner:c13}`, `UserInfo{999:MultiApp:4000010}`).
-    public static func parseUsers(pmListUsersOutput: String) -> [AndroidUserProfile] {
+    /// Parses `pm list users` AND/OR `dumpsys user` output (e.g. `UserInfo{0:Owner:c13}`, `UserInfo{999:MultiApp:4000010}`).
+    public static func parseUsers(pmListUsersOutput: String, dumpsysUserOutput: String = "") -> [AndroidUserProfile] {
         var profiles: [AndroidUserProfile] = []
         var seen = Set<Int>()
+        let combined = pmListUsersOutput + "\n" + dumpsysUserOutput
         let pattern = #"UserInfo\{(\d+):([^:]*):"#
         if let regex = try? NSRegularExpression(pattern: pattern) {
-            for rawLine in pmListUsersOutput.components(separatedBy: .newlines) {
+            for rawLine in combined.components(separatedBy: .newlines) {
                 let nsLine = rawLine as NSString
                 let matches = regex.matches(in: rawLine, range: NSRange(location: 0, length: nsLine.length))
                 for match in matches where match.numberOfRanges >= 3 {
@@ -161,6 +162,66 @@ public enum RemoteAppListParser {
             profiles.insert(AndroidUserProfile(userId: 0, name: "Owner"), at: 0)
         }
         return profiles.sorted { $0.userId < $1.userId }
+    }
+
+    /// Parses ColorOS / OnePlus `settings get secure clone_app_list` or similar OEM clone settings
+    /// (formats seen across ColorOS 12–16: `com.tencent.mm;com.tencent.mobileqq`, comma-separated, or JSON arrays).
+    public static func parseCloneAppListSetting(_ output: String) -> Set<String> {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "null" else { return [] }
+        let separators = CharacterSet(charactersIn: ";, \t\r\n[]\"'{}:")
+        var packages = Set<String>()
+        for token in trimmed.components(separatedBy: separators) {
+            let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isValidAndroidPackageName(clean) {
+                packages.insert(clean)
+            }
+        }
+        return packages
+    }
+
+    /// Extracts custom cloned-app aliases (e.g. ColorOS / OnePlus user-renamed clone such as
+    /// `"微信 大号"` for `com.tencent.mm`) from `settings list` / `dumpsys` outputs.
+    public static func parseClonedAppCustomNames(from output: String) -> [String: String] {
+        var result: [String: String] = [:]
+        guard !output.isEmpty else { return result }
+
+        // Pattern A: JSON-like `"com.tencent.mm":"微信 大号"` or `"pkg":"com.tencent.mm",...,"name":"微信 大号"`
+        if let jsonPairRegex = try? NSRegularExpression(pattern: #""([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)"\s*:\s*"([^"]+)""#) {
+            let ns = output as NSString
+            for match in jsonPairRegex.matches(in: output, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges >= 3 {
+                let pkg = ns.substring(with: match.range(at: 1))
+                let alias = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if isValidAndroidPackageName(pkg), !alias.isEmpty, !isValidAndroidPackageName(alias) {
+                    result[pkg] = alias
+                }
+            }
+        }
+
+        // Pattern B: Settings lines like `multi_app_rename_com.tencent.mm=微信 大号` or `com.tencent.mm=微信 大号`
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eqIdx = line.firstIndex(of: "=") else { continue }
+            let lhs = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            let rhs = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rhs.isEmpty, rhs.lowercased() != "null", rhs != "0", rhs != "1" else { continue }
+
+            // Check if lhs ends with a package name or contains one after underscore/slash
+            if isValidAndroidPackageName(lhs) && !isValidAndroidPackageName(rhs) {
+                result[lhs] = rhs
+            } else if let pkgRegex = try? NSRegularExpression(pattern: #"([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+){2,})"#) {
+                let nsLhs = lhs as NSString
+                if let match = pkgRegex.firstMatch(in: lhs, range: NSRange(location: 0, length: nsLhs.length)),
+                   match.numberOfRanges >= 2 {
+                    let pkg = nsLhs.substring(with: match.range(at: 1))
+                    if !isValidAndroidPackageName(rhs) && !rhs.contains("{") && !rhs.contains(";") {
+                        result[pkg] = rhs
+                    }
+                }
+            }
+        }
+
+        return result
     }
 
     /// Parses localized app labels from `scrcpy-server 4.0 list_apps=true`:
@@ -207,9 +268,11 @@ public enum RemoteAppListParser {
         thirdPartyPackagesOutput: String,
         userId: Int = 0,
         userLabel: String? = nil,
-        localizedLabels: [String: String] = [:]
+        localizedLabels: [String: String] = [:],
+        extraKnownPackages: Set<String> = [],
+        clonedCustomNames: [String: String] = [:]
     ) -> [RemoteAndroidApp] {
-        let thirdPartySet = parsePackageList(thirdPartyPackagesOutput)
+        let thirdPartySet = parsePackageList(thirdPartyPackagesOutput).union(extraKnownPackages)
         var discoveredActivities: [String: String] = [:] // pkg -> component/activity
 
         for rawLine in launcherActivitiesOutput.components(separatedBy: .newlines) {
@@ -229,8 +292,8 @@ public enum RemoteAppListParser {
             }
         }
 
-        // For secondary / cloned users (e.g. user 999), also include third-party packages even if
-        // OEM ROMs omit them from `query-activities --user 999`.
+        // For secondary / cloned users (e.g. user 999), also include all third-party & clone-list packages
+        // even when ColorOS / OEM ROMs restrict `cmd package query-activities --user 999`.
         if discoveredActivities.isEmpty {
             for pkg in thirdPartySet {
                 discoveredActivities[pkg] = ""
@@ -243,7 +306,8 @@ public enum RemoteAppListParser {
 
         return discoveredActivities.map { (pkg, activity) in
             let isSystem = !thirdPartySet.isEmpty ? !thirdPartySet.contains(pkg) : isLikelySystemPackage(pkg)
-            let resolvedLabel = localizedLabels[pkg] ?? friendlyDisplayName(for: pkg)
+            let customCloneAlias = (userId != 0) ? clonedCustomNames[pkg] : nil
+            let resolvedLabel = customCloneAlias ?? localizedLabels[pkg] ?? friendlyDisplayName(for: pkg)
             return RemoteAndroidApp(
                 packageName: pkg,
                 displayName: resolvedLabel,
@@ -325,9 +389,17 @@ public enum RemoteAppListParser {
                 return false
             }
             guard !trimmed.isEmpty else { return true }
-            return app.displayName.lowercased().contains(trimmed)
+            if app.displayName.lowercased().contains(trimmed)
                 || app.fullDisplayName.lowercased().contains(trimmed)
-                || app.packageName.lowercased().contains(trimmed)
+                || app.packageName.lowercased().contains(trimmed) {
+                return true
+            }
+            if app.isClonedProfile {
+                if trimmed.contains("分身") || trimmed.contains("双开") || trimmed.contains("clone") || trimmed == "\(app.userId)" {
+                    return true
+                }
+            }
+            return false
         }
         .sorted { lhs, rhs in
             switch sortOrder {

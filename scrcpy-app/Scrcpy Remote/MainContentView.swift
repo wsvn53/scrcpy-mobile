@@ -99,8 +99,18 @@ struct MainContentView: View {
         print("Reloaded sessions:", savedSessions.count)
     }
 
-    /// 连接到指定会话（带 iPadOS 多窗口安全隔离检查）
+    /// 连接到指定会话（带 iPadOS 多窗口安全隔离检查；DeX 虚拟桌面模式直接弹出 App 选择页）
     private func connectToSession(_ session: ScrcpySession, virtualDesktopOverride: Bool = false) {
+        // Dismiss any active search keyboard before opening a session or app picker
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+
+        if virtualDesktopOverride || (session.sessionModel.deviceType == .adb && session.sessionModel.adbOptions.startNewDisplay) {
+            ScrcpyHaptics.lightImpact()
+            appLauncherSession = session
+            isAppLauncherPushed = true
+            return
+        }
+
         let decision = multiWindowCoordinator.evaluateLaunch(fromSceneID: currentSceneID)
         if case .confirmSwitchFromAnotherScene(let activeTitle) = decision,
            connectionManager.connectionStatus.isActive || connectionManager.isConnecting {
@@ -221,7 +231,10 @@ struct MainContentView: View {
                     connectToSession(session)
                 },
                 onConnectVirtualDesktop: { session in
-                    connectToSession(session, virtualDesktopOverride: true)
+                    // Do not spawn an empty desktop first — jump straight to the device's app picker
+                    ScrcpyHaptics.lightImpact()
+                    appLauncherSession = session
+                    isAppLauncherPushed = true
                 },
                 onOpenAppLauncher: { session in
                     ScrcpyHaptics.lightImpact()

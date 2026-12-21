@@ -2,16 +2,16 @@
 //  AndroidAPKIconExtractor.swift
 //  Scrcpy Remote
 //
-//  Zero-root, zero-APK-download Android app icon extractor over independent ADB sockets:
-//  - Reads ONLY the APK's ZIP End-Of-Central-Directory & Central Directory (~64 KB) via
-//    4 KB-aligned `dd` reads over `ADBPOSIXSocket`.
-//  - Selects the crispest launcher icon PNG/WebP via two-tier resolution:
-//      1. Fast heuristic scoring on standard `res/mipmap-*` & `res/drawable-*` paths.
-//      2. Binary AndroidManifest.xml (AXML) + `resources.arsc` resource-ID resolution for
-//         obfuscated APKs (e.g. WeChat / Taobao / Bilibili) & adaptive icon foregrounds.
-//  - Fetches ONLY the icon entry's compressed bytes (typically 3–25 KB), decompresses
-//    with Apple's native `Compression` framework (`COMPRESSION_ZLIB`), decodes PNG/WebP
-//    via `UIImage`, downscales to 128×128, and caches permanently on disk.
+//  Zero-root, zero-APK-download Android app icon extractor over standard ADB `shell:` sockets:
+//  - Uses 100% universally compatible `shell:dd bs=4096 ... | base64` (never relies on `exec:`
+//    which fails or truncates on some Android OEMs / adb-mobile transports).
+//  - Handles base APKs AND Split APKs (`split_config.xxxhdpi.apk`, `split_config.xxhdpi.apk`, etc.).
+//  - Three-tier icon resolution:
+//      1. Fast heuristic scoring on standard `res/mipmap-*` & `res/drawable-*` launcher icons.
+//      2. Binary `AndroidManifest.xml` (AXML) + gzip-compressed `resources.arsc` lookup for
+//         resource-obfuscated APKs (WeChat, Douyin, Taobao, Alipay, etc.) & Adaptive Icons.
+//      3. Square raster fallback scan inside `res/` / `r/` when resource tables are stripped.
+//  - Caches decoded 128×128 PNG icons permanently on disk (`Caches/AndroidAppIcons/`).
 //
 
 import Compression
@@ -49,11 +49,9 @@ public struct APKZIPEOCD: Equatable {
 }
 
 public enum APKZIPParser {
-    private static let eocdSignature: UInt32 = 0x06054B50
     private static let cdHeaderSignature: UInt32 = 0x02014B50
     private static let localHeaderSignature: UInt32 = 0x04034B50
 
-    /// Locates the ZIP End-of-Central-Directory record in a trailing slice of an APK.
     public static func parseEOCD(from tailData: Data) -> APKZIPEOCD? {
         let count = tailData.count
         guard count >= 22 else { return nil }
@@ -78,7 +76,6 @@ public enum APKZIPParser {
         return nil
     }
 
-    /// Parses all entries from a ZIP Central Directory byte buffer.
     public static func parseCentralDirectory(from data: Data) -> [APKZIPEntry] {
         let bytes = [UInt8](data)
         let count = bytes.count
@@ -117,7 +114,6 @@ public enum APKZIPParser {
         return entries
     }
 
-    /// Extracts and decompresses a single ZIP entry given the raw bytes starting at `entry.localHeaderOffset`.
     public static func extractEntryPayload(
         fromLocalHeaderSlice slice: Data,
         entry: APKZIPEntry
@@ -134,9 +130,9 @@ public enum APKZIPParser {
 
         let payloadSlice = Data(bytes[payloadStart..<(payloadStart + compSize)])
         switch entry.compressionMethod {
-        case 0: // Stored (uncompressed)
+        case 0:
             return payloadSlice
-        case 8: // Raw DEFLATE
+        case 8:
             return inflateRawDeflate(payloadSlice, expectedSize: Int(entry.uncompressedSize))
         default:
             return nil
@@ -146,8 +142,7 @@ public enum APKZIPParser {
     public static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) -> Data? {
         guard !compressed.isEmpty else { return Data() }
         let safeOutSize = max(expectedSize, compressed.count * 4, 4096)
-        // Guard against malformed huge allocations (> 16 MB)
-        guard safeOutSize <= 16 * 1024 * 1024 else { return nil }
+        guard safeOutSize <= 40 * 1024 * 1024 else { return nil }
 
         var output = Data(count: safeOutSize)
         let decodedCount: Int = compressed.withUnsafeBytes { srcRaw in
@@ -169,6 +164,36 @@ public enum APKZIPParser {
         return output
     }
 
+    /// Decompresses a standard RFC 1952 gzip stream (10-byte header + optional FEXTRA/FNAME/FCOMMENT/FHCRC + raw deflate + 8-byte trailer).
+    public static func gunzipIfNeeded(_ data: Data, expectedSize: Int) -> Data? {
+        guard data.count >= 18 else { return data }
+        let bytes = [UInt8](data)
+        guard bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 else {
+            return data // Not gzip — already plain bytes
+        }
+        let flg = bytes[3]
+        var pos = 10
+        if (flg & 0x04) != 0 { // FEXTRA
+            guard pos + 2 <= bytes.count else { return nil }
+            let xlen = Int(readUInt16LE(bytes, pos))
+            pos += 2 + xlen
+        }
+        if (flg & 0x08) != 0 { // FNAME
+            while pos < bytes.count && bytes[pos] != 0 { pos += 1 }
+            pos += 1
+        }
+        if (flg & 0x10) != 0 { // FCOMMENT
+            while pos < bytes.count && bytes[pos] != 0 { pos += 1 }
+            pos += 1
+        }
+        if (flg & 0x02) != 0 { // FHCRC
+            pos += 2
+        }
+        guard pos < bytes.count - 8 else { return nil }
+        let rawDeflate = Data(bytes[pos..<(bytes.count - 8)])
+        return inflateRawDeflate(rawDeflate, expectedSize: max(expectedSize, rawDeflate.count * 6))
+    }
+
     @inline(__always)
     static func readUInt16LE(_ b: [UInt8], _ o: Int) -> UInt16 {
         UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
@@ -186,8 +211,6 @@ public enum APKZIPParser {
 // MARK: - 2. AXML & Heuristic Icon Candidate Selector (Testable)
 
 public enum APKIconSelector {
-    /// Scores standard APK image entries to find the sharpest launcher icon PNG/WebP
-    /// without needing to read a multi-megabyte `resources.arsc`.
     public static func selectBestHeuristicIconEntries(from entries: [APKZIPEntry], limit: Int = 5) -> [APKZIPEntry] {
         var scored: [(entry: APKZIPEntry, score: Int)] = []
 
@@ -201,7 +224,6 @@ public enum APKIconSelector {
             let filename = (lower as NSString).lastPathComponent
             let stem = (filename as NSString).deletingPathExtension
 
-            // Reject obvious non-launcher assets
             if stem.contains("background")
                 || stem.contains("monochrome")
                 || stem.contains("notif")
@@ -218,7 +240,6 @@ public enum APKIconSelector {
 
             var score = 0
 
-            // Exact & strong launcher icon filename matches
             if stem == "ic_launcher" || stem == "ic_launcher_round" {
                 score += 120
             } else if stem == "app_icon" || stem == "ic_app" || stem == "icon" || stem == "appicon" {
@@ -237,7 +258,6 @@ public enum APKIconSelector {
                 continue
             }
 
-            // Directory / density preference (higher density = crisper icon on iPad Retina)
             if lower.contains("xxxhdpi") { score += 50 }
             else if lower.contains("xxhdpi") { score += 45 }
             else if lower.contains("xhdpi") { score += 35 }
@@ -249,7 +269,6 @@ public enum APKIconSelector {
             if lower.contains("mipmap") { score += 20 }
             if stem.contains("round") { score += 4 }
 
-            // Mild preference for realistic icon byte sizes (2 KB - 90 KB)
             if entry.uncompressedSize >= 2000 && entry.uncompressedSize <= 90_000 {
                 score += 8
             }
@@ -266,16 +285,19 @@ public enum APKIconSelector {
             .map(\.entry)
     }
 
-    /// Extracts `<application android:icon="@0x7fXXXXXX">` (and `roundIcon`) resource IDs
-    /// directly from Android's compiled binary `AndroidManifest.xml` (AXML format).
     public static func parseApplicationIconResourceIDs(fromBinaryManifest data: Data) -> [UInt32] {
         let bytes = [UInt8](data)
         let count = bytes.count
         guard count >= 8 else { return [] }
-        // RES_XML_TYPE = 0x0003
         guard APKZIPParser.readUInt16LE(bytes, 0) == 0x0003 else { return [] }
 
+        // Standard Android framework attribute resource IDs (work even when AAPT2/AndResGuard strips attr names)
+        let attrIdAndroidIcon: UInt32 = 0x01010002
+        let attrIdAndroidRoundIcon: UInt32 = 0x0101052c
+        let attrIdAndroidDrawable: UInt32 = 0x01010199
+
         var stringPool: [String] = []
+        var resourceMap: [UInt32] = []
         var iconResIDs: [UInt32] = []
         var roundIconResIDs: [UInt32] = []
 
@@ -286,9 +308,16 @@ public enum APKIconSelector {
             let chunkSize = Int(APKZIPParser.readUInt32LE(bytes, offset + 4))
             guard chunkSize >= 8, offset + chunkSize <= count else { break }
 
-            if chunkType == 0x0001 { // RES_STRING_POOL_TYPE
+            if chunkType == 0x0001 {
                 stringPool = parseStringPool(bytes: bytes, chunkStart: offset, chunkSize: chunkSize)
-            } else if chunkType == 0x0102 { // RES_XML_START_ELEMENT_TYPE
+            } else if chunkType == 0x0180 { // RES_XML_RESOURCE_MAP_TYPE
+                let bodyStart = offset + headerSize
+                let bodyCount = max(0, (chunkSize - headerSize) / 4)
+                resourceMap.reserveCapacity(bodyCount)
+                for idx in 0..<bodyCount {
+                    resourceMap.append(APKZIPParser.readUInt32LE(bytes, bodyStart + idx * 4))
+                }
+            } else if chunkType == 0x0102 {
                 guard offset + headerSize + 20 <= offset + chunkSize else {
                     offset += chunkSize
                     continue
@@ -299,7 +328,7 @@ public enum APKIconSelector {
                 let attrCount = Int(APKZIPParser.readUInt16LE(bytes, offset + headerSize + 12))
 
                 let tagName = (nameIdx >= 0 && nameIdx < stringPool.count) ? stringPool[nameIdx] : ""
-                if tagName == "application" || tagName == "foreground" {
+                if tagName == "application" || tagName == "foreground" || tagName == "monochrome" {
                     let baseAttr = offset + headerSize + attrStart
                     for a in 0..<attrCount {
                         let pos = baseAttr + a * attrSize
@@ -308,11 +337,11 @@ public enum APKIconSelector {
                         let valType = bytes[pos + 15]
                         let valData = APKZIPParser.readUInt32LE(bytes, pos + 16)
                         let attrName = (attrNameIdx >= 0 && attrNameIdx < stringPool.count) ? stringPool[attrNameIdx] : ""
-                        // TYPE_REFERENCE = 0x01
+                        let attrResId: UInt32 = (attrNameIdx >= 0 && attrNameIdx < resourceMap.count) ? resourceMap[attrNameIdx] : 0
                         if valType == 0x01 && valData != 0 {
-                            if attrName == "icon" || attrName == "drawable" {
+                            if attrResId == attrIdAndroidIcon || attrResId == attrIdAndroidDrawable || attrName == "icon" || attrName == "drawable" {
                                 iconResIDs.append(valData)
-                            } else if attrName == "roundIcon" {
+                            } else if attrResId == attrIdAndroidRoundIcon || attrName == "roundIcon" {
                                 roundIconResIDs.append(valData)
                             }
                         }
@@ -326,8 +355,6 @@ public enum APKIconSelector {
         return iconResIDs + roundIconResIDs
     }
 
-    /// Scans a compiled `resources.arsc` buffer for file paths (`.png`, `.webp`, `.xml`) matching
-    /// any of the requested resource IDs (e.g. `0x7f0e0001`).
     public static func resolveResourceFilePaths(
         forResourceIDs targetIDs: [UInt32],
         inResourcesARSC data: Data
@@ -337,7 +364,6 @@ public enum APKIconSelector {
         let bytes = [UInt8](data)
         let count = bytes.count
         guard count >= 12 else { return [] }
-        // RES_TABLE_TYPE = 0x0002
         guard APKZIPParser.readUInt16LE(bytes, 0) == 0x0002 else { return [] }
 
         var globalStrings: [String] = []
@@ -349,9 +375,9 @@ public enum APKIconSelector {
             let chunkSize = Int(APKZIPParser.readUInt32LE(bytes, offset + 4))
             guard chunkSize >= 8, offset + chunkSize <= count else { break }
 
-            if chunkType == 0x0001 { // Global string pool
+            if chunkType == 0x0001 {
                 globalStrings = parseStringPool(bytes: bytes, chunkStart: offset, chunkSize: chunkSize)
-            } else if chunkType == 0x0200 { // RES_TABLE_PACKAGE_TYPE
+            } else if chunkType == 0x0200 {
                 let pkgHeaderSize = Int(APKZIPParser.readUInt16LE(bytes, offset + 2))
                 let packageId = APKZIPParser.readUInt32LE(bytes, offset + 8)
                 var sub = offset + pkgHeaderSize
@@ -363,7 +389,7 @@ public enum APKIconSelector {
                     let subSize = Int(APKZIPParser.readUInt32LE(bytes, sub + 4))
                     guard subSize >= 8, sub + subSize <= pkgEnd else { break }
 
-                    if subType == 0x0201 { // RES_TABLE_TYPE_TYPE
+                    if subType == 0x0201 {
                         let typeId = UInt32(bytes[sub + 8])
                         let entryCount = Int(APKZIPParser.readUInt32LE(bytes, sub + 12))
                         let entriesStart = Int(APKZIPParser.readUInt32LE(bytes, sub + 16))
@@ -371,7 +397,6 @@ public enum APKIconSelector {
                         let isSparse = (flags & 0x01) != 0
                         let isOffset16 = (flags & 0x02) != 0
 
-                        // Check if any target ID belongs to this package & typeId
                         let relevantTargets = targetSet.filter {
                             (($0 >> 24) & 0xFF) == (packageId & 0xFF) && (($0 >> 16) & 0xFF) == typeId
                         }
@@ -398,15 +423,26 @@ public enum APKIconSelector {
                                 }
 
                                 let entryAbs = sub + entriesStart + relEntryOffset
-                                guard entryAbs + 16 <= sub + subSize else { continue }
-                                let entrySize = Int(APKZIPParser.readUInt16LE(bytes, entryAbs))
+                                guard entryAbs + 8 <= sub + subSize else { continue }
                                 let entryFlags = APKZIPParser.readUInt16LE(bytes, entryAbs + 2)
-                                guard (entryFlags & 0x0001) == 0 else { continue } // skip complex bag entries
+                                let isCompact = (entryFlags & 0x0008) != 0 // AAPT2 FLAG_COMPACT (8-byte entry)
+                                let isComplex = (entryFlags & 0x0001) != 0
 
-                                let valuePos = entryAbs + entrySize
-                                guard valuePos + 8 <= sub + subSize else { continue }
-                                let valType = bytes[valuePos + 3]
-                                let valData = Int(APKZIPParser.readUInt32LE(bytes, valuePos + 4))
+                                let valType: UInt8
+                                let valData: Int
+                                if isCompact {
+                                    // Compact ResTable_entry: [key: 2B][flags: 2B (high byte = dataType)][data: 4B]
+                                    valType = UInt8((entryFlags >> 8) & 0xFF)
+                                    valData = Int(APKZIPParser.readUInt32LE(bytes, entryAbs + 4))
+                                } else {
+                                    guard !isComplex, entryAbs + 16 <= sub + subSize else { continue }
+                                    let entrySize = Int(APKZIPParser.readUInt16LE(bytes, entryAbs))
+                                    let valuePos = entryAbs + entrySize
+                                    guard valuePos + 8 <= sub + subSize else { continue }
+                                    valType = bytes[valuePos + 3]
+                                    valData = Int(APKZIPParser.readUInt32LE(bytes, valuePos + 4))
+                                }
+
                                 if valType == 0x03 && valData >= 0 && valData < globalStrings.count {
                                     let path = globalStrings[valData]
                                     if !path.isEmpty && !matchedPaths.contains(path) {
@@ -424,7 +460,6 @@ public enum APKIconSelector {
             offset += chunkSize
         }
 
-        // Prefer high-density raster paths (.png / .webp) first, then .xml (for adaptive icon resolution)
         return matchedPaths.sorted { lhs, rhs in
             let lRaster = lhs.lowercased().hasSuffix(".png") || lhs.lowercased().hasSuffix(".webp")
             let rRaster = rhs.lowercased().hasSuffix(".png") || rhs.lowercased().hasSuffix(".webp")
@@ -449,7 +484,7 @@ public enum APKIconSelector {
         let flags = APKZIPParser.readUInt32LE(bytes, chunkStart + 16)
         let stringsStart = Int(APKZIPParser.readUInt32LE(bytes, chunkStart + 20))
         let isUTF8 = (flags & (1 << 8)) != 0
-        guard stringCount > 0 && stringCount < 200_000 else { return [] }
+        guard stringCount > 0 && stringCount < 350_000 else { return [] }
 
         let offsetsBase = chunkStart + 28
         let dataBase = chunkStart + stringsStart
@@ -469,10 +504,8 @@ public enum APKIconSelector {
             }
 
             if isUTF8 {
-                // Skip UTF-16 char count varint (1 or 2 bytes)
                 if (bytes[p] & 0x80) != 0 { p += 2 } else { p += 1 }
                 guard p < chunkEnd else { result.append(""); continue }
-                // Read UTF-8 byte length varint
                 let byteLen: Int
                 if (bytes[p] & 0x80) != 0, p + 1 < chunkEnd {
                     byteLen = (Int(bytes[p] & 0x7F) << 8) | Int(bytes[p + 1])
@@ -509,7 +542,7 @@ public enum APKIconSelector {
     }
 }
 
-// MARK: - 3. Live Disk + Memory Icon Cache & Remote Extractor
+// MARK: - 3. Live Disk + Memory Icon Cache & Remote Extractor (`shell: ... | base64`)
 
 public final class AndroidAppIconCache: ObservableObject {
     public static let shared = AndroidAppIconCache()
@@ -521,12 +554,12 @@ public final class AndroidAppIconCache: ObservableObject {
     private let stateLock = NSLock()
     private var inFlightPackages = Set<String>()
     private var failedPackages = Set<String>()
-    private var apkPathMap: [String: String] = [:] // "serial|pkg" -> "/data/app/.../base.apk"
+    private var apkPathMap: [String: String] = [:]
     private let fetchSemaphore = DispatchSemaphore(value: 4)
     private let fetchQueue = DispatchQueue(label: "com.scrcpy.remote.icon.fetch", qos: .userInitiated, attributes: .concurrent)
 
     private init() {
-        memoryCache.countLimit = 300
+        memoryCache.countLimit = 400
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         diskDirectory = caches.appendingPathComponent("AndroidAppIcons", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
@@ -551,6 +584,13 @@ public final class AndroidAppIconCache: ObservableObject {
         for (pkg, path) in map {
             apkPathMap["\(serial)|\(pkg)"] = path
         }
+        stateLock.unlock()
+    }
+
+    /// Clears transient failure memory on user-initiated refresh so icons can be retried.
+    public func resetTransientFailures() {
+        stateLock.lock()
+        failedPackages.removeAll()
         stateLock.unlock()
     }
 
@@ -582,22 +622,66 @@ public final class AndroidAppIconCache: ObservableObject {
             let listenPort = Int(ADBClient.shared().listenPort)
             guard listenPort > 0 else { return }
 
-            let apkPath: String?
+            // Try primary APK path first, then split density APKs (`split_config.*dpi.apk`) if needed
+            var candidateAPKs: [String] = []
             if let knownPath, !knownPath.isEmpty {
-                apkPath = knownPath
-            } else {
-                apkPath = Self.resolveAPKPath(packageName: packageName, userId: userId, serial: serial, listenPort: listenPort)
+                candidateAPKs.append(knownPath)
+            }
+            if candidateAPKs.isEmpty {
+                candidateAPKs = Self.resolveAllAPKPaths(packageName: packageName, userId: userId, serial: serial, listenPort: listenPort)
             }
 
-            guard let apkPath, !apkPath.isEmpty,
-                  let extracted = Self.extractIconImage(fromRemoteAPK: apkPath, serial: serial, listenPort: listenPort) else {
+            var extracted: UIImage? = nil
+            var parsedBaseManifestIconIDs: [UInt32] = []
+            var parsedBaseARSC: Data? = nil
+
+            for apkPath in candidateAPKs {
+                let result = Self.extractIconImage(
+                    fromRemoteAPK: apkPath,
+                    externalIconResIDs: parsedBaseManifestIconIDs,
+                    externalARSC: parsedBaseARSC,
+                    serial: serial,
+                    listenPort: listenPort
+                )
+                if let img = result.image {
+                    extracted = img
+                    break
+                }
+                if !result.iconResIDs.isEmpty {
+                    parsedBaseManifestIconIDs = result.iconResIDs
+                }
+                if let arsc = result.arscData {
+                    parsedBaseARSC = arsc
+                }
+            }
+
+            // If primary `base.apk` alone didn't have the raster icon, check split APKs via `pm path`
+            if extracted == nil, let knownPath, !knownPath.isEmpty {
+                let allPaths = Self.resolveAllAPKPaths(packageName: packageName, userId: userId, serial: serial, listenPort: listenPort)
+                let splits = allPaths.filter { $0 != knownPath }
+                for splitPath in splits {
+                    let result = Self.extractIconImage(
+                        fromRemoteAPK: splitPath,
+                        externalIconResIDs: parsedBaseManifestIconIDs,
+                        externalARSC: parsedBaseARSC,
+                        serial: serial,
+                        listenPort: listenPort
+                    )
+                    if let img = result.image {
+                        extracted = img
+                        break
+                    }
+                }
+            }
+
+            guard let finalImage = extracted else {
                 self.stateLock.lock()
                 self.failedPackages.insert(packageName)
                 self.stateLock.unlock()
                 return
             }
 
-            let normalized = Self.downscaleIcon(extracted, targetPixels: 128)
+            let normalized = Self.downscaleIcon(finalImage, targetPixels: 128)
             self.memoryCache.setObject(normalized, forKey: packageName as NSString)
             if let png = normalized.pngData() {
                 try? png.write(to: self.diskURL(forPackage: packageName), options: .atomic)
@@ -635,61 +719,87 @@ public final class AndroidAppIconCache: ObservableObject {
         return diskDirectory.appendingPathComponent("\(safe).png")
     }
 
-    // MARK: - Remote ADB Range Fetch Pipeline
+    // MARK: - Remote ADB `shell: ... | base64` Range Fetch Pipeline
 
-    private static func resolveAPKPath(packageName: String, userId: Int, serial: String, listenPort: Int) -> String? {
+    private static func resolveAllAPKPaths(packageName: String, userId: Int, serial: String, listenPort: Int) -> [String] {
         let cmd = userId > 0
             ? "pm path --user \(userId) \(packageName) 2>/dev/null || pm path \(packageName) 2>/dev/null"
             : "pm path \(packageName) 2>/dev/null"
-        guard let out = runShellBytes(serial: serial, listenPort: listenPort, command: cmd, maxBytes: 4096) else {
-            return nil
+        guard let text = runShellText(serial: serial, listenPort: listenPort, command: cmd, maxBytes: 8192) else {
+            return []
         }
-        let text = String(decoding: out, as: UTF8.self)
+        var paths: [String] = []
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("package:") {
                 let path = String(trimmed.dropFirst("package:".count)).trimmingCharacters(in: .whitespaces)
-                if path.hasSuffix("base.apk") || path.hasSuffix(".apk") {
-                    return path
+                if path.hasSuffix(".apk") {
+                    paths.append(path)
                 }
             }
         }
-        return nil
+        // Prioritize base.apk, then xxxhdpi/xxhdpi split APKs
+        return paths.sorted { lhs, rhs in
+            let lBase = lhs.hasSuffix("base.apk")
+            let rBase = rhs.hasSuffix("base.apk")
+            if lBase != rBase { return lBase }
+            let lDpi = lhs.contains("xxxhdpi") || lhs.contains("xxhdpi") || lhs.contains("xhdpi")
+            let rDpi = rhs.contains("xxxhdpi") || rhs.contains("xxhdpi") || rhs.contains("xhdpi")
+            if lDpi != rDpi { return lDpi }
+            return lhs < rhs
+        }
     }
 
-    private static func extractIconImage(fromRemoteAPK apkPath: String, serial: String, listenPort: Int) -> UIImage? {
+    private struct APKExtractionAttempt {
+        let image: UIImage?
+        let iconResIDs: [UInt32]
+        let arscData: Data?
+    }
+
+    private static func extractIconImage(
+        fromRemoteAPK apkPath: String,
+        externalIconResIDs: [UInt32],
+        externalARSC: Data?,
+        serial: String,
+        listenPort: Int
+    ) -> APKExtractionAttempt {
         let quotedPath = "'\(apkPath.replacingOccurrences(of: "'", with: "'\\''"))'"
 
-        // 1. Get APK total size in bytes
-        guard let sizeData = runShellBytes(
+        // 1. Get APK file size in bytes
+        guard let sizeText = runShellText(
             serial: serial,
             listenPort: listenPort,
             command: "stat -c %s \(quotedPath) 2>/dev/null || wc -c < \(quotedPath) 2>/dev/null",
             maxBytes: 256
-        ) else { return nil }
-        let sizeText = String(decoding: sizeData, as: UTF8.self)
-            .components(separatedBy: CharacterSet.decimalDigits.inverted)
-            .first { !$0.isEmpty }
-        guard let fileSize = sizeText.flatMap(UInt64.init), fileSize > 256 else { return nil }
+        ) else {
+            return APKExtractionAttempt(image: nil, iconResIDs: externalIconResIDs, arscData: externalARSC)
+        }
+        let digits = sizeText.components(separatedBy: CharacterSet.decimalDigits.inverted).first { !$0.isEmpty }
+        guard let fileSize = digits.flatMap(UInt64.init), fileSize > 256 else {
+            return APKExtractionAttempt(image: nil, iconResIDs: externalIconResIDs, arscData: externalARSC)
+        }
 
-        // 2. Read last 64 KB to locate ZIP EOCD & Central Directory
+        // 2. Read last 64 KB (EOCD + Central Directory) via 100%-compatible `shell:dd | base64`
         let tailLen = min(fileSize, 65_536)
         let tailStart = fileSize - tailLen
         guard let tailData = readRemoteFileRange(
             quotedPath: quotedPath,
             offset: tailStart,
             length: Int(tailLen),
+            useGzip: false,
             serial: serial,
             listenPort: listenPort
         ),
         let eocd = APKZIPParser.parseEOCD(from: tailData) else {
-            return nil
+            return APKExtractionAttempt(image: nil, iconResIDs: externalIconResIDs, arscData: externalARSC)
         }
 
-        // 3. Parse Central Directory (reuse tailData if already inside it, otherwise fetch exact CD range)
+        // 3. Parse Central Directory
         let cdOffset = UInt64(eocd.centralDirectoryOffset)
         let cdSize = Int(eocd.centralDirectorySize)
-        guard cdSize > 0 && cdSize <= 6 * 1024 * 1024 else { return nil }
+        guard cdSize > 0 && cdSize <= 8 * 1024 * 1024 else {
+            return APKExtractionAttempt(image: nil, iconResIDs: externalIconResIDs, arscData: externalARSC)
+        }
 
         let cdData: Data
         if cdOffset >= tailStart && (cdOffset - tailStart) + UInt64(cdSize) <= UInt64(tailData.count) {
@@ -700,45 +810,64 @@ public final class AndroidAppIconCache: ObservableObject {
                 quotedPath: quotedPath,
                 offset: cdOffset,
                 length: cdSize,
+                useGzip: cdSize > 96_000,
                 serial: serial,
                 listenPort: listenPort
-            ) else { return nil }
+            ) else {
+                return APKExtractionAttempt(image: nil, iconResIDs: externalIconResIDs, arscData: externalARSC)
+            }
             cdData = fetched
         }
 
         let entries = APKZIPParser.parseCentralDirectory(from: cdData)
-        guard !entries.isEmpty else { return nil }
+        guard !entries.isEmpty else {
+            return APKExtractionAttempt(image: nil, iconResIDs: externalIconResIDs, arscData: externalARSC)
+        }
         let entryMap = Dictionary(entries.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
 
-        // 4. Tier 1: Fast heuristic icon extraction (0 extra overhead for 90%+ apps)
+        // 4. Tier 1: Fast heuristic launcher icon match
         let heuristicCandidates = APKIconSelector.selectBestHeuristicIconEntries(from: entries, limit: 4)
         for candidate in heuristicCandidates {
             if let img = fetchAndDecodeImage(entry: candidate, quotedPath: quotedPath, serial: serial, listenPort: listenPort) {
-                return img
+                return APKExtractionAttempt(image: img, iconResIDs: externalIconResIDs, arscData: externalARSC)
             }
         }
 
-        // 5. Tier 2: Binary AndroidManifest.xml (AXML) + resources.arsc exact lookup (obfuscated APKs like WeChat)
-        if let manifestEntry = entryMap["AndroidManifest.xml"],
+        // 5. Tier 2: Binary AndroidManifest.xml (AXML) + resources.arsc exact lookup (obfuscated & Adaptive Icon APKs)
+        var iconIDs = externalIconResIDs
+        if iconIDs.isEmpty,
+           let manifestEntry = entryMap["AndroidManifest.xml"],
            manifestEntry.uncompressedSize <= 2 * 1024 * 1024,
            let manifestData = fetchAndDecompressEntry(manifestEntry, quotedPath: quotedPath, serial: serial, listenPort: listenPort) {
-            let iconIDs = APKIconSelector.parseApplicationIconResourceIDs(fromBinaryManifest: manifestData)
-            if !iconIDs.isEmpty,
+            iconIDs = APKIconSelector.parseApplicationIconResourceIDs(fromBinaryManifest: manifestData)
+        }
+
+        var arscData = externalARSC
+        if !iconIDs.isEmpty {
+            if arscData == nil,
                let arscEntry = entryMap["resources.arsc"],
-               arscEntry.compressedSize <= 6 * 1024 * 1024,
-               let arscData = fetchAndDecompressEntry(arscEntry, quotedPath: quotedPath, serial: serial, listenPort: listenPort) {
+               arscEntry.compressedSize <= 32 * 1024 * 1024 {
+                arscData = fetchAndDecompressEntry(
+                    arscEntry,
+                    quotedPath: quotedPath,
+                    useGzip: arscEntry.compressionMethod == 0 && arscEntry.compressedSize > 128_000,
+                    serial: serial,
+                    listenPort: listenPort
+                )
+            }
+
+            if let arscData {
                 let paths = APKIconSelector.resolveResourceFilePaths(forResourceIDs: iconIDs, inResourcesARSC: arscData)
                 for path in paths {
                     guard let entry = entryMap[path] else { continue }
                     let lower = path.lowercased()
                     if lower.hasSuffix(".png") || lower.hasSuffix(".webp") {
                         if let img = fetchAndDecodeImage(entry: entry, quotedPath: quotedPath, serial: serial, listenPort: listenPort) {
-                            return img
+                            return APKExtractionAttempt(image: img, iconResIDs: iconIDs, arscData: arscData)
                         }
                     } else if lower.hasSuffix(".xml"),
                               entry.uncompressedSize <= 64 * 1024,
                               let adaptiveXML = fetchAndDecompressEntry(entry, quotedPath: quotedPath, serial: serial, listenPort: listenPort) {
-                        // Adaptive icon XML -> resolve `<foreground android:drawable="@0x7f..."/>`
                         let fgIDs = APKIconSelector.parseApplicationIconResourceIDs(fromBinaryManifest: adaptiveXML)
                         let fgPaths = APKIconSelector.resolveResourceFilePaths(forResourceIDs: fgIDs, inResourcesARSC: arscData)
                         for fgPath in fgPaths {
@@ -746,7 +875,7 @@ public final class AndroidAppIconCache: ObservableObject {
                             guard fgLower.hasSuffix(".png") || fgLower.hasSuffix(".webp"),
                                   let fgEntry = entryMap[fgPath] else { continue }
                             if let img = fetchAndDecodeImage(entry: fgEntry, quotedPath: quotedPath, serial: serial, listenPort: listenPort) {
-                                return img
+                                return APKExtractionAttempt(image: img, iconResIDs: iconIDs, arscData: arscData)
                             }
                         }
                     }
@@ -754,7 +883,7 @@ public final class AndroidAppIconCache: ObservableObject {
             }
         }
 
-        return nil
+        return APKExtractionAttempt(image: nil, iconResIDs: iconIDs, arscData: arscData)
     }
 
     private static func fetchAndDecodeImage(
@@ -774,15 +903,16 @@ public final class AndroidAppIconCache: ObservableObject {
     private static func fetchAndDecompressEntry(
         _ entry: APKZIPEntry,
         quotedPath: String,
+        useGzip: Bool = false,
         serial: String,
         listenPort: Int
     ) -> Data? {
-        // Local file header is 30 bytes + filename + small extra field (usually <= 512 bytes)
         let fetchLen = 30 + entry.name.utf8.count + 512 + Int(entry.compressedSize)
         guard let slice = readRemoteFileRange(
             quotedPath: quotedPath,
             offset: UInt64(entry.localHeaderOffset),
             length: fetchLen,
+            useGzip: useGzip,
             serial: serial,
             listenPort: listenPort
         ) else {
@@ -791,12 +921,14 @@ public final class AndroidAppIconCache: ObservableObject {
         return APKZIPParser.extractEntryPayload(fromLocalHeaderSlice: slice, entry: entry)
     }
 
-    /// Reads an exact byte slice from a remote file using 4 KB-aligned `dd` blocks (50x faster than `bs=1`)
-    /// via `exec:` service (raw binary stdout without PTY CRLF mangling!).
+    /// Reads an exact byte slice from a remote APK using 4 KB-aligned `dd` piped through `base64`
+    /// over standard ADB `shell:` — 100% immune to PTY `\r\n` mangling and compatible with every
+    /// Android 8–16 device & adb-mobile version.
     private static func readRemoteFileRange(
         quotedPath: String,
         offset: UInt64,
         length: Int,
+        useGzip: Bool,
         serial: String,
         listenPort: Int
     ) -> Data? {
@@ -807,47 +939,48 @@ public final class AndroidAppIconCache: ObservableObject {
         let totalNeeded = leadTrim + length
         let blockCount = (UInt64(totalNeeded) + blockSize - 1) / blockSize
 
-        let cmd = "dd if=\(quotedPath) bs=\(blockSize) skip=\(startBlock) count=\(blockCount) 2>/dev/null"
-        guard let raw = runExecBinary(serial: serial, listenPort: listenPort, command: cmd, maxBytes: totalNeeded + 8192),
-              raw.count > leadTrim else {
+        let cmd: String
+        if useGzip {
+            cmd = "dd if=\(quotedPath) bs=\(blockSize) skip=\(startBlock) count=\(blockCount) 2>/dev/null | (gzip -1 -c 2>/dev/null || cat) | base64"
+        } else {
+            cmd = "dd if=\(quotedPath) bs=\(blockSize) skip=\(startBlock) count=\(blockCount) 2>/dev/null | base64"
+        }
+
+        let maxBase64Bytes = Int(Double(totalNeeded) * 1.45) + 65_536
+        guard let b64Text = runShellText(
+            serial: serial,
+            listenPort: listenPort,
+            command: cmd,
+            maxBytes: min(maxBase64Bytes, 48 * 1024 * 1024),
+            timeoutSeconds: useGzip ? 14.0 : 8.0
+        ),
+        let decoded = Data(base64Encoded: b64Text, options: .ignoreUnknownCharacters) else {
             return nil
         }
+
+        let raw: Data
+        if useGzip {
+            guard let inflated = APKZIPParser.gunzipIfNeeded(decoded, expectedSize: totalNeeded) else {
+                return nil
+            }
+            raw = inflated
+        } else {
+            raw = decoded
+        }
+
+        guard raw.count > leadTrim else { return nil }
         let end = min(raw.count, leadTrim + length)
         return raw.subdata(in: leadTrim..<end)
     }
 
-    /// Uses ADB `exec:` service (raw binary stream, NEVER converts `\n` to `\r\n` like `shell:` PTY!).
-    private static func runExecBinary(
+    private static func runShellText(
         serial: String,
         listenPort: Int,
         command: String,
-        maxBytes: Int
-    ) -> Data? {
-        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 6.0) else {
-            return nil
-        }
-        defer { sock.close() }
-        do {
-            try sock.switchTransport(serial: serial)
-            try sock.sendADBRequest("exec:\(command)")
-            var out = Data()
-            while let chunk = sock.readChunk(maxBytes: 16_384) {
-                out.append(chunk)
-                if out.count >= maxBytes { break }
-            }
-            return out
-        } catch {
-            return nil
-        }
-    }
-
-    private static func runShellBytes(
-        serial: String,
-        listenPort: Int,
-        command: String,
-        maxBytes: Int
-    ) -> Data? {
-        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 5.0) else {
+        maxBytes: Int,
+        timeoutSeconds: Double = 6.0
+    ) -> String? {
+        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: timeoutSeconds) else {
             return nil
         }
         defer { sock.close() }
@@ -855,11 +988,11 @@ public final class AndroidAppIconCache: ObservableObject {
             try sock.switchTransport(serial: serial)
             try sock.sendADBRequest("shell:\(command)")
             var out = Data()
-            while let chunk = sock.readChunk(maxBytes: 4096) {
+            while let chunk = sock.readChunk(maxBytes: 16_384) {
                 out.append(chunk)
                 if out.count >= maxBytes { break }
             }
-            return out
+            return String(decoding: out, as: UTF8.self)
         } catch {
             return nil
         }

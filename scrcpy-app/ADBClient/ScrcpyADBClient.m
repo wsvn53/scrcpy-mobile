@@ -815,6 +815,20 @@ void ScrcpyTryResetVideo(void) {
             }
         }
         [sdlWindow makeKeyAndVisible];
+
+        // Suppress automatic iOS/iPadOS software keyboard triggered by upstream screen.c SDL_StartTextInput()
+        SDL_Window *kbWin = SDL_GetKeyboardFocus();
+        if (kbWin) {
+            SDL_StopTextInput(kbWin);
+        }
+        [sdlWindow endEditing:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SDL_Window *deferredKbWin = SDL_GetKeyboardFocus();
+            if (deferredKbWin) {
+                SDL_StopTextInput(deferredKbWin);
+            }
+            [sdlWindow endEditing:YES];
+        });
     }
 }
 

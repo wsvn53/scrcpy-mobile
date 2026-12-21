@@ -133,9 +133,6 @@ public final class NativeVirtualAppDisplayUIView: UIView {
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
-        if !isFirstResponder {
-            _ = becomeFirstResponder()
-        }
         for touch in touches {
             let key = ObjectIdentifier(touch)
             let pid: UInt64

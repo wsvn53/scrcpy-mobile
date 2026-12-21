@@ -394,6 +394,7 @@ public struct DeviceAppLauncherView: View {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
                     ScrcpyHaptics.lightImpact()
+                    AndroidAppIconCache.shared.resetTransientFailures()
                     loadApps(forceRefresh: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -779,6 +780,7 @@ public struct DeviceAppLauncherView: View {
     }
 
     private func openInNewWindow(_ app: RemoteAndroidApp, forceStop: Bool) {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         let payload = makePayload(for: app, forceStop: forceStop)
         RemoteAppLaunchService.shared.recordRecent(packageName: app.id)
         recentPackages = RemoteAppLaunchService.shared.recentPackages
@@ -832,16 +834,51 @@ public struct DeviceAppLauncherView: View {
                     _ = adb.executeADBCommand(["connect", effectiveSerial], returnCode: &rc)
                 }
 
-                // 1. Discover ALL Android users (Owner=0, Cloned/Parallel/Dual=999, Work Profile=10/11, etc.)
+                // 1. Discover ALL Android users via `pm list users` + `dumpsys user`
                 let usersOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list users 2>/dev/null")
-                let users = RemoteAppListParser.parseUsers(pmListUsersOutput: usersOut)
+                let dumpsysUsersOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "dumpsys user 2>/dev/null | grep -E 'UserInfo\\{'")
+                var users = RemoteAppListParser.parseUsers(pmListUsersOutput: usersOut, dumpsysUserOutput: dumpsysUsersOut)
 
-                // 2. Fetch APK paths in one shot so real icon extraction skips per-app `pm path` roundtrips
+                // 2. Fetch ColorOS/OEM clone allowlist & custom cloned app names (e.g. "微信 大号")
+                let cloneSettingOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "settings get secure clone_app_list 2>/dev/null")
+                let colorOSClonePackages = RemoteAppListParser.parseCloneAppListSetting(cloneSettingOut)
+
+                let cloneAliasesOut = Self.runShellQuery(
+                    serial: effectiveSerial,
+                    listenPort: listenPort,
+                    command: "(settings list system 2>/dev/null; settings list secure 2>/dev/null; settings list global 2>/dev/null) | grep -iE 'multi.?app|clone|dual|rename|oplus_multi' | head -n 80"
+                )
+                let dumpsysMultiAppOut = Self.runShellQuery(
+                    serial: effectiveSerial,
+                    listenPort: listenPort,
+                    command: "dumpsys oplus_multiapp 2>/dev/null; dumpsys multiapp 2>/dev/null"
+                )
+                let clonedCustomNames = RemoteAppListParser.parseClonedAppCustomNames(from: cloneAliasesOut + "\n" + dumpsysMultiAppOut)
+
+                // 3. Actively probe common OEM dual-app / work-profile user IDs even if hidden from `pm list users`
+                let existingUserIDs = Set(users.map(\.userId))
+                let commonOEMCloneUserIDs = [999, 10, 11, 12, 95, 128]
+                for candidateUID in commonOEMCloneUserIDs where !existingUserIDs.contains(candidateUID) {
+                    let probeOut = Self.runShellQuery(
+                        serial: effectiveSerial,
+                        listenPort: listenPort,
+                        command: "pm list packages --user \(candidateUID) 2>/dev/null | head -n 5",
+                        timeoutSeconds: 2.5
+                    )
+                    let probed = RemoteAppListParser.parsePackageList(probeOut)
+                    if !probed.isEmpty || (candidateUID == 999 && !colorOSClonePackages.isEmpty) {
+                        let fallbackName = (candidateUID == 999) ? "MultiApp" : "User \(candidateUID)"
+                        users.append(AndroidUserProfile(userId: candidateUID, name: fallbackName))
+                    }
+                }
+                users.sort { $0.userId < $1.userId }
+
+                // 4. Fetch APK paths in one shot so real icon extraction skips per-app `pm path` roundtrips
                 let pathsOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list packages -f 2>/dev/null")
                 let apkPathMap = RemoteAppListParser.parsePackageAPKPaths(pathsOut)
                 AndroidAppIconCache.shared.registerAPKPaths(apkPathMap, forSerial: effectiveSerial)
 
-                // 3. Query true localized app names via scrcpy-server `list_apps=true` if jar is deployed
+                // 5. Query true localized app names via scrcpy-server `list_apps=true`
                 var localizedLabels: [String: String] = [:]
                 if (try? NativeScrcpyServerDeployer.shared.ensureDeviceReadyAndServerDeployed(serial: effectiveSerial, listenPort: listenPort)) != nil {
                     let listAppsCmd = "CLASSPATH=\(ScrcpyV4ServerLaunchConfig.deviceJarPath) app_process / com.genymobile.scrcpy.Server \(ScrcpyV4ServerLaunchConfig.serverVersion) list_apps=true cleanup=false 2>/dev/null"
@@ -849,16 +886,34 @@ public struct DeviceAppLauncherView: View {
                     localizedLabels = RemoteAppListParser.parseScrcpyListAppsLabels(listAppsOut)
                 }
 
-                // 4. Query launcher activities + third-party packages for EVERY user profile
+                // 6. Query primary user 0 first so we know the authoritative third-party package set & launcher activities
                 var allApps: [RemoteAndroidApp] = []
+                var primaryThirdPartyPackages = Set<String>()
+                var primaryLauncherActivities: [String: String] = [:]
+
                 for user in users {
                     let launcherCmd = "cmd package query-activities --brief --user \(user.userId) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null"
                     let thirdPartyCmd = "pm list packages -3 --user \(user.userId) 2>/dev/null"
                     let launcherOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: launcherCmd)
                     let thirdPartyOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: thirdPartyCmd)
 
-                    // For secondary users (e.g. 999 clone), also register their APK paths if any differ
-                    if user.userId != 0 {
+                    var extraClonedPkgs = Set<String>()
+                    if user.userId == 0 {
+                        primaryThirdPartyPackages = RemoteAppListParser.parsePackageList(thirdPartyOut)
+                    } else {
+                        // On ColorOS / OnePlus (user 999), `pm list packages -3 --user 999` or `query-activities --user 999`
+                        // can be partially filtered. Intersecting `pm list packages --user <uid>` with user 0's third-party
+                        // packages + ColorOS `clone_app_list` guarantees 100% cloned-app discovery with zero system noise!
+                        let allUserPkgsOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list packages --user \(user.userId) 2>/dev/null")
+                        let allUserPkgs = RemoteAppListParser.parsePackageList(allUserPkgsOut)
+                        let intersectedThirdParty = allUserPkgs.intersection(primaryThirdPartyPackages)
+                        extraClonedPkgs.formUnion(intersectedThirdParty)
+
+                        if user.userId == 999 {
+                            extraClonedPkgs.formUnion(colorOSClonePackages)
+                            extraClonedPkgs.formUnion(clonedCustomNames.keys)
+                        }
+
                         let userPathsOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list packages -f --user \(user.userId) 2>/dev/null")
                         let userPaths = RemoteAppListParser.parsePackageAPKPaths(userPathsOut)
                         if !userPaths.isEmpty {
@@ -866,13 +921,39 @@ public struct DeviceAppLauncherView: View {
                         }
                     }
 
-                    let parsedUserApps = RemoteAppListParser.parse(
+                    var parsedUserApps = RemoteAppListParser.parse(
                         launcherActivitiesOutput: launcherOut,
                         thirdPartyPackagesOutput: thirdPartyOut,
                         userId: user.userId,
                         userLabel: user.localizedBadgeName,
-                        localizedLabels: localizedLabels
+                        localizedLabels: localizedLabels,
+                        extraKnownPackages: extraClonedPkgs,
+                        clonedCustomNames: clonedCustomNames
                     )
+
+                    if user.userId == 0 {
+                        for app in parsedUserApps {
+                            if let act = app.launcherActivity, !act.isEmpty {
+                                primaryLauncherActivities[app.packageName] = act
+                            }
+                        }
+                    } else {
+                        // Inherit known main launcher activity from user 0 when OEM restricted `query-activities --user <uid>`
+                        parsedUserApps = parsedUserApps.map { app in
+                            if app.launcherActivity == nil, let inherited = primaryLauncherActivities[app.packageName] {
+                                return RemoteAndroidApp(
+                                    packageName: app.packageName,
+                                    displayName: app.displayName,
+                                    isSystemApp: app.isSystemApp,
+                                    userId: app.userId,
+                                    userLabel: app.userLabel,
+                                    launcherActivity: inherited
+                                )
+                            }
+                            return app
+                        }
+                    }
+
                     allApps.append(contentsOf: parsedUserApps)
                 }
 

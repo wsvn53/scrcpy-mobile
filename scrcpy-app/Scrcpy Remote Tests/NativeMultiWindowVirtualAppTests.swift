@@ -464,6 +464,33 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(clonedApps[0].displayName == "微信")
         #expect(clonedApps[0].launcherActivity == ".ui.LauncherUI")
 
+        // Verify ColorOS clone_app_list & custom cloned-app alias parsing (e.g. "微信 大号")
+        let cloneList = RemoteAppListParser.parseCloneAppListSetting("com.tencent.mm;com.tencent.mobileqq")
+        #expect(cloneList == Set(["com.tencent.mm", "com.tencent.mobileqq"]))
+
+        let customAliases = RemoteAppListParser.parseClonedAppCustomNames(from: """
+        oplus_multiapp_rename_map={"com.tencent.mm":"微信 大号","com.xingin.xhs":"小红书 小号"}
+        """)
+        #expect(customAliases["com.tencent.mm"] == "微信 大号")
+        #expect(customAliases["com.xingin.xhs"] == "小红书 小号")
+
+        let renamedClone = RemoteAppListParser.parse(
+            launcherActivitiesOutput: "",
+            thirdPartyPackagesOutput: "",
+            userId: 999,
+            userLabel: "分身",
+            localizedLabels: labels,
+            extraKnownPackages: cloneList,
+            clonedCustomNames: customAliases
+        )
+        let wechatClone = renamedClone.first { $0.packageName == "com.tencent.mm" }
+        #expect(wechatClone?.displayName == "微信 大号")
+        #expect(wechatClone?.userId == 999)
+
+        // Verify search matches both custom clone name ("大号") and generic clone keyword ("分身")
+        let searchDaHao = RemoteAppListParser.filter(apps: renamedClone, query: "大号", includeSystemApps: false, recentPackageNames: [])
+        #expect(searchDaHao.count == 1 && searchDaHao[0].packageName == "com.tencent.mm")
+
         // Filter toggle can hide or show cloned user apps cleanly
         let combined = primaryApps + clonedApps
         let withClones = RemoteAppListParser.filter(apps: combined, query: "", includeSystemApps: false, recentPackageNames: [], includeClonedUsers: true)
