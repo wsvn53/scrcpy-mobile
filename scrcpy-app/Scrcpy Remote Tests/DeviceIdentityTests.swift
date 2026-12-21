@@ -9,6 +9,7 @@
 
 import Foundation
 import Testing
+import UIKit
 @testable import Scrcpy_Remote
 
 @Suite(.serialized)
@@ -340,5 +341,106 @@ struct DeviceIdentityTests {
         #expect(DeviceIdentityProbeService.classifyADBErrorOutput("error: device unauthorized.") == .unauthorized)
         #expect(DeviceIdentityProbeService.classifyADBErrorOutput("error: device offline") == .offline)
         #expect(DeviceIdentityProbeService.classifyADBErrorOutput("failed to connect to 192.168.1.50:5555") == .unreachable)
+    }
+
+    // MARK: - 8. Manufacturer Vector Logo Mapping, Fallbacks & Bundle Asset Verification
+
+    @Test func manufacturerLogo_mapsAllMajorSmartphoneAndDesktopBrands() {
+        let expectedMappings: [(String, SessionDeviceType, ManufacturerLogo)] = [
+            ("OnePlus", .adb, .onePlus),
+            ("oneplus", .adb, .onePlus),
+            ("One Plus", .adb, .onePlus),
+            ("一加", .adb, .onePlus),
+            ("OPPO", .adb, .oppo),
+            ("oplus", .adb, .oppo),
+            ("Xiaomi", .adb, .xiaomi),
+            ("小米", .adb, .xiaomi),
+            ("Redmi", .adb, .redmi),
+            ("POCO", .adb, .poco),
+            ("Huawei", .adb, .huawei),
+            ("HUAWEI", .adb, .huawei),
+            ("Honor", .adb, .honor),
+            ("HONOR", .adb, .honor),
+            ("vivo", .adb, .vivo),
+            ("iQOO", .adb, .iqoo),
+            ("realme", .adb, .realme),
+            ("Samsung", .adb, .samsung),
+            ("samsung", .adb, .samsung),
+            ("Google", .adb, .google),
+            ("Pixel 9 Pro", .adb, .google),
+            ("Apple", .vnc, .apple),
+            ("Sony", .adb, .sony),
+            ("Motorola", .adb, .motorola),
+            ("moto", .adb, .motorola),
+            ("Meizu", .adb, .meizu),
+            ("Nubia", .adb, .nubia),
+            ("RedMagic", .adb, .nubia),
+            ("Nothing", .adb, .nothing),
+            ("ASUS", .adb, .asus),
+            ("Lenovo", .adb, .lenovo),
+            ("ZTE", .adb, .zte),
+            ("Nokia", .adb, .nokia),
+            ("LG", .adb, .lg),
+            ("HTC", .adb, .htc),
+            ("Microsoft", .vnc, .microsoft),
+            ("Linux", .vnc, .linux),
+            ("Raspberry Pi", .vnc, .raspberryPi),
+        ]
+
+        for (raw, deviceType, expectedLogo) in expectedMappings {
+            let resolved = ManufacturerLogo.resolve(manufacturer: raw, deviceType: deviceType)
+            #expect(resolved == expectedLogo, "Expected \(raw) -> \(expectedLogo), got \(resolved)")
+            #expect(resolved.isBrandSpecific)
+        }
+
+        // Verify OnePlus real-device profile (OnePlus 13T / PKX110) resolves directly to OnePlus red badge logo
+        let onePlusProfile = DeviceIdentityResolver.brandProfile(for: "OnePlus", deviceType: .adb)
+        #expect(onePlusProfile.logo == .onePlus)
+        #expect(onePlusProfile.logo.assetName == "brand_logo_oneplus")
+        #expect(onePlusProfile.logo.badgeBackgroundHex == 0xEB0028)
+        #expect(onePlusProfile.logo.badgeForegroundHex == 0xFFFFFF)
+
+        // Verify Apple uses native SF Symbol apple.logo
+        let appleProfile = DeviceIdentityResolver.brandProfile(for: "Apple", deviceType: .vnc)
+        #expect(appleProfile.logo == .apple)
+        #expect(appleProfile.logo.assetName == nil)
+        #expect(appleProfile.logo.fallbackSymbolName == "apple.logo")
+    }
+
+    @Test func manufacturerLogo_gracefulFallbacksForUnknownAndGenericDevices() {
+        #expect(ManufacturerLogo.resolve(manufacturer: nil, deviceType: .adb) == .genericAndroid)
+        #expect(ManufacturerLogo.resolve(manufacturer: "", deviceType: .adb) == .genericAndroid)
+        #expect(ManufacturerLogo.resolve(manufacturer: "UnknownOEMXYZ", deviceType: .adb) == .genericAndroid)
+        #expect(ManufacturerLogo.resolve(manufacturer: "unknown", deviceType: .adb) == .genericAndroid)
+
+        #expect(ManufacturerLogo.resolve(manufacturer: nil, deviceType: .vnc) == .genericDesktop)
+        #expect(ManufacturerLogo.resolve(manufacturer: "", deviceType: .vnc) == .genericDesktop)
+        #expect(ManufacturerLogo.resolve(manufacturer: "CustomServerBox", deviceType: .vnc) == .genericDesktop)
+
+        #expect(!ManufacturerLogo.genericAndroid.isBrandSpecific)
+        #expect(!ManufacturerLogo.genericDesktop.isBrandSpecific)
+        #expect(ManufacturerLogo.genericAndroid.fallbackSymbolName == "smartphone")
+        #expect(ManufacturerLogo.genericDesktop.fallbackSymbolName == "desktopcomputer")
+
+        // Brand profile fallback preserves generic logos
+        let unknownAdb = DeviceIdentityResolver.brandProfile(for: "CustomOEM", deviceType: .adb)
+        #expect(unknownAdb.logo == .genericAndroid)
+        let unknownVnc = DeviceIdentityResolver.brandProfile(for: nil, deviceType: .vnc)
+        #expect(unknownVnc.logo == .genericDesktop)
+    }
+
+    @Test func manufacturerLogo_allVectorAssetsExistInAppBundle() {
+        let appBundle = Bundle(for: ScrcpySessionModel.self)
+        let assetBackedLogos = ManufacturerLogo.allCases.filter { $0.assetName != nil }
+        #expect(assetBackedLogos.count == 26)
+
+        for logo in assetBackedLogos {
+            let assetName = logo.assetName!
+            let image = UIImage(named: assetName, in: appBundle, compatibleWith: nil)
+            #expect(image != nil, "Missing vector SVG asset in app bundle: \(assetName)")
+            if let image = image {
+                #expect(image.size.width > 0 && image.size.height > 0, "Invalid zero-size asset: \(assetName)")
+            }
+        }
     }
 }

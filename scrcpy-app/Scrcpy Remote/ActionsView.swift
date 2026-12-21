@@ -1529,16 +1529,25 @@ struct ActionRowView: View {
 
     @State private var deviceName: String = NSLocalizedString("Unknown Device", comment: "Fallback device name")
     @State private var accentColor: Color = .accentColor
+    @State private var deviceBrandLogo: ManufacturerLogo? = nil
 
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(accentColor.opacity(0.15))
-                    .frame(width: 44, height: 44)
-                Image(systemName: action.isAnyDeviceAction ? "rectangle.stack.fill" : (action.deviceType == .vnc ? "desktopcomputer" : "smartphone"))
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(accentColor)
+            if !action.isAnyDeviceAction, let logo = deviceBrandLogo, logo.isBrandSpecific {
+                ManufacturerLogoBadgeView(
+                    logo: logo,
+                    size: 44,
+                    cornerRadius: 13
+                )
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(accentColor.opacity(0.15))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: action.isAnyDeviceAction ? "rectangle.stack.fill" : (action.deviceType == .vnc ? "desktopcomputer" : "smartphone"))
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                }
             }
 
             VStack(alignment: .leading, spacing: 5) {
@@ -1611,12 +1620,14 @@ struct ActionRowView: View {
             let deviceTypeName = action.deviceType == .vnc ? "VNC" : "ADB"
             deviceName = String(format: NSLocalizedString("Any %@ Device", comment: "Any device label"), deviceTypeName)
             accentColor = .orange
+            deviceBrandLogo = nil
             return
         }
 
         guard let deviceId = action.deviceId else {
             deviceName = NSLocalizedString("No Device", comment: "No device label")
             accentColor = .secondary
+            deviceBrandLogo = nil
             return
         }
 
@@ -1624,9 +1635,11 @@ struct ActionRowView: View {
         if let session = sessions.first(where: { $0.deviceId == deviceId }) {
             deviceName = session.displayTitle
             accentColor = session.brandProfile.accentColor
+            deviceBrandLogo = session.brandProfile.logo
         } else {
             deviceName = NSLocalizedString("Device Not Found", comment: "Device not found label")
             accentColor = .secondary
+            deviceBrandLogo = nil
         }
     }
 }

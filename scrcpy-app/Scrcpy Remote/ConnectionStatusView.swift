@@ -280,6 +280,7 @@ struct ConnectionStatusView: View {
     let onCancel: () -> Void
     
     @ObservedObject private var connectionManager = SessionConnectionManager.shared
+    @Environment(\.colorScheme) private var colorScheme
     
     @State private var animationPhase: Int = 0
     @State private var pulseScale: CGFloat = 1.0
@@ -302,11 +303,11 @@ struct ConnectionStatusView: View {
     
     var body: some View {
         ZStack {
-            // 背景渐变
+            // 100% 不透明实底背景（彻底遮挡底层主页内容，兼容浅色/深色模式）
             backgroundGradient
             
             // 主要内容
-            VStack(spacing: 10) {
+            VStack(spacing: 14) {
                 Spacer()
 
                 // 顶部设备信息
@@ -328,9 +329,11 @@ struct ConnectionStatusView: View {
                 
                 Spacer()
             }
-            .padding(.horizontal, 30)
-            .padding(.vertical, 50)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 48)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(opaqueBaseBackgroundColor.ignoresSafeArea())
         .ignoresSafeArea()
         .onReceive(timer) { _ in
             // 只有在 Timer 激活且视图仍然需要时才更新动画
@@ -441,66 +444,125 @@ struct ConnectionStatusView: View {
         return connectionStatus.isConnecting
     }
     
+    // MARK: - Opaque Theme Colors
+
+    /// 100% opaque base background color guaranteeing zero bleed-through of underlying views.
+    private var opaqueBaseBackgroundColor: Color {
+        if colorScheme == .dark {
+            return Color(red: 0.05, green: 0.055, blue: 0.085)
+        } else {
+            return Color(UIColor.systemGroupedBackground)
+        }
+    }
+
+    private var primaryTextColor: Color {
+        colorScheme == .dark ? .white : .primary
+    }
+
+    private var secondaryTextColor: Color {
+        colorScheme == .dark ? .white.opacity(0.74) : .secondary
+    }
+
+    private var brandAccentColor: Color {
+        displaySession.brandProfile.badgeTintColor
+    }
+
     // MARK: - Background Gradient
     private var backgroundGradient: some View {
-        ZStack {
-            // Deep atmospheric ambient gradient matching device brand color
+        let isDark = colorScheme == .dark
+        let accent = displaySession.brandProfile.accentColor
+
+        return ZStack {
+            // Layer 1: 100% opaque solid foundation (never transparent)
+            opaqueBaseBackgroundColor
+
+            // Layer 2: Subtle vertical depth wash (still over 100% solid base)
             LinearGradient(
-                gradient: Gradient(colors: [
-                    Color(red: 0.04, green: 0.05, blue: 0.10),
-                    displaySession.brandProfile.accentColor.opacity(0.22),
-                    Color(red: 0.04, green: 0.04, blue: 0.09),
-                    Color.black
-                ]),
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+                gradient: Gradient(colors: isDark
+                    ? [
+                        Color(red: 0.07, green: 0.075, blue: 0.115),
+                        Color(red: 0.045, green: 0.05, blue: 0.08),
+                        Color(red: 0.03, green: 0.032, blue: 0.055)
+                    ]
+                    : [
+                        Color(red: 0.965, green: 0.97, blue: 0.985),
+                        Color(red: 0.945, green: 0.95, blue: 0.97)
+                    ]
+                ),
+                startPoint: .top,
+                endPoint: .bottom
             )
 
-            // Soft radial ambient glow while connecting
+            // Layer 3: Soft brand ambient aura behind the top device logo
+            RadialGradient(
+                gradient: Gradient(colors: [
+                    accent.opacity(isDark ? 0.24 : 0.11),
+                    accent.opacity(isDark ? 0.07 : 0.03),
+                    Color.clear
+                ]),
+                center: UnitPoint(x: 0.5, y: 0.24),
+                startRadius: 16,
+                endRadius: 320
+            )
+
+            // Layer 4: Gentle radial breathing glow around the connection spinner
             if isTimerActive && shouldContinueAnimating {
                 RadialGradient(
                     gradient: Gradient(colors: [
-                        displaySession.brandProfile.accentColor.opacity(0.22),
+                        accent.opacity(isDark ? 0.18 : 0.09),
                         Color.clear
                     ]),
                     center: .center,
-                    startRadius: 10,
-                    endRadius: 340
+                    startRadius: 12,
+                    endRadius: 280
                 )
                 .scaleEffect(pulseScale)
                 .opacity(glowOpacity)
                 .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: pulseScale)
             }
         }
+        .ignoresSafeArea()
     }
 
     // MARK: - Device Info Section
     private var deviceInfoSection: some View {
-        VStack(spacing: 12) {
-            // 设备图标
+        let isDark = colorScheme == .dark
+
+        return VStack(spacing: 12) {
+            // 大号厂商矢量 Logo 徽章
             deviceTypeIcon
 
             // 设备名称
             Text(displaySession.title)
-                .font(.title3.weight(.bold))
-                .foregroundColor(.white)
+                .font(.title2.weight(.bold))
+                .foregroundColor(primaryTextColor)
                 .multilineTextAlignment(.center)
 
-            // 识别到的厂商 / 机型信息或地址副标题
+            // 识别到的厂商 / 机型信息
             if let subtitle = displaySession.identitySubtitle {
                 Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundColor(.white.opacity(0.75))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(secondaryTextColor)
                     .multilineTextAlignment(.center)
             }
 
             HStack(spacing: 8) {
                 Text(displaySession.addressDisplay)
-                    .font(.caption.monospaced())
-                    .foregroundColor(.white.opacity(0.7))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .adaptiveGlassCapsule(tint: .white.opacity(0.08))
+                    .font(.caption.monospaced().weight(.medium))
+                    .foregroundColor(isDark ? .white.opacity(0.82) : .secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(isDark ? Color.white.opacity(0.10) : Color(UIColor.secondarySystemGroupedBackground))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                                        lineWidth: 0.75
+                                    )
+                            )
+                    )
 
                 if displaySession.sessionModel.useTailscale {
                     tailscaleIndicator
@@ -511,50 +573,56 @@ struct ConnectionStatusView: View {
 
     // MARK: - Device Type Icon
     private var deviceTypeIcon: some View {
-        let accentColor = displaySession.brandProfile.accentColor
-        let symbolName = displaySession.brandProfile.symbolName
-
-        return ZStack {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(accentColor.opacity(0.24))
-                .frame(width: 68, height: 68)
-                .adaptiveGlassRounded(cornerRadius: 20, tint: accentColor.opacity(0.25))
-
-            Image(systemName: symbolName)
-                .font(.system(size: 30, weight: .semibold))
-                .foregroundColor(.white)
-        }
+        ManufacturerLogoBadgeView(
+            brandProfile: displaySession.brandProfile,
+            size: 78,
+            cornerRadius: 22,
+            showsShadow: true
+        )
     }
 
     // MARK: - Tailscale Indicator
     private var tailscaleIndicator: some View {
-        HStack(spacing: 5) {
+        let isDark = colorScheme == .dark
+        let tint: Color = isDark ? .cyan : .blue
+
+        return HStack(spacing: 5) {
             Image(systemName: "network")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.cyan)
+                .foregroundColor(tint)
 
             Text("Tailscale")
                 .font(.caption.weight(.semibold))
-                .foregroundColor(.cyan)
+                .foregroundColor(tint)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .adaptiveGlassCapsule(tint: .cyan.opacity(0.20))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(
+            Capsule()
+                .fill(tint.opacity(isDark ? 0.18 : 0.12))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(tint.opacity(isDark ? 0.30 : 0.22), lineWidth: 0.75)
+                )
+        )
     }
 
     // MARK: - Connection Animation Section
     private var connectionAnimationSection: some View {
-        VStack(spacing: 12) {
+        let isDark = colorScheme == .dark
+        let ringColor = brandAccentColor
+
+        return VStack(spacing: 14) {
             ZStack {
                 if isTimerActive && shouldContinueAnimating && connectionStatus.isConnecting {
                     Circle()
-                        .stroke(displaySession.brandProfile.accentColor.opacity(0.28), lineWidth: 2.5)
-                        .frame(width: 98, height: 98)
+                        .stroke(ringColor.opacity(isDark ? 0.38 : 0.28), lineWidth: 2.5)
+                        .frame(width: 96, height: 96)
                         .scaleEffect(pulseScale)
                         .animation(.easeInOut(duration: 2).repeatForever(autoreverses: true), value: pulseScale)
 
                     Circle()
-                        .fill(displaySession.brandProfile.accentColor.opacity(0.14))
+                        .fill(ringColor.opacity(isDark ? 0.16 : 0.12))
                         .frame(width: 60, height: 60)
                         .scaleEffect(breathingScale)
                         .animation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true), value: breathingScale)
@@ -562,7 +630,7 @@ struct ConnectionStatusView: View {
 
                 if connectionStatus.isConnecting {
                     ProgressView()
-                        .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        .progressViewStyle(CircularProgressViewStyle(tint: isDark ? .white : ringColor))
                         .scaleEffect(1.35)
                 } else {
                     Image(systemName: currentIconName)
@@ -575,36 +643,62 @@ struct ConnectionStatusView: View {
             .frame(height: 104)
 
             Text(connectionStatusText)
-                .font(.headline)
-                .foregroundColor(.white)
+                .font(.headline.weight(.semibold))
+                .foregroundColor(primaryTextColor)
         }
     }
 
     // MARK: - Connection Progress Section
     private var connectionProgressSection: some View {
+        let isDark = colorScheme == .dark
+        let isFailed = connectionStatus == ScrcpyStatusConnectingFailed
         let messageText: String = {
             if let message = statusMessage, !message.isEmpty {
                 return ScrcpyErrorLocalizer.localizedMessage(for: message)
-            } else if connectionStatus == ScrcpyStatusConnectingFailed {
+            } else if isFailed {
                 return NSLocalizedString("Connection failed. Please check your network settings and try again.", comment: "Connection failed fallback")
             } else {
                 return defaultStatusMessage
             }
         }()
 
+        let panelFill: Color = {
+            if isFailed {
+                return Color.red.opacity(isDark ? 0.20 : 0.10)
+            }
+            return isDark ? Color.white.opacity(0.08) : Color(UIColor.secondarySystemGroupedBackground)
+        }()
+
+        let panelBorder: Color = {
+            if isFailed {
+                return Color.red.opacity(isDark ? 0.45 : 0.30)
+            }
+            return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)
+        }()
+
         return VStack(spacing: 10) {
             Text(messageText)
                 .font(.subheadline.weight(.medium))
-                .foregroundColor(.white.opacity(0.88))
+                .foregroundColor(isDark ? .white.opacity(0.92) : .primary)
                 .multilineTextAlignment(.center)
                 .lineSpacing(3)
                 .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-                .frame(minHeight: 64)
+                .padding(.vertical, 15)
+                .frame(minHeight: 62)
                 .frame(maxWidth: 380)
-                .adaptiveGlassRounded(
-                    cornerRadius: 18,
-                    tint: connectionStatus == ScrcpyStatusConnectingFailed ? .red.opacity(0.22) : .white.opacity(0.06)
+                .background(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(panelFill)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(panelBorder, lineWidth: 0.85)
+                        )
+                        .shadow(
+                            color: isDark ? Color.black.opacity(0.24) : Color.black.opacity(0.05),
+                            radius: 10,
+                            x: 0,
+                            y: 4
+                        )
                 )
         }
     }
@@ -619,9 +713,22 @@ struct ConnectionStatusView: View {
                     .font(.body.weight(.semibold))
             }
             .foregroundColor(.white)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-            .adaptiveGlassCapsule(tint: .red.opacity(0.45), interactive: true)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 13)
+            .background(
+                Capsule()
+                    .fill(Color(red: 0.85, green: 0.18, blue: 0.24))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75)
+                    )
+                    .shadow(
+                        color: Color(red: 0.85, green: 0.18, blue: 0.24).opacity(colorScheme == .dark ? 0.35 : 0.26),
+                        radius: 10,
+                        x: 0,
+                        y: 4
+                    )
+            )
         }
         .buttonStyle(.plain)
     }

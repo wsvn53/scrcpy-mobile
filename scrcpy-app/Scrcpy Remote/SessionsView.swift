@@ -988,27 +988,11 @@ private struct SessionHomeCardView: View {
 
     private var deviceBrandBadge: some View {
         ZStack(alignment: .bottomTrailing) {
-            RoundedRectangle(cornerRadius: ScrcpyDesign.badgeCornerRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            brand.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.18),
-                            brand.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.08)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ScrcpyDesign.badgeCornerRadius, style: .continuous)
-                        .strokeBorder(brand.accentColor.opacity(0.28), lineWidth: 0.75)
-                )
-                .frame(width: 48, height: 48)
-                .overlay(
-                    Image(systemName: brand.symbolName)
-                        .font(.system(size: 21, weight: .semibold))
-                        .foregroundStyle(brand.accentColor)
-                )
+            ManufacturerLogoBadgeView(
+                brandProfile: brand,
+                size: 48,
+                cornerRadius: ScrcpyDesign.badgeCornerRadius
+            )
 
             // Subtle protocol badge dot in bottom-right corner
             Circle()
@@ -1033,12 +1017,12 @@ private struct SessionHomeCardView: View {
                     tint: session.sessionModel.deviceType == .adb ? .green : .blue
                 )
 
-                // Recognized manufacturer tag
+                // Recognized manufacturer tag (clean text capsule, avoiding redundant/incongruous building icon)
                 if let mfr = session.deviceIdentity?.localizedManufacturerName {
                     MetadataCapsuleTag(
                         mfr,
-                        systemImage: "building.2",
-                        tint: brand.accentColor
+                        systemImage: nil,
+                        tint: brand.badgeTintColor
                     )
                 }
 

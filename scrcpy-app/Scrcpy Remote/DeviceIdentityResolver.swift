@@ -18,6 +18,26 @@ struct DeviceBrandProfile: Equatable {
     let symbolName: String
     let accentHex: UInt32
     let badgeTintHex: UInt32
+    let logo: ManufacturerLogo
+
+    init(
+        canonicalName: String,
+        localizedKey: String,
+        symbolName: String,
+        accentHex: UInt32,
+        badgeTintHex: UInt32,
+        logo: ManufacturerLogo? = nil
+    ) {
+        self.canonicalName = canonicalName
+        self.localizedKey = localizedKey
+        self.symbolName = symbolName
+        self.accentHex = accentHex
+        self.badgeTintHex = badgeTintHex
+        self.logo = logo ?? ManufacturerLogo.resolve(
+            manufacturer: canonicalName,
+            deviceType: canonicalName == "VNC" ? .vnc : .adb
+        )
+    }
 
     var accentColor: Color {
         Color(hex: accentHex)
@@ -507,17 +527,23 @@ enum DeviceIdentityResolver {
         case "ASUS":
             return DeviceBrandProfile(canonicalName: "ASUS", localizedKey: "Brand ASUS", symbolName: "smartphone", accentHex: 0x0EA5E9, badgeTintHex: 0x0EA5E9)
         case "Lenovo":
-            return DeviceBrandProfile(canonicalName: "Lenovo", localizedKey: "Brand Lenovo", symbolName: "smartphone", accentHex: 0xE11D48, badgeTintHex: 0xE11D48)
+            return DeviceBrandProfile(canonicalName: "Lenovo", localizedKey: "Brand Lenovo", symbolName: "smartphone", accentHex: 0xE11D48, badgeTintHex: 0xE11D48, logo: .lenovo)
         case "ZTE":
-            return DeviceBrandProfile(canonicalName: "ZTE", localizedKey: "Brand ZTE", symbolName: "smartphone", accentHex: 0x0284C7, badgeTintHex: 0x0284C7)
+            return DeviceBrandProfile(canonicalName: "ZTE", localizedKey: "Brand ZTE", symbolName: "smartphone", accentHex: 0x0284C7, badgeTintHex: 0x0284C7, logo: .zte)
+        case "Nokia":
+            return DeviceBrandProfile(canonicalName: "Nokia", localizedKey: "Nokia", symbolName: "smartphone", accentHex: 0x124191, badgeTintHex: 0x3B82F6, logo: .nokia)
+        case "LG":
+            return DeviceBrandProfile(canonicalName: "LG", localizedKey: "LG", symbolName: "smartphone", accentHex: 0xA50034, badgeTintHex: 0xE11D48, logo: .lg)
+        case "HTC":
+            return DeviceBrandProfile(canonicalName: "HTC", localizedKey: "HTC", symbolName: "smartphone", accentHex: 0x69B40F, badgeTintHex: 0x69B40F, logo: .htc)
         case "Apple":
-            return DeviceBrandProfile(canonicalName: "Apple", localizedKey: "Brand Apple", symbolName: deviceType == .vnc ? "desktopcomputer" : "iphone", accentHex: 0x6366F1, badgeTintHex: 0x6366F1)
+            return DeviceBrandProfile(canonicalName: "Apple", localizedKey: "Brand Apple", symbolName: "apple.logo", accentHex: 0x6366F1, badgeTintHex: 0x6366F1, logo: .apple)
         case "Microsoft":
-            return DeviceBrandProfile(canonicalName: "Microsoft", localizedKey: "Brand Microsoft", symbolName: "pc", accentHex: 0x0078D4, badgeTintHex: 0x0078D4)
+            return DeviceBrandProfile(canonicalName: "Microsoft", localizedKey: "Brand Microsoft", symbolName: "pc", accentHex: 0x0078D4, badgeTintHex: 0x0078D4, logo: .microsoft)
         case "Linux":
-            return DeviceBrandProfile(canonicalName: "Linux", localizedKey: "Brand Linux", symbolName: "terminal.fill", accentHex: 0xEA580C, badgeTintHex: 0xEA580C)
+            return DeviceBrandProfile(canonicalName: "Linux", localizedKey: "Brand Linux", symbolName: "terminal.fill", accentHex: 0xEA580C, badgeTintHex: 0xEA580C, logo: .linux)
         case "Raspberry Pi":
-            return DeviceBrandProfile(canonicalName: "Raspberry Pi", localizedKey: "Brand Raspberry Pi", symbolName: "cpu.fill", accentHex: 0xC51A4A, badgeTintHex: 0xC51A4A)
+            return DeviceBrandProfile(canonicalName: "Raspberry Pi", localizedKey: "Brand Raspberry Pi", symbolName: "cpu.fill", accentHex: 0xC51A4A, badgeTintHex: 0xC51A4A, logo: .raspberryPi)
         default:
             if !canonical.isEmpty {
                 return DeviceBrandProfile(
@@ -525,7 +551,8 @@ enum DeviceIdentityResolver {
                     localizedKey: canonical,
                     symbolName: deviceType == .vnc ? "desktopcomputer" : "smartphone",
                     accentHex: deviceType == .vnc ? 0x2563EB : 0x10B981,
-                    badgeTintHex: deviceType == .vnc ? 0x2563EB : 0x10B981
+                    badgeTintHex: deviceType == .vnc ? 0x2563EB : 0x10B981,
+                    logo: deviceType == .vnc ? .genericDesktop : .genericAndroid
                 )
             }
             if deviceType == .vnc {
@@ -534,7 +561,8 @@ enum DeviceIdentityResolver {
                     localizedKey: "VNC Desktop",
                     symbolName: "desktopcomputer",
                     accentHex: 0x2563EB,
-                    badgeTintHex: 0x2563EB
+                    badgeTintHex: 0x2563EB,
+                    logo: .genericDesktop
                 )
             }
             return DeviceBrandProfile(
@@ -542,7 +570,8 @@ enum DeviceIdentityResolver {
                 localizedKey: "Android Device",
                 symbolName: "smartphone",
                 accentHex: 0x10B981,
-                badgeTintHex: 0x10B981
+                badgeTintHex: 0x10B981,
+                logo: .genericAndroid
             )
         }
     }

@@ -110,14 +110,11 @@ struct SessionCreateView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 12) {
                             let profile = currentBrandProfile
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(profile.accentColor.opacity(0.16))
-                                    .frame(width: 42, height: 42)
-                                Image(systemName: profile.symbolName)
-                                    .font(.system(size: 19, weight: .semibold))
-                                    .foregroundColor(profile.accentColor)
-                            }
+                            ManufacturerLogoBadgeView(
+                                brandProfile: profile,
+                                size: 44,
+                                cornerRadius: 12
+                            )
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(identity.resolvedDeviceName ?? identity.resolvedModelDisplay ?? profile.localizedDisplayName)
                                     .font(.headline)

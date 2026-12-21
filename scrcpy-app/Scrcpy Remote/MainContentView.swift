@@ -185,6 +185,27 @@ struct MainContentView: View {
     }
 
     var body: some View {
+        ZStack {
+            mainNavigationContent
+
+            if shouldShowConnectionStatusView {
+                ConnectionStatusView(
+                    session: ScrcpySession(sessionModel: connectionManager.currentSession ?? ScrcpySessionModel()),
+                    connectionStatus: connectionManager.connectionStatus,
+                    statusMessage: currentStatusMessage,
+                    onCancel: handleCancelConnection
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+                .transition(.opacity)
+                .zIndex(100)
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: shouldShowConnectionStatusView)
+    }
+
+    @ViewBuilder
+    private var mainNavigationContent: some View {
         if #available(iOS 16.0, *) {
             NavigationStack {
                 tabContent
@@ -243,18 +264,6 @@ struct MainContentView: View {
                     }) { item in
                         SessionCreateView(sessionModel: item.sessionModel)
                             .environmentObject(appSettings)
-                    }
-                    .overlay {
-                        if shouldShowConnectionStatusView {
-                            ConnectionStatusView(
-                                session: ScrcpySession(sessionModel: connectionManager.currentSession ?? ScrcpySessionModel()),
-                                connectionStatus: connectionManager.connectionStatus,
-                                statusMessage: currentStatusMessage,
-                                onCancel: handleCancelConnection
-                            )
-                            .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                            .animation(.easeInOut(duration: 0.25), value: shouldShowConnectionStatusView)
-                        }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .startSchemeConnection)) { notification in
                         guard let session = notification.userInfo?["session"] as? ScrcpySessionModel else {
@@ -370,18 +379,6 @@ struct MainContentView: View {
                     }) { item in
                         SessionCreateView(sessionModel: item.sessionModel)
                             .environmentObject(appSettings)
-                    }
-                    .overlay {
-                        if shouldShowConnectionStatusView {
-                            ConnectionStatusView(
-                                session: ScrcpySession(sessionModel: connectionManager.currentSession ?? ScrcpySessionModel()),
-                                connectionStatus: connectionManager.connectionStatus,
-                                statusMessage: currentStatusMessage,
-                                onCancel: handleCancelConnection
-                            )
-                            .transition(.opacity.combined(with: .scale))
-                            .animation(.easeInOut(duration: 0.3), value: shouldShowConnectionStatusView)
-                        }
                     }
                     .onAppear {
                         if savedSessions.isEmpty {
