@@ -690,6 +690,7 @@ struct SettingsView: View {
                 NavigationView {
                     settingsListContent
                 }
+                .navigationViewStyle(StackNavigationViewStyle())
             }
         }
         .sheet(isPresented: $showingSafariController) {
@@ -2863,6 +2864,15 @@ struct ShareSheet: UIViewControllerRepresentable {
     
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: applicationActivities)
+        // Defensive iPadOS popover configuration in case UIActivityViewController is presented outside a sheet
+        if let popover = controller.popoverPresentationController, popover.sourceView == nil {
+            if let windowScene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+               let window = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first {
+                popover.sourceView = window
+                popover.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.midY, width: 1, height: 1)
+                popover.permittedArrowDirections = []
+            }
+        }
         return controller
     }
     

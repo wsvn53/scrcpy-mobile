@@ -8,10 +8,13 @@
 #import <TargetConditionals.h>
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
+#import <os/lock.h>
 #import <math.h>
 #import <libavutil/frame.h>
 #import "ScrcpyRuntime.h"
+#import "ScrcpyCoreBridge.h"
 #import "scrcpy-porting.h"
 #import "app/config.h"
 
@@ -38,6 +41,117 @@ static BOOL lastWasLandscape = NO;
 
 // Notification name for remote orientation change
 NSString * const ScrcpyRemoteOrientationChangedNotification = @"ScrcpyRemoteOrientationChangedNotification";
+
+// Latest hardware-decoded video frame retained for instant, overlay-free remote screenshots.
+static os_unfair_lock g_latestFrameLock = OS_UNFAIR_LOCK_INIT;
+static CVPixelBufferRef g_latestPixelBuffer = NULL;
+
+void ScrcpyClearLatestVideoFrame(void) {
+    CVPixelBufferRef oldBuffer = NULL;
+    os_unfair_lock_lock(&g_latestFrameLock);
+    oldBuffer = g_latestPixelBuffer;
+    g_latestPixelBuffer = NULL;
+    os_unfair_lock_unlock(&g_latestFrameLock);
+    if (oldBuffer != NULL) {
+        CVPixelBufferRelease(oldBuffer);
+    }
+}
+
+static void ScrcpyStoreLatestPixelBuffer(CVPixelBufferRef pixelBuffer) {
+    if (pixelBuffer == NULL) {
+        return;
+    }
+    CVPixelBufferRetain(pixelBuffer);
+    CVPixelBufferRef oldBuffer = NULL;
+    os_unfair_lock_lock(&g_latestFrameLock);
+    oldBuffer = g_latestPixelBuffer;
+    g_latestPixelBuffer = pixelBuffer;
+    os_unfair_lock_unlock(&g_latestFrameLock);
+    if (oldBuffer != NULL) {
+        CVPixelBufferRelease(oldBuffer);
+    }
+}
+
+static CIContext *ScrcpySharedScreenshotCIContext(void) {
+    static CIContext *context = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        context = [CIContext contextWithOptions:@{
+            kCIContextUseSoftwareRenderer: @NO
+        }];
+    });
+    return context;
+}
+
+UIImage * _Nullable ScrcpyCaptureLatestADBFrameImage(void) {
+    @autoreleasepool {
+        // Path A: Hardware-decoded CVPixelBuffer (zero network latency, full native resolution, zero iOS overlays)
+        CVPixelBufferRef pixelBuffer = NULL;
+        os_unfair_lock_lock(&g_latestFrameLock);
+        if (g_latestPixelBuffer != NULL) {
+            pixelBuffer = CVPixelBufferRetain(g_latestPixelBuffer);
+        }
+        os_unfair_lock_unlock(&g_latestFrameLock);
+
+        if (pixelBuffer != NULL) {
+            size_t width = CVPixelBufferGetWidth(pixelBuffer);
+            size_t height = CVPixelBufferGetHeight(pixelBuffer);
+            if (width > 0 && height > 0) {
+                CIImage *ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+                CGRect extent = CGRectMake(0, 0, (CGFloat)width, (CGFloat)height);
+                CGImageRef cgImage = [ScrcpySharedScreenshotCIContext() createCGImage:ciImage fromRect:extent];
+                CVPixelBufferRelease(pixelBuffer);
+                if (cgImage != NULL) {
+                    UIImage *image = [UIImage imageWithCGImage:cgImage scale:1.0 orientation:UIImageOrientationUp];
+                    CGImageRelease(cgImage);
+                    return image;
+                }
+            } else {
+                CVPixelBufferRelease(pixelBuffer);
+            }
+        }
+
+        // Path B: Software-decoded AVFrame fallback (when hardware decoding is disabled)
+        uint8_t *rgbaBuffer = NULL;
+        int width = 0;
+        int height = 0;
+        int bytesPerRow = 0;
+        if (!ScrcpyCoreCopyLatestSoftwareFrameRGBA(&rgbaBuffer, &width, &height, &bytesPerRow) ||
+            rgbaBuffer == NULL || width <= 0 || height <= 0) {
+            return nil;
+        }
+
+        size_t totalBytes = (size_t)bytesPerRow * (size_t)height;
+        NSData *pixelData = [NSData dataWithBytesNoCopy:rgbaBuffer length:totalBytes freeWhenDone:YES];
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixelData);
+        if (!provider) {
+            return nil;
+        }
+
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast;
+        CGImageRef cgImage = CGImageCreate((size_t)width,
+                                           (size_t)height,
+                                           8,
+                                           32,
+                                           (size_t)bytesPerRow,
+                                           colorSpace,
+                                           bitmapInfo,
+                                           provider,
+                                           NULL,
+                                           false,
+                                           kCGRenderingIntentDefault);
+        CGColorSpaceRelease(colorSpace);
+        CGDataProviderRelease(provider);
+
+        if (!cgImage) {
+            return nil;
+        }
+        UIImage *image = [UIImage imageWithCGImage:cgImage scale:1.0 orientation:UIImageOrientationUp];
+        CGImageRelease(cgImage);
+        return image;
+    }
+}
 
 // Render recovery statistics
 //
@@ -126,6 +240,7 @@ void ResetScrcpyOrientationTracking(void) {
     lastFrameWidth = 0;
     lastFrameHeight = 0;
     lastWasLandscape = NO;
+    ScrcpyClearLatestVideoFrame();
     NSLog(@"📱 [ScrcpyRuntime] Orientation tracking state reset");
 }
 
@@ -240,6 +355,9 @@ AVSampleBufferDisplayLayer *GetSampleBufferDisplayLayer(void)
 void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer) {
     @autoreleasepool {
         if (pixelBuffer == NULL) { return; }
+
+        // Retain latest frame reference for instant overlay-free remote screenshots
+        ScrcpyStoreLatestPixelBuffer(pixelBuffer);
 
         // Check for orientation change based on frame dimensions
         int frameWidth = (int)CVPixelBufferGetWidth(pixelBuffer);

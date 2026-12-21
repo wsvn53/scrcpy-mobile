@@ -683,6 +683,7 @@ struct SessionCreateView: View {
                 NavigationView {
                     formContent
                 }
+                .navigationViewStyle(StackNavigationViewStyle())
             }
         }
         .sheet(isPresented: $showingQRPairing) {
@@ -693,6 +694,7 @@ struct SessionCreateView: View {
                     }
                 }
             )
+            .adaptiveIPadSheetSizing()
         }
         .sheet(isPresented: $showingTailscaleAuth) {
             NavigationView {
@@ -708,7 +710,9 @@ struct SessionCreateView: View {
                         }
                     }
             }
+            .navigationViewStyle(StackNavigationViewStyle())
             .environmentObject(appSettings)
+            .adaptiveIPadSheetSizing()
         }
         .alert("Validation Error", isPresented: $showingValidationError) {
             Button("OK") { }

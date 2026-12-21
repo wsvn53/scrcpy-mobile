@@ -6,6 +6,8 @@
 	<string>Scrcpy Remote Cam</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scrcpy Remote uses the camera to scan Android wireless debugging pairing QR codes and to stream live video as a remote virtual camera.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Scrcpy Remote saves screenshots captured from your remote device screen to your Photos library.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Scrcpy Remote uses the local network to automatically discover and connect to Android ADB and VNC devices on the same Wi-Fi network.</string>
 	<key>NSBonjourServices</key>
@@ -41,6 +43,15 @@
 	<array>
 		<string>1</string>
 		<string>2</string>
+	</array>
+	<key>UIRequiresFullScreen</key>
+	<false/>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

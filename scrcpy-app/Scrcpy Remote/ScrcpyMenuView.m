@@ -211,19 +211,19 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     CGFloat x = capsuleCenterX - self.frame.size.width / 2.0;
     CGFloat y = capsuleCenterY - self.frame.size.height / 2.0;
 
-    // Ensure position is within screen bounds
-    CGFloat originalX = x, originalY = y;
-    x = MAX(0, MIN(screenWidth - self.frame.size.width, x));
-    y = MAX(0, MIN(screenHeight - self.frame.size.height, y));
-
-    if (originalX != x || originalY != y) {
-        LOG_POSITION(@"Position was clamped from (%.1f, %.1f) to (%.1f, %.1f)", originalX, originalY, x, y);
+    // Ensure position is within safe area bounds (supports iPhone Dynamic Island & iPad Split View / Stage Manager)
+    UIEdgeInsets safeInsets = UIEdgeInsetsZero;
+    if (@available(iOS 11.0, *)) {
+        safeInsets = window.safeAreaInsets;
     }
-
-    LOG_POSITION(@"Final position: (%.1f, %.1f)", x, y);
+    CGRect proposedCapsuleFrame = CGRectMake(x, y, self.frame.size.width, self.frame.size.height);
+    CGRect clampedCapsuleFrame = [ScrcpyIPadLayoutBridge clampedRect:proposedCapsuleFrame
+                                                        withinBounds:screenBounds
+                                                      safeAreaInsets:safeInsets
+                                                              margin:6.0f];
 
     // Update frame
-    self.frame = CGRectMake(x, y, self.frame.size.width, self.frame.size.height);
+    self.frame = clampedCapsuleFrame;
 
     // Check for Dynamic Island overlap and adjust if necessary
     if ([self doesCapsuleOverlapDynamicIsland:window]) {
@@ -324,6 +324,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     // Add subviews to capsule view
     [self.capsuleView addSubview:self.capsuleBackgroundView];
     [self.capsuleView addSubview:self.capsuleHandleIcon];
+    [ScrcpyIPadLayoutBridge installPointerHoverOn:self.capsuleView];
     [self addSubview:self.capsuleView];
 
     // Menu view (expanded state)
@@ -377,6 +378,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     // Actions button
     self.actionsButton = [self createButtonWithIcon:kIconActionsButton actionIdentifier:kButtonTypeActions position:tempButtonFrame];
+    self.actionsButton.accessibilityLabel = NSLocalizedString(@"Actions", nil);
 
     // Remove default button event handlers for Actions button
     [self.actionsButton removeTarget:self action:@selector(buttonTouchDown:) forControlEvents:UIControlEventTouchDown];
@@ -393,17 +395,32 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     [self.menuView addSubview:self.actionsButton];
 
+    // Hardware Keys button (ADB only; single collapsed button that expands secondary keypad)
+    UIImage *hwIcon = [UIImage systemImageNamed:kIconHardwareKeysButton] ?: [UIImage systemImageNamed:@"dpad.fill"];
+    self.hardwareKeysButton = [self createButtonWithImage:hwIcon actionIdentifier:kButtonTypeHardwareKeys position:tempButtonFrame];
+    self.hardwareKeysButton.accessibilityLabel = NSLocalizedString(@"Hardware Keys", nil);
+    [self.menuView addSubview:self.hardwareKeysButton];
+
+    // Screenshot button (ADB & VNC; captures remote frame only without local overlays)
+    UIImage *screenshotIcon = [UIImage systemImageNamed:kIconScreenshotButton] ?: [UIImage systemImageNamed:@"camera.metering.center.weighted"];
+    self.screenshotButton = [self createButtonWithImage:screenshotIcon actionIdentifier:kButtonTypeScreenshot position:tempButtonFrame];
+    self.screenshotButton.accessibilityLabel = NSLocalizedString(@"Screenshot", nil);
+    [self.menuView addSubview:self.screenshotButton];
+
     // Remote Camera button (ADB only)
     self.cameraButton = [self createButtonWithIcon:kIconCameraButton actionIdentifier:kButtonTypeCamera position:tempButtonFrame];
+    self.cameraButton.accessibilityLabel = NSLocalizedString(@"Remote Camera", nil);
     [self.menuView addSubview:self.cameraButton];
     [self updateCameraButtonAppearance:[[RemoteCameraOverlayController shared] isActive]];
 
     // Clipboard Sync button (VNC only)
     self.clipboardSyncButton = [self createButtonWithIcon:kIconClipboardSyncButton actionIdentifier:kButtonTypeClipboardSync position:tempButtonFrame];
+    self.clipboardSyncButton.accessibilityLabel = NSLocalizedString(@"Sync Clipboard", nil);
     [self.menuView addSubview:self.clipboardSyncButton];
 
     // Disconnect button
     self.disconnectButton = [self createButtonWithIcon:kIconDisconnectButton actionIdentifier:kButtonTypeDisconnect position:tempButtonFrame];
+    self.disconnectButton.accessibilityLabel = NSLocalizedString(@"Disconnect", nil);
     [self.menuView addSubview:self.disconnectButton];
 }
 
@@ -456,6 +473,9 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     // Logical action identifier is invariant across icon style and button order changes.
     button.accessibilityIdentifier = actionIdentifier;
+
+    // Enable iPadOS trackpad/mouse pointer hover highlight
+    [ScrcpyIPadLayoutBridge installPointerHoverOn:button];
 
     return button;
 }
@@ -580,6 +600,17 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
 - (void)handleDismissTap:(UITapGestureRecognizer *)gesture {
     if (self.isExpanded) {
+        UIWindow *window = [self activeWindow];
+        CGPoint locationInWindow = [gesture locationInView:window];
+        if (self.hardwareKeyPanelView && !self.hardwareKeyPanelView.hidden && self.hardwareKeyPanelView.superview) {
+            if (CGRectContainsPoint(self.hardwareKeyPanelView.frame, locationInWindow)) {
+                return;
+            }
+            if (!CGRectContainsPoint(self.menuView.frame, locationInWindow)) {
+                [self hideHardwareKeyPanelAnimated:YES];
+                return;
+            }
+        }
         CGPoint location = [gesture locationInView:self.window];
         if (![self.menuView pointInside:[self.menuView convertPoint:location fromView:self] withEvent:nil] &&
             ![self.capsuleView pointInside:[self.capsuleView convertPoint:location fromView:self] withEvent:nil]) {
@@ -645,6 +676,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
 - (void)toggleMenuExpansion {
     if (self.isExpanded) {
+        [self hideHardwareKeyPanelAnimated:YES];
         [UIView animateWithDuration:kAnimationDuration animations:^{
             self.menuView.alpha = 0;
             self.menuView.transform = CGAffineTransformMakeScale(0.5, 0.5);
@@ -663,15 +695,14 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.menuView.alpha = 0;
         self.menuView.transform = CGAffineTransformMakeScale(0.5, 0.5);
 
-        if (!self.maskView) {
-            UIWindow *window = [self activeWindow];
-            if (window) {
-                self.maskView = [[ScrcpyMenuMaskView alloc] initWithFrame:window.bounds];
-                self.maskView.delegate = self;
-            }
+        UIWindow *window = [self activeWindow];
+        if (!self.maskView && window) {
+            self.maskView = [[ScrcpyMenuMaskView alloc] initWithFrame:window.bounds];
+            self.maskView.delegate = self;
+        } else if (self.maskView && window) {
+            self.maskView.frame = window.bounds;
         }
 
-        UIWindow *window = [self activeWindow];
         if (window) {
             [self.maskView showInView:window];
             [window addSubview:self.menuView];
@@ -702,16 +733,21 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     CGFloat totalButtonsWidth = visibleButtonCount * kButtonWidth + (visibleButtonCount - 1) * kButtonSpacing;
     CGFloat menuWidth = totalButtonsWidth + kMenuHorizontalPadding * 2;
 
-    CGFloat maxMenuWidth = 440.0f;
-    CGFloat availableWidth = screenBounds.size.width - (kMenuHorizontalPadding * 2);
+    BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+    CGFloat maxMenuWidth = [ScrcpyIPadLayoutBridge maxMenuWidthForWindowWidth:screenBounds.size.width isPad:isPad];
+    UIEdgeInsets safeInsets = UIEdgeInsetsZero;
+    if (@available(iOS 11.0, *)) {
+        safeInsets = window.safeAreaInsets;
+    }
+    CGFloat availableWidth = screenBounds.size.width - MAX(safeInsets.left, kMenuHorizontalPadding) - MAX(safeInsets.right, kMenuHorizontalPadding);
     menuWidth = MIN(MIN(maxMenuWidth, availableWidth), menuWidth);
 
     CGFloat menuHeight = self.menuView.frame.size.height;
 
     CGRect capsuleFrameInWindow = [self.capsuleView convertRect:self.capsuleView.bounds toView:window];
 
-    CGFloat spaceAbove = capsuleFrameInWindow.origin.y;
-    CGFloat spaceBelow = screenBounds.size.height - (capsuleFrameInWindow.origin.y + capsuleFrameInWindow.size.height);
+    CGFloat spaceAbove = capsuleFrameInWindow.origin.y - safeInsets.top;
+    CGFloat spaceBelow = (screenBounds.size.height - safeInsets.bottom) - (capsuleFrameInWindow.origin.y + capsuleFrameInWindow.size.height);
 
     CGFloat menuY;
     BOOL showAbove = (spaceAbove > spaceBelow) && (spaceAbove >= menuHeight + kMenuVerticalSpacing * 2);
@@ -721,9 +757,6 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     } else {
         menuY = capsuleFrameInWindow.origin.y + capsuleFrameInWindow.size.height + kMenuVerticalSpacing;
     }
-
-    menuY = MAX(kMenuHorizontalPadding,
-                MIN(screenBounds.size.height - menuHeight - kMenuHorizontalPadding, menuY));
 
     CGFloat menuX;
     CGFloat screenCenterX = screenBounds.size.width / 2.0f;
@@ -739,8 +772,13 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         menuX = (screenBounds.size.width - menuWidth) / 2.0f;
     }
 
-    menuX = MAX(kMenuHorizontalPadding,
-                MIN(screenBounds.size.width - menuWidth - kMenuHorizontalPadding, menuX));
+    CGRect clampedMenuRect = [ScrcpyIPadLayoutBridge clampedRect:CGRectMake(menuX, menuY, menuWidth, menuHeight)
+                                                    withinBounds:screenBounds
+                                                  safeAreaInsets:safeInsets
+                                                          margin:kMenuHorizontalPadding];
+    menuX = clampedMenuRect.origin.x;
+    menuY = clampedMenuRect.origin.y;
+    menuWidth = clampedMenuRect.size.width;
 
     CGRect dynamicIslandRect = [self getDynamicIslandRect:window];
     if (dynamicIslandRect.size.height > 0) {
@@ -771,6 +809,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     if (!self.isUpdatingButtonLayout) {
         [self updateButtonLayout];
     }
+
+    [self updateHardwareKeyPanelPositionIfVisible];
 }
 
 #pragma mark - Fade Timer
@@ -844,6 +884,135 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     [self showActionsMenu];
 }
 
+- (void)hardwareKeysButtonTapped:(UIButton *)sender {
+    SDL_StopTextInput(SDL_GetKeyboardFocus());
+    if (self.currentDeviceType != ScrcpyDeviceTypeADB) {
+        [RemoteScreenshotController showToastWithMessage:NSLocalizedString(@"Hardware keys are only supported in ADB mode", nil)
+                                             systemImage:@"info.circle.fill"
+                                                    tint:[UIColor systemOrangeColor]
+                                                      in:[self activeWindow]];
+        return;
+    }
+    [self toggleHardwareKeyPanel];
+}
+
+- (void)toggleHardwareKeyPanel {
+    if (self.hardwareKeyPanelView && !self.hardwareKeyPanelView.hidden && self.hardwareKeyPanelView.superview) {
+        [self hideHardwareKeyPanelAnimated:YES];
+    } else {
+        [self showHardwareKeyPanel];
+    }
+}
+
+- (void)showHardwareKeyPanel {
+    UIWindow *window = [self activeWindow];
+    if (!window) return;
+
+    // Close Actions popup if open to avoid overlap
+    [self hideActionsMenu];
+
+    if (!self.hardwareKeyPanelView) {
+        self.hardwareKeyPanelView = [[HardwareKeyPanelView alloc] initWithFrame:CGRectZero];
+        __weak typeof(self) weakSelf = self;
+        self.hardwareKeyPanelView.onRequestDismiss = ^{
+            [weakSelf hideHardwareKeyPanelAnimated:YES];
+        };
+    }
+
+    CGRect buttonFrameInWindow = [self.menuView convertRect:self.hardwareKeysButton.frame toView:window];
+    [self.hardwareKeyPanelView updatePlacementAnchoredTo:buttonFrameInWindow
+                                                menuRect:self.menuView.frame
+                                                      in:window];
+
+    self.hardwareKeyPanelView.hidden = NO;
+    self.hardwareKeyPanelView.alpha = 0.0;
+    self.hardwareKeyPanelView.transform = CGAffineTransformMakeScale(0.92, 0.92);
+
+    if (self.hardwareKeyPanelView.superview != window) {
+        [window addSubview:self.hardwareKeyPanelView];
+    }
+    [window bringSubviewToFront:self.hardwareKeyPanelView];
+
+    self.hardwareKeysButton.tintColor = [UIColor systemOrangeColor];
+
+    [UIView animateWithDuration:0.24
+                          delay:0
+         usingSpringWithDamping:0.80
+          initialSpringVelocity:0.45
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        self.hardwareKeyPanelView.alpha = 1.0;
+        self.hardwareKeyPanelView.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
+
+- (void)hideHardwareKeyPanelAnimated:(BOOL)animated {
+    self.hardwareKeysButton.tintColor = [UIColor whiteColor];
+    if (!self.hardwareKeyPanelView || self.hardwareKeyPanelView.hidden) {
+        return;
+    }
+
+    HardwareKeyPanelView *panel = self.hardwareKeyPanelView;
+    if (!animated) {
+        panel.alpha = 0.0;
+        panel.hidden = YES;
+        [panel removeFromSuperview];
+        return;
+    }
+
+    [UIView animateWithDuration:0.16 animations:^{
+        panel.alpha = 0.0;
+        panel.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    } completion:^(BOOL finished) {
+        panel.hidden = YES;
+        panel.transform = CGAffineTransformIdentity;
+        [panel removeFromSuperview];
+    }];
+}
+
+- (void)updateHardwareKeyPanelPositionIfVisible {
+    if (!self.hardwareKeyPanelView || self.hardwareKeyPanelView.hidden || !self.hardwareKeyPanelView.superview) {
+        return;
+    }
+    UIWindow *window = [self activeWindow];
+    if (!window) return;
+
+    CGRect buttonFrameInWindow = [self.menuView convertRect:self.hardwareKeysButton.frame toView:window];
+    [self.hardwareKeyPanelView updatePlacementAnchoredTo:buttonFrameInWindow
+                                                menuRect:self.menuView.frame
+                                                      in:window];
+}
+
+- (void)screenshotButtonTapped:(UIButton *)sender {
+    SDL_StopTextInput(SDL_GetKeyboardFocus());
+    if (self.isCapturingScreenshot) {
+        return;
+    }
+    self.isCapturingScreenshot = YES;
+    self.screenshotButton.enabled = NO;
+
+    [UIView animateWithDuration:0.10 animations:^{
+        self.screenshotButton.transform = CGAffineTransformMakeScale(0.86, 0.86);
+        self.screenshotButton.alpha = 0.6;
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.14 animations:^{
+            self.screenshotButton.transform = CGAffineTransformIdentity;
+            self.screenshotButton.alpha = 1.0;
+        }];
+    }];
+
+    __weak typeof(self) weakSelf = self;
+    [[RemoteScreenshotController shared] captureRemoteScreenshotForDeviceType:self.currentDeviceType
+                                                                     inWindow:[self activeWindow]
+                                                                   sourceView:self.screenshotButton
+                                                                   completion:^(BOOL saved) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            weakSelf.isCapturingScreenshot = NO;
+            weakSelf.screenshotButton.enabled = YES;
+        });
+    }];
+}
+
 - (void)cameraButtonTapped:(UIButton *)sender {
     SDL_StopTextInput(SDL_GetKeyboardFocus());
     [[RemoteCameraOverlayController shared] toggleOverlayIn:[self activeWindow]];
@@ -878,6 +1047,10 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 #pragma mark - ScrcpyMenuMaskViewDelegate
 
 - (void)didTapMenuMask {
+    if (self.hardwareKeyPanelView && !self.hardwareKeyPanelView.hidden && self.hardwareKeyPanelView.superview) {
+        [self hideHardwareKeyPanelAnimated:YES];
+        return;
+    }
     if (self.isExpanded) {
         [self toggleMenuExpansion];
     }
@@ -892,6 +1065,13 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     if (CGRectContainsPoint(self.capsuleView.frame, point)) {
         return self.capsuleView;
+    }
+
+    if (self.hardwareKeyPanelView && !self.hardwareKeyPanelView.hidden && self.hardwareKeyPanelView.superview) {
+        CGPoint panelPoint = [self convertPoint:point toView:self.hardwareKeyPanelView];
+        if ([self.hardwareKeyPanelView pointInside:panelPoint withEvent:event]) {
+            return [self.hardwareKeyPanelView hitTest:panelPoint withEvent:event];
+        }
     }
 
     if (self.isExpanded && !self.menuView.hidden && self.menuView.superview) {
@@ -911,6 +1091,13 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (CGRectContainsPoint(self.capsuleView.frame, point)) {
         return YES;
+    }
+
+    if (self.hardwareKeyPanelView && !self.hardwareKeyPanelView.hidden && self.hardwareKeyPanelView.superview) {
+        CGPoint panelPoint = [self convertPoint:point toView:self.hardwareKeyPanelView];
+        if ([self.hardwareKeyPanelView pointInside:panelPoint withEvent:event]) {
+            return YES;
+        }
     }
 
     if (self.isExpanded && !self.menuView.hidden && self.menuView.superview) {
@@ -978,10 +1165,15 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     LOG_POSITION(@"updateLayout called");
 
+    if (self.maskView) {
+        self.maskView.frame = window.bounds;
+    }
+
     [self updatePositionFromRatio];
 
     if (self.isExpanded) {
         [self updateMenuPosition];
+        [self updateHardwareKeyPanelPositionIfVisible];
     }
 }
 
@@ -994,6 +1186,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     if (!self.switchButton.hidden) count++;
     if (!self.keyboardButton.hidden) count++;
     if (!self.actionsButton.hidden) count++;
+    if (!self.hardwareKeysButton.hidden) count++;
+    if (!self.screenshotButton.hidden) count++;
     if (!self.cameraButton.hidden) count++;
     if (!self.clipboardSyncButton.hidden) count++;
     if (!self.disconnectButton.hidden) count++;
@@ -1019,6 +1213,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.switchButton.hidden = NO;
         self.keyboardButton.hidden = NO;
         self.actionsButton.hidden = NO;
+        self.hardwareKeysButton.hidden = NO;
+        self.screenshotButton.hidden = NO;
         self.cameraButton.hidden = NO;
         self.clipboardSyncButton.hidden = YES;
         self.disconnectButton.hidden = NO;
@@ -1034,9 +1230,12 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.switchButton.hidden = YES;
         self.keyboardButton.hidden = NO;
         self.actionsButton.hidden = NO;
+        self.hardwareKeysButton.hidden = YES;
+        self.screenshotButton.hidden = NO;
         self.cameraButton.hidden = YES;
         self.clipboardSyncButton.hidden = NO;
         self.disconnectButton.hidden = NO;
+        [self hideHardwareKeyPanelAnimated:NO];
 
         LOG_POSITION(@"🐆 [ScrcpyMenuView] Scheduling VNC gestures setup with 0.3s delay");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1074,6 +1273,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     if (!self.keyboardButton.hidden) [visibleButtons addObject:self.keyboardButton];
     if (!self.actionsButton.hidden) [visibleButtons addObject:self.actionsButton];
+    if (!self.hardwareKeysButton.hidden) [visibleButtons addObject:self.hardwareKeysButton];
+    if (!self.screenshotButton.hidden) [visibleButtons addObject:self.screenshotButton];
     if (!self.cameraButton.hidden) [visibleButtons addObject:self.cameraButton];
     if (!self.clipboardSyncButton.hidden) [visibleButtons addObject:self.clipboardSyncButton];
     if (!self.disconnectButton.hidden) [visibleButtons addObject:self.disconnectButton];
@@ -1106,8 +1307,16 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     CGFloat spacing = kButtonSpacing;
 
     UIWindow *window = [self activeWindow];
-    CGFloat maxAvailableWidth = window ? (window.bounds.size.width - kMenuHorizontalPadding * 2) : 440.0f;
-    CGFloat maxMenuWidth = MIN(440.0f, maxAvailableWidth);
+    BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+    CGFloat windowWidth = window ? window.bounds.size.width : (isPad ? 768.0f : 430.0f);
+    UIEdgeInsets safeInsets = UIEdgeInsetsZero;
+    if (window) {
+        if (@available(iOS 11.0, *)) {
+            safeInsets = window.safeAreaInsets;
+        }
+    }
+    CGFloat maxAvailableWidth = windowWidth - MAX(safeInsets.left, kMenuHorizontalPadding) - MAX(safeInsets.right, kMenuHorizontalPadding);
+    CGFloat maxMenuWidth = MIN([ScrcpyIPadLayoutBridge maxMenuWidthForWindowWidth:windowWidth isPad:isPad], maxAvailableWidth);
     CGFloat totalButtonsWidth = visibleButtons.count * buttonWidth + (visibleButtons.count - 1) * spacing;
     CGFloat idealMenuWidth = totalButtonsWidth + kMenuHorizontalPadding * 2;
     if (idealMenuWidth > maxMenuWidth && visibleButtons.count > 0) {
@@ -1276,6 +1485,10 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         [self keyboardButtonTapped:nil];
     } else if ([buttonType isEqualToString:kButtonTypeClipboardSync] || [buttonType isEqualToString:kIconClipboardSyncButton]) {
         [[NSNotificationCenter defaultCenter] postNotificationName:kNotificationVNCSyncClipboardRequest object:nil];
+    } else if ([buttonType isEqualToString:kButtonTypeHardwareKeys] || [buttonType isEqualToString:kIconHardwareKeysButton]) {
+        [self hardwareKeysButtonTapped:nil];
+    } else if ([buttonType isEqualToString:kButtonTypeScreenshot] || [buttonType isEqualToString:kIconScreenshotButton]) {
+        [self screenshotButtonTapped:nil];
     } else if ([buttonType isEqualToString:kButtonTypeCamera] || [buttonType isEqualToString:kIconCameraButton]) {
         [self cameraButtonTapped:nil];
     } else if ([buttonType isEqualToString:kButtonTypeDisconnect] || [buttonType isEqualToString:kIconDisconnectButton]) {

@@ -1132,11 +1132,13 @@ struct ActionsView: View {
     // State for "any device" action device selection
     @State private var deviceSelectorData: DeviceSelectorData? = nil
 
-    private var gridColumns: [GridItem] {
-        if horizontalSizeClass == .regular {
-            return [GridItem(.adaptive(minimum: 340, maximum: 520), spacing: 16, alignment: .top)]
-        }
-        return [GridItem(.flexible(), spacing: ScrcpyDesign.gridSpacing, alignment: .top)]
+    private func gridColumns(for width: CGFloat) -> [GridItem] {
+        let count = IPadLayoutMetrics.sessionGridColumnCount(
+            containerWidth: width,
+            isRegularWidth: horizontalSizeClass == .regular
+        )
+        let spacing: CGFloat = horizontalSizeClass == .regular ? 16 : ScrcpyDesign.gridSpacing
+        return Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: count)
     }
 
     var body: some View {
@@ -1190,48 +1192,57 @@ struct ActionsView: View {
                 .padding(32)
                 .frame(maxWidth: 420)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: ScrcpyDesign.gridSpacing) {
-                        ForEach(actionManager.actions) { action in
-                            ActionRowView(action: action, onExecute: {
-                                ScrcpyHaptics.mediumImpact()
-                                executeAction(action)
-                            })
-                            .id("\(action.id)-\(action.deviceId?.uuidString ?? "none")-\(action.name)")
-                            .contextMenu {
-                                Button(action: {
+                GeometryReader { geometry in
+                    let isRegular = horizontalSizeClass == .regular
+                    let hPadding = IPadLayoutMetrics.pageHorizontalPadding(isRegularWidth: isRegular)
+                    let effectiveWidth = min(geometry.size.width, IPadLayoutMetrics.maxGridContainerWidth) - hPadding * 2
+                    let columns = gridColumns(for: max(320, effectiveWidth))
+
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: isRegular ? 16 : ScrcpyDesign.gridSpacing) {
+                            ForEach(actionManager.actions) { action in
+                                ActionRowView(action: action, onExecute: {
+                                    ScrcpyHaptics.mediumImpact()
                                     executeAction(action)
-                                }) {
-                                    Label("Execute Action", systemImage: "play.fill")
-                                }
-                                Button(action: {
-                                    editingAction = action
-                                }) {
-                                    Label("Edit Action", systemImage: "pencil")
-                                }
-                                Button(action: {
-                                    actionManager.duplicateAction(action)
-                                }) {
-                                    Label("Duplicate Action", systemImage: "plus.square.on.square")
-                                }
-                                Button(action: {
-                                    copyURLScheme(for: action)
-                                }) {
-                                    Label("Copy URL Scheme", systemImage: "link")
-                                }
-                                Divider()
-                                Button(role: .destructive, action: {
-                                    actionToDelete = action
-                                    showingDeleteAlert = true
-                                }) {
-                                    Label("Delete Action", systemImage: "trash")
+                                })
+                                .id("\(action.id)-\(action.deviceId?.uuidString ?? "none")-\(action.name)")
+                                .contextMenu {
+                                    Button(action: {
+                                        executeAction(action)
+                                    }) {
+                                        Label("Execute Action", systemImage: "play.fill")
+                                    }
+                                    Button(action: {
+                                        editingAction = action
+                                    }) {
+                                        Label("Edit Action", systemImage: "pencil")
+                                    }
+                                    Button(action: {
+                                        actionManager.duplicateAction(action)
+                                    }) {
+                                        Label("Duplicate Action", systemImage: "plus.square.on.square")
+                                    }
+                                    Button(action: {
+                                        copyURLScheme(for: action)
+                                    }) {
+                                        Label("Copy URL Scheme", systemImage: "link")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive, action: {
+                                        actionToDelete = action
+                                        showingDeleteAlert = true
+                                    }) {
+                                        Label("Delete Action", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
+                        .padding(.horizontal, hPadding)
+                        .padding(.top, isRegular ? 12 : 8)
+                        .padding(.bottom, 28)
+                        .frame(maxWidth: IPadLayoutMetrics.maxGridContainerWidth)
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(.horizontal, ScrcpyDesign.pageHorizontalPadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
                 }
             }
         }
@@ -1240,11 +1251,13 @@ struct ActionsView: View {
             NewActionView { action in
                 actionManager.saveAction(action)
             }
+            .adaptiveIPadSheetSizing()
         }
         .sheet(item: $editingAction) { action in
             EditActionView(action: action) { updatedAction in
                 actionManager.saveAction(updatedAction)
             }
+            .adaptiveIPadSheetSizing()
         }
         .alert("Delete Action", isPresented: $showingDeleteAlert) {
             Button("Delete", role: .destructive) {
@@ -1297,6 +1310,7 @@ struct ActionsView: View {
                     deviceSelectorData = nil
                 }
             )
+            .adaptiveIPadSheetSizing()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ShowActionConfirmation"))) { notification in
             if let action = notification.object as? ScrcpyAction {
@@ -1590,6 +1604,7 @@ struct ActionRowView: View {
         .padding(14)
         .elevatedCardSurface(cornerRadius: 20, accentColor: accentColor)
         .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .adaptivePointerHover(.highlight)
         .onTapGesture {
             onExecute()
         }
@@ -1732,6 +1747,7 @@ struct DeviceSelectorSheet: View {
                 }
             )
         }
+        .navigationViewStyle(StackNavigationViewStyle())
     }
 }
 

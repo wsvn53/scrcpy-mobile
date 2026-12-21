@@ -129,12 +129,14 @@ struct NewActionView: View {
                 }
             )
         }
+        .navigationViewStyle(StackNavigationViewStyle())
         .sheet(isPresented: $showingKeySelector) {
             KeySelectorView(defaultCategory: lastSelectedKeyCategory) { keyCode in
                 let keyAction = ADBKeyAction(keyCode: keyCode.rawValue, keyName: keyCode.displayName)
                 adbInputKeysConfig.keys.append(keyAction)
                 lastSelectedKeyCategory = keyCode.category
             }
+            .adaptiveIPadSheetSizing()
         }
         .sheet(isPresented: $showingVNCKeySelector) {
             VNCKeySelectorView(defaultCategory: lastSelectedPCKeyCategory) { keyCode, modifiers in
@@ -142,6 +144,7 @@ struct NewActionView: View {
                 vncInputKeysConfig.keys.append(keyAction)
                 lastSelectedPCKeyCategory = keyCode.category
             }
+            .adaptiveIPadSheetSizing()
         }
     }
 
@@ -478,12 +481,14 @@ struct EditActionView: View {
                 }
             )
         }
+        .navigationViewStyle(StackNavigationViewStyle())
         .sheet(isPresented: $showingKeySelector) {
             KeySelectorView(defaultCategory: lastSelectedKeyCategory) { keyCode in
                 let keyAction = ADBKeyAction(keyCode: keyCode.rawValue, keyName: keyCode.displayName)
                 adbInputKeysConfig.keys.append(keyAction)
                 lastSelectedKeyCategory = keyCode.category
             }
+            .adaptiveIPadSheetSizing()
         }
         .sheet(isPresented: $showingVNCKeySelector) {
             VNCKeySelectorView(defaultCategory: lastSelectedPCKeyCategory) { keyCode, modifiers in
@@ -491,6 +496,7 @@ struct EditActionView: View {
                 vncInputKeysConfig.keys.append(keyAction)
                 lastSelectedPCKeyCategory = keyCode.category
             }
+            .adaptiveIPadSheetSizing()
         }
         .onAppear {
             loadSavedSessions()

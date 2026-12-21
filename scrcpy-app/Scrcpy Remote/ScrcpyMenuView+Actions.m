@@ -31,6 +31,9 @@
 - (void)showActionsMenu {
     NSLog(@"🔥 [ScrcpyMenuView] Showing Actions popup menu");
 
+    // Collapse hardware keys panel if expanded to prevent overlapping popovers
+    [self hideHardwareKeyPanelAnimated:YES];
+
     // If popup is already showing, hide it
     if (self.actionsPopupView) {
         [self hideActionsMenu];

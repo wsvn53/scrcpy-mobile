@@ -296,6 +296,7 @@ struct MainContentView: View {
                     .sheet(isPresented: $isSettingsPresented) {
                         SettingsView()
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isQRPairingPresented, onDismiss: {
                         reloadSessions()
@@ -312,6 +313,7 @@ struct MainContentView: View {
                                 reloadSessions()
                             }
                         )
+                        .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isNearbyDevicesPresented, onDismiss: {
                         reloadSessions()
@@ -325,6 +327,7 @@ struct MainContentView: View {
                                 openQRPairing(mode: mode, host: host, port: port)
                             }
                         )
+                        .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isSessionCreatePresented, onDismiss: {
                         editingSession = nil
@@ -332,11 +335,13 @@ struct MainContentView: View {
                     }) {
                         SessionCreateView()
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isNewActionPresented) {
                         NewActionView { action in
                             ActionManager.shared.saveAction(action)
                         }
+                        .adaptiveIPadSheetSizing()
                     }
                     .sheet(item: $editingSession, onDismiss: {
                         editingSession = nil
@@ -344,6 +349,7 @@ struct MainContentView: View {
                     }) { item in
                         SessionCreateView(sessionModel: item.sessionModel)
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .startSchemeConnection)) { notification in
                         guard let session = notification.userInfo?["session"] as? ScrcpySessionModel else {
@@ -467,6 +473,7 @@ struct MainContentView: View {
                     .sheet(isPresented: $isSettingsPresented) {
                         SettingsView()
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isQRPairingPresented, onDismiss: {
                         reloadSessions()
@@ -483,6 +490,7 @@ struct MainContentView: View {
                                 reloadSessions()
                             }
                         )
+                        .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isNearbyDevicesPresented, onDismiss: {
                         reloadSessions()
@@ -496,6 +504,7 @@ struct MainContentView: View {
                                 openQRPairing(mode: mode, host: host, port: port)
                             }
                         )
+                        .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isSessionCreatePresented, onDismiss: {
                         editingSession = nil
@@ -503,11 +512,13 @@ struct MainContentView: View {
                     }) {
                         SessionCreateView()
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isNewActionPresented) {
                         NewActionView { action in
                             ActionManager.shared.saveAction(action)
                         }
+                        .adaptiveIPadSheetSizing()
                     }
                     .sheet(item: $editingSession, onDismiss: {
                         editingSession = nil
@@ -515,6 +526,7 @@ struct MainContentView: View {
                     }) { item in
                         SessionCreateView(sessionModel: item.sessionModel)
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
                     }
                     .onAppear {
                         if savedSessions.isEmpty {

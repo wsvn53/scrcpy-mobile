@@ -143,9 +143,32 @@ static char orientationLockEnabledKey;
         [self.menuView updateLayout];
     }
 
+    // Keep Remote Camera PiP clamped within safe area across iPad Split View / Stage Manager / rotation
+    [[RemoteCameraOverlayController shared] handleWindowLayoutChanged];
+
     // Stage Manager fix: Notify SDL of window size changes
     // This is critical for correct touch coordinate mapping in floating windows
     [self notifySDLWindowSizeChangeIfNeeded];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+{
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
+        [self updateDisplayLayerFrame];
+        if (self.menuView) {
+            [self.menuView updateLayout];
+        }
+        [[RemoteCameraOverlayController shared] handleWindowLayoutChanged];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
+        [self notifySDLWindowSizeChangeForced:YES];
+        [self updateDisplayLayerFrame];
+        if (self.menuView) {
+            [self.menuView updateLayout];
+        }
+        [[RemoteCameraOverlayController shared] handleWindowLayoutChanged];
+    }];
 }
 
 #pragma mark - Stage Manager Window Size Fix
@@ -744,6 +767,8 @@ static char orientationLockEnabledKey;
 - (void)didTapDisconnectButton {
     // Ensure remote camera stream and overlay are cleanly torn down on disconnect
     [[RemoteCameraOverlayController shared] stopAndDismiss];
+    // Clear cached video frame so a future session never captures a stale frame
+    ScrcpyClearLatestVideoFrame();
     // Post notification to disconnect
     [[NSNotificationCenter defaultCenter] postNotificationName:ScrcpyRequestDisconnectNotification object:nil];
 }

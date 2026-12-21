@@ -204,6 +204,12 @@ static SDL_Renderer* g_savedRenderer = NULL;
 static SDL_Texture* g_savedTexture = NULL;
 static SDL_Window* g_savedWindow = NULL;
 
+// Latest active VNC framebuffer snapshot state (protected by unfair lock for thread-safe screenshots)
+static os_unfair_lock g_vncSnapshotLock = OS_UNFAIR_LOCK_INIT;
+static rfbClient *g_activeSnapshotClient = NULL;
+static int g_snapshotWidth = 0;
+static int g_snapshotHeight = 0;
+
 // 纹理尺寸
 static int g_textureWidth = 0;
 static int g_textureHeight = 0;
@@ -326,6 +332,12 @@ rfbBool VNCRuntimeMallocFrameBuffer(rfbClient* client, ScrcpyVNCClient *vncClien
     rfbClientSetClientData(client, SDL_Init, sdl);
     client->width = sdl->pitch / (depth / 8);
     client->frameBuffer = sdl->pixels;
+
+    os_unfair_lock_lock(&g_vncSnapshotLock);
+    g_activeSnapshotClient = client;
+    g_snapshotWidth = width;
+    g_snapshotHeight = height;
+    os_unfair_lock_unlock(&g_vncSnapshotLock);
 
     // 设置像素格式
     // SDL3: surface->format is now an SDL_PixelFormat enum, not a pointer to
@@ -806,6 +818,14 @@ void VNCRuntimeSetupGetCredentialCallback(rfbClient* client, NSString* user, NSS
 }
 
 void VNCRuntimeCleanupCallbacks(rfbClient* client) {
+    os_unfair_lock_lock(&g_vncSnapshotLock);
+    if (g_activeSnapshotClient == client || client == NULL) {
+        g_activeSnapshotClient = NULL;
+        g_snapshotWidth = 0;
+        g_snapshotHeight = 0;
+    }
+    os_unfair_lock_unlock(&g_vncSnapshotLock);
+
     GetSet_GetCredentialBlockIMP(client, nil);
     GetSet_GotFrameBufferUpdateBlockIMP(client, nil);
     GetSet_FinishedFrameBufferUpdateBlockIMP(client, nil);
@@ -1395,5 +1415,123 @@ void VNCRuntimeCheckForContinuousUpdatesMessage(rfbClient* client) {
                 NSLog(@"🔍 [VNCRuntime] Server may not support continuous updates, using traditional mode");
             }
         });
+    }
+}
+
+UIImage * _Nullable VNCRuntimeCaptureLatestFrameImage(void) {
+    @autoreleasepool {
+        int width = 0;
+        int height = 0;
+        int srcPitch = 0;
+        SDL_PixelFormat format = SDL_PIXELFORMAT_UNKNOWN;
+        void *copiedPixels = NULL;
+        size_t copiedSize = 0;
+
+        os_unfair_lock_lock(&g_vncSnapshotLock);
+        rfbClient *client = g_activeSnapshotClient;
+        if (client != NULL) {
+            SDL_Surface *surface = (SDL_Surface *)rfbClientGetClientData(client, SDL_Init);
+            if (surface != NULL && surface->pixels != NULL && surface->w > 0 && surface->h > 0 && surface->pitch > 0) {
+                width = surface->w;
+                height = surface->h;
+                srcPitch = surface->pitch;
+                format = surface->format;
+                copiedSize = (size_t)srcPitch * (size_t)height;
+                copiedPixels = malloc(copiedSize);
+                if (copiedPixels != NULL) {
+                    memcpy(copiedPixels, surface->pixels, copiedSize);
+                }
+            }
+        }
+        os_unfair_lock_unlock(&g_vncSnapshotLock);
+
+        if (copiedPixels == NULL || width <= 0 || height <= 0) {
+            if (copiedPixels) free(copiedPixels);
+            return nil;
+        }
+
+        // Convert into an opaque RGBA8888 bitmap so screenshots never suffer from alpha=0 transparency.
+        size_t dstBytesPerRow = (size_t)width * 4;
+        size_t dstSize = dstBytesPerRow * (size_t)height;
+        uint8_t *rgbaBuffer = (uint8_t *)malloc(dstSize);
+        if (!rgbaBuffer) {
+            free(copiedPixels);
+            return nil;
+        }
+
+        if (format == SDL_PIXELFORMAT_ARGB8888) {
+            // Little-endian ARGB8888 in memory is B, G, R, A.
+            for (int y = 0; y < height; y++) {
+                const uint8_t *srcRow = (const uint8_t *)copiedPixels + (size_t)y * (size_t)srcPitch;
+                uint8_t *dstRow = rgbaBuffer + (size_t)y * dstBytesPerRow;
+                for (int x = 0; x < width; x++) {
+                    dstRow[x * 4 + 0] = srcRow[x * 4 + 2]; // R
+                    dstRow[x * 4 + 1] = srcRow[x * 4 + 1]; // G
+                    dstRow[x * 4 + 2] = srcRow[x * 4 + 0]; // B
+                    dstRow[x * 4 + 3] = 255;               // Opaque A
+                }
+            }
+        } else if (format == SDL_PIXELFORMAT_RGB24) {
+            for (int y = 0; y < height; y++) {
+                const uint8_t *srcRow = (const uint8_t *)copiedPixels + (size_t)y * (size_t)srcPitch;
+                uint8_t *dstRow = rgbaBuffer + (size_t)y * dstBytesPerRow;
+                for (int x = 0; x < width; x++) {
+                    dstRow[x * 4 + 0] = srcRow[x * 3 + 0];
+                    dstRow[x * 4 + 1] = srcRow[x * 3 + 1];
+                    dstRow[x * 4 + 2] = srcRow[x * 3 + 2];
+                    dstRow[x * 4 + 3] = 255;
+                }
+            }
+        } else if (format == SDL_PIXELFORMAT_RGB565) {
+            for (int y = 0; y < height; y++) {
+                const uint16_t *srcRow = (const uint16_t *)((const uint8_t *)copiedPixels + (size_t)y * (size_t)srcPitch);
+                uint8_t *dstRow = rgbaBuffer + (size_t)y * dstBytesPerRow;
+                for (int x = 0; x < width; x++) {
+                    uint16_t p = srcRow[x];
+                    uint8_t r = (uint8_t)(((p >> 11) & 0x1F) * 255 / 31);
+                    uint8_t g = (uint8_t)(((p >> 5) & 0x3F) * 255 / 63);
+                    uint8_t b = (uint8_t)((p & 0x1F) * 255 / 31);
+                    dstRow[x * 4 + 0] = r;
+                    dstRow[x * 4 + 1] = g;
+                    dstRow[x * 4 + 2] = b;
+                    dstRow[x * 4 + 3] = 255;
+                }
+            }
+        } else {
+            free(rgbaBuffer);
+            free(copiedPixels);
+            return nil;
+        }
+
+        free(copiedPixels);
+
+        NSData *pixelData = [NSData dataWithBytesNoCopy:rgbaBuffer length:dstSize freeWhenDone:YES];
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixelData);
+        if (!provider) {
+            return nil;
+        }
+
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast;
+        CGImageRef cgImage = CGImageCreate((size_t)width,
+                                           (size_t)height,
+                                           8,
+                                           32,
+                                           dstBytesPerRow,
+                                           colorSpace,
+                                           bitmapInfo,
+                                           provider,
+                                           NULL,
+                                           false,
+                                           kCGRenderingIntentDefault);
+        CGColorSpaceRelease(colorSpace);
+        CGDataProviderRelease(provider);
+
+        if (!cgImage) {
+            return nil;
+        }
+        UIImage *image = [UIImage imageWithCGImage:cgImage scale:1.0 orientation:UIImageOrientationUp];
+        CGImageRelease(cgImage);
+        return image;
     }
 }

@@ -50,6 +50,7 @@ struct ADBQRPairingView: View {
     var onPairingCompleted: ((ScrcpySessionModel?) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var discoveryService = ADBDiscoveryService.shared
     @StateObject private var qrListener = ADBQRPairingListener()
 
@@ -75,6 +76,7 @@ struct ADBQRPairingView: View {
                 VStack(spacing: 0) {
                     // Segmented mode switcher (QR Code default / Pairing Code fallback)
                     modeSegmentedHeader
+                        .frame(maxWidth: horizontalSizeClass == .regular ? IPadLayoutMetrics.maxCardContainerWidth : .infinity)
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 10)
@@ -170,31 +172,42 @@ struct ADBQRPairingView: View {
     // MARK: - Mode 1: QR Code Display Scene (Android Scans iPhone)
 
     private var qrDisplayScene: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                // Local network permission or browser error banner (if applicable)
-                if case .localNetworkDenied = qrListener.status {
-                    localNetworkDeniedCard
-                } else if case .networkError(let message) = qrListener.status {
-                    networkErrorCard(message: message)
+        GeometryReader { geometry in
+            let isRegular = horizontalSizeClass == .regular
+            let qrDimension = IPadLayoutMetrics.qrCanvasDimension(
+                availableWidth: geometry.size.width,
+                availableHeight: geometry.size.height,
+                isRegularWidth: isRegular
+            )
+
+            ScrollView {
+                VStack(spacing: 16) {
+                    // Local network permission or browser error banner (if applicable)
+                    if case .localNetworkDenied = qrListener.status {
+                        localNetworkDeniedCard
+                    } else if case .networkError(let message) = qrListener.status {
+                        networkErrorCard(message: message)
+                    }
+
+                    // Forced pure-white, high-contrast QR Code Card (even in Dark Mode)
+                    qrCodeCard(dimension: qrDimension)
+
+                    // Real-time status capsule
+                    qrStatusCapsule
+
+                    // Clear 3-step guidance for Android 11+ wireless debugging
+                    qrGuidanceCard
                 }
-
-                // Forced pure-white, high-contrast QR Code Card (even in Dark Mode)
-                qrCodeCard
-
-                // Real-time status capsule
-                qrStatusCapsule
-
-                // Clear 3-step guidance for Android 11+ wireless debugging
-                qrGuidanceCard
+                .frame(maxWidth: isRegular ? IPadLayoutMetrics.maxCardContainerWidth : .infinity)
+                .padding(.horizontal, isRegular ? 24 : 16)
+                .padding(.top, 4)
+                .padding(.bottom, 28)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-            .padding(.bottom, 28)
         }
     }
 
-    private var qrCodeCard: some View {
+    private func qrCodeCard(dimension: CGFloat) -> some View {
         VStack(spacing: 14) {
             // Forced pure-white canvas with generous quiet zone and sharp pixel rendering
             ZStack {
@@ -218,7 +231,7 @@ struct ADBQRPairingView: View {
                         .tint(.black)
                 }
             }
-            .frame(width: 268, height: 268)
+            .frame(width: dimension, height: dimension)
             .environment(\.colorScheme, .light)
 
             // Service identifier badge + Refresh QR Code button

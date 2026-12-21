@@ -58,11 +58,11 @@
     }];
     [actionSheet addAction:cancelAction];
 
-    // For iPad: configure popover presentation
+    // For iPad: configure popover presentation safely
     if (actionSheet.popoverPresentationController) {
-        UIWindow *window = [self activeWindow];
-        actionSheet.popoverPresentationController.sourceView = window;
-        actionSheet.popoverPresentationController.sourceRect = CGRectMake(window.bounds.size.width / 2, window.bounds.size.height / 2, 0, 0);
+        UIView *anchorView = [self activeWindow] ?: topVC.view;
+        actionSheet.popoverPresentationController.sourceView = anchorView;
+        actionSheet.popoverPresentationController.sourceRect = CGRectMake(anchorView.bounds.size.width / 2, anchorView.bounds.size.height / 2, 1, 1);
         actionSheet.popoverPresentationController.permittedArrowDirections = 0;
     }
 

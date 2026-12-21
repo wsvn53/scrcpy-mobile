@@ -19,6 +19,8 @@ NS_ASSUME_NONNULL_BEGIN
 #define kMinZoomScale   1.0
 #define kMaxZoomScale   4.0
 
+@class HardwareKeyPanelView;
+
 @interface ScrcpyMenuView ()
 
 // UI Elements
@@ -31,9 +33,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) UIButton *switchButton;
 @property (nonatomic, strong) UIButton *keyboardButton;
 @property (nonatomic, strong) UIButton *actionsButton;
+@property (nonatomic, strong) UIButton *hardwareKeysButton;
+@property (nonatomic, strong) UIButton *screenshotButton;
 @property (nonatomic, strong) UIButton *cameraButton;
 @property (nonatomic, strong) UIButton *clipboardSyncButton;
 @property (nonatomic, strong) UIButton *disconnectButton;
+@property (nonatomic, strong, nullable) HardwareKeyPanelView *hardwareKeyPanelView;
+@property (nonatomic, assign) BOOL isCapturingScreenshot;
 
 // State
 @property (nonatomic, assign) BOOL isExpanded;
@@ -101,6 +107,7 @@ typedef NS_ENUM(NSInteger, ScrcpyFileTransferState) {
 - (void)updateMenuPosition;
 - (void)updateButtonLayout;
 - (void)toggleMenuExpansion;
+- (void)hideHardwareKeyPanelAnimated:(BOOL)animated;
 
 // Fit Device Window Size
 - (void)showFitDeviceWindowConfirmation;

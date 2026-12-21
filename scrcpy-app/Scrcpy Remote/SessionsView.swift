@@ -174,11 +174,13 @@ struct SessionsView: View {
         return filters
     }
 
-    private var gridColumns: [GridItem] {
-        if horizontalSizeClass == .regular {
-            return [GridItem(.adaptive(minimum: 340, maximum: 520), spacing: 16, alignment: .top)]
-        }
-        return [GridItem(.flexible(), spacing: ScrcpyDesign.gridSpacing, alignment: .top)]
+    private func gridColumns(for width: CGFloat) -> [GridItem] {
+        let count = IPadLayoutMetrics.sessionGridColumnCount(
+            containerWidth: width,
+            isRegularWidth: horizontalSizeClass == .regular
+        )
+        let spacing: CGFloat = horizontalSizeClass == .regular ? 16 : ScrcpyDesign.gridSpacing
+        return Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: count)
     }
 
     var body: some View {
@@ -239,74 +241,83 @@ struct SessionsView: View {
     }
 
     private var sessionsScrollContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if shouldShowDiscoveryBanner {
-                    discoveryStatusBanner
-                }
+        GeometryReader { geometry in
+            let isRegular = horizontalSizeClass == .regular
+            let hPadding = IPadLayoutMetrics.pageHorizontalPadding(isRegularWidth: isRegular)
+            let effectiveWidth = min(geometry.size.width, IPadLayoutMetrics.maxGridContainerWidth) - hPadding * 2
+            let columns = gridColumns(for: max(320, effectiveWidth))
 
-                if availableFilters.count > 2 {
-                    filterStrip
-                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: isRegular ? 16 : 14) {
+                    if shouldShowDiscoveryBanner {
+                        discoveryStatusBanner
+                    }
 
-                if filteredSessions.isEmpty {
-                    filteredEmptyView
-                } else {
-                    LazyVGrid(columns: gridColumns, spacing: ScrcpyDesign.gridSpacing) {
-                        ForEach(filteredSessions) { session in
-                            SessionHomeCardView(
-                                session: session,
-                                latencyMs: latencyResults[session.id],
-                                hasLatencyError: latencyErrors[session.id] != nil,
-                                isTestingLatency: testingLatencySessionId == session.id,
-                                isProbingIdentity: probingIdentitySessionIds.contains(session.id),
-                                identityFeedback: identityFeedbacks[session.id],
-                                onConnect: {
-                                    onConnectSession?(session)
-                                },
-                                onTapLatency: {
-                                    guard testingLatencySessionId == nil else { return }
-                                    ScrcpyHaptics.lightImpact()
-                                    testLatency(for: session)
-                                },
-                                onEdit: {
-                                    ScrcpyHaptics.lightImpact()
-                                    onEditSession?(session)
-                                },
-                                onRefreshIdentity: {
-                                    ScrcpyHaptics.lightImpact()
-                                    refreshDeviceIdentity(for: session)
-                                },
-                                onDismissFeedback: {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        identityFeedbacks.removeValue(forKey: session.id)
+                    if availableFilters.count > 2 {
+                        filterStrip
+                    }
+
+                    if filteredSessions.isEmpty {
+                        filteredEmptyView
+                    } else {
+                        LazyVGrid(columns: columns, spacing: isRegular ? 16 : ScrcpyDesign.gridSpacing) {
+                            ForEach(filteredSessions) { session in
+                                SessionHomeCardView(
+                                    session: session,
+                                    latencyMs: latencyResults[session.id],
+                                    hasLatencyError: latencyErrors[session.id] != nil,
+                                    isTestingLatency: testingLatencySessionId == session.id,
+                                    isProbingIdentity: probingIdentitySessionIds.contains(session.id),
+                                    identityFeedback: identityFeedbacks[session.id],
+                                    onConnect: {
+                                        onConnectSession?(session)
+                                    },
+                                    onTapLatency: {
+                                        guard testingLatencySessionId == nil else { return }
+                                        ScrcpyHaptics.lightImpact()
+                                        testLatency(for: session)
+                                    },
+                                    onEdit: {
+                                        ScrcpyHaptics.lightImpact()
+                                        onEditSession?(session)
+                                    },
+                                    onRefreshIdentity: {
+                                        ScrcpyHaptics.lightImpact()
+                                        refreshDeviceIdentity(for: session)
+                                    },
+                                    onDismissFeedback: {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            identityFeedbacks.removeValue(forKey: session.id)
+                                        }
+                                    },
+                                    onCopyAddress: {
+                                        copyAddress(for: session)
+                                    },
+                                    onDuplicate: {
+                                        ScrcpyHaptics.lightImpact()
+                                        onDuplicateSession?(createDuplicateSession(from: session))
+                                    },
+                                    onCopyURLScheme: {
+                                        copyURLScheme(for: session)
+                                    },
+                                    onDelete: {
+                                        sessionToDelete = session
+                                        showingDeleteAlert = true
                                     }
-                                },
-                                onCopyAddress: {
-                                    copyAddress(for: session)
-                                },
-                                onDuplicate: {
-                                    ScrcpyHaptics.lightImpact()
-                                    onDuplicateSession?(createDuplicateSession(from: session))
-                                },
-                                onCopyURLScheme: {
-                                    copyURLScheme(for: session)
-                                },
-                                onDelete: {
-                                    sessionToDelete = session
-                                    showingDeleteAlert = true
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, hPadding)
+                .padding(.top, isRegular ? 12 : 8)
+                .padding(.bottom, 28)
+                .frame(maxWidth: IPadLayoutMetrics.maxGridContainerWidth)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, ScrcpyDesign.pageHorizontalPadding)
-            .padding(.top, 8)
-            .padding(.bottom, 28)
-        }
-        .refreshable {
-            await performManualRefresh()
+            .refreshable {
+                await performManualRefresh()
+            }
         }
     }
 
@@ -339,6 +350,7 @@ struct SessionsView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .adaptivePointerHover(.highlight)
                     }
                 }
                 .padding(.vertical, 2)
@@ -1087,6 +1099,7 @@ private struct SessionHomeCardView: View {
             accentColor: brand.accentColor
         )
         .contentShape(RoundedRectangle(cornerRadius: ScrcpyDesign.cardCornerRadius, style: .continuous))
+        .adaptivePointerHover(.highlight)
         .contextMenu {
             Button(action: onConnect) {
                 Label("Connect Session", systemImage: "play.fill")

@@ -244,6 +244,7 @@ struct NearbyADBDevicesSheet: View {
                     .padding(.vertical, 5)
             }
             .adaptiveProminentCapsuleButton(tint: brand.accentColor)
+            .adaptivePointerHover(.highlight)
         }
         .padding(.vertical, 2)
     }

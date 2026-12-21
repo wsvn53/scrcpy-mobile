@@ -15,6 +15,7 @@
 #import "ScrcpyCommon.h"
 #import "ScrcpyConstants.h"
 #import "ScrcpyRuntime.h"
+#import "ScrcpyCoreBridge.h"
 #import "ADBMediaDetector.h"
 #import "ScrcpyMenuView.h"
 #import "ScrcpyADBClient.h"

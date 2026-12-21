@@ -281,6 +281,7 @@ struct ConnectionStatusView: View {
     
     @ObservedObject private var connectionManager = SessionConnectionManager.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     
     @State private var animationPhase: Int = 0
     @State private var pulseScale: CGFloat = 1.0
@@ -329,7 +330,8 @@ struct ConnectionStatusView: View {
                 
                 Spacer()
             }
-            .padding(.horizontal, 28)
+            .frame(maxWidth: horizontalSizeClass == .regular ? IPadLayoutMetrics.maxCardContainerWidth : .infinity)
+            .padding(.horizontal, horizontalSizeClass == .regular ? 40 : 28)
             .padding(.vertical, 48)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -731,6 +733,7 @@ struct ConnectionStatusView: View {
             )
         }
         .buttonStyle(.plain)
+        .adaptivePointerHover(.highlight)
     }
     
     // MARK: - Computed Properties

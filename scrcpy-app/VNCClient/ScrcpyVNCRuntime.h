@@ -9,6 +9,7 @@
 #define ScrcpyVNCRuntime_h
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <SDL3/SDL.h>
 #import <rfb/rfbclient.h>
 #import "ScrcpyBlockWrapper.h"
@@ -96,5 +97,10 @@ void VNCRuntimeResetLastFailureReason(void);
  * 连接被拒绝等），若没有可识别的具体原因则返回 nil。
  */
 NSString * _Nullable VNCRuntimeLocalizedFailureReason(void);
+
+/**
+ * 截取当前 VNC 远端帧缓冲画面（原始分辨率，不含任何本地悬浮 UI）。
+ */
+UIImage * _Nullable VNCRuntimeCaptureLatestFrameImage(void);
 
 #endif /* ScrcpyVNCRuntime_h */

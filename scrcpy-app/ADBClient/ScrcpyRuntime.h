@@ -42,3 +42,10 @@ NSTimeInterval ScrcpyResetVideoBlockedFor(const char **reason);
 // tearing the whole connection down.
 void SetApplicationBackgroundState(BOOL inBackground);
 bool GetUpdateApplicationBackgroundState(bool update);
+
+// Remote screen frame capture (ADB / scrcpy mode, remote display only — never includes iOS overlays).
+UIImage * _Nullable ScrcpyCaptureLatestADBFrameImage(void);
+void ScrcpyClearLatestVideoFrame(void);
+
+// Remote screen frame capture (VNC mode, remote framebuffer only — never includes iOS overlays).
+UIImage * _Nullable VNCRuntimeCaptureLatestFrameImage(void);

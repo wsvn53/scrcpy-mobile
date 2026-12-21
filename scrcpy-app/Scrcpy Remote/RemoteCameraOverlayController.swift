@@ -142,6 +142,7 @@ private extension RemoteCameraLens {
             self.customPort = nil
             self.pendingNotificationTapLens = nil
             RemoteHapticPlayer.shared.setSessionActive(false)
+            HardwareKeyInjector.shared.cancelPendingInjections()
             self.controlClient.stop()
             self.autoFollowStateMachine.resetAll()
             self.clearBackgroundCameraNotification()
@@ -206,6 +207,16 @@ private extension RemoteCameraLens {
     @objc public func stopAndDismiss() {
         runOnMain {
             self.stopAndDismissInternal()
+        }
+    }
+
+    /// Re-clamps the PiP overlay inside safe area insets and updates camera orientation
+    /// whenever iPad rotates or resizes (Split View / Slide Over / Stage Manager).
+    @objc public func handleWindowLayoutChanged() {
+        runOnMain {
+            guard let pip = self.overlayView else { return }
+            pip.updatePreviewOrientation()
+            pip.clampToSuperviewBounds(animated: false)
         }
     }
 
@@ -927,6 +938,11 @@ final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
         stopButton.setImage(UIImage(systemName: "stop.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)), for: .normal)
         stopButton.addTarget(self, action: #selector(handleStop), for: .touchUpInside)
         controlsContainer.addSubview(stopButton)
+
+        // Enable iPadOS trackpad/mouse pointer hover feedback on interactive controls
+        for button in [collapseButton, stopMiniButton, modeButton, resolutionButton, flipButton, mirrorButton, torchButton, rotateButton, endpointButton, stopButton] {
+            ScrcpyIPadLayoutBridge.installPointerHover(on: button)
+        }
     }
 
     private func mirrorButtonImage(isMirrored: Bool) -> UIImage? {
