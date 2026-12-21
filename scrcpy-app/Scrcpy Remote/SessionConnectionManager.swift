@@ -204,7 +204,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         )
     }
 
-    private func triggerDeviceIdentityProbeIfNeeded() {
+    private func triggerDeviceIdentityProbeIfNeeded(delay: TimeInterval = 0) {
         guard let session = currentSession else { return }
         SessionManager.shared.recordConnectionTimestamp(for: session.id)
 
@@ -213,7 +213,16 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         let targetPort = actualPort ?? session.port
         guard !targetHost.isEmpty, !targetPort.isEmpty else { return }
         let serial = "\(targetHost):\(targetPort)"
-        DeviceIdentityProbeService.shared.probeConnectedADBDevice(sessionId: session.id, serial: serial)
+        let sessionId = session.id
+
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, self.currentSession?.id == sessionId else { return }
+                DeviceIdentityProbeService.shared.probeConnectedADBDevice(sessionId: sessionId, serial: serial)
+            }
+        } else {
+            DeviceIdentityProbeService.shared.probeConnectedADBDevice(sessionId: sessionId, serial: serial)
+        }
     }
 
     @objc private func handleApplicationWillEnterForeground() {
@@ -242,12 +251,13 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
 
             case ScrcpyStatusADBConnected:
                 print("✅ [SessionConnectionManager] Status: ADB Connected")
-                // ADB 握手成功后即可在后台异步读取设备厂商/型号/名称（带防抖与短超时，不阻塞后续启动）
-                self.triggerDeviceIdentityProbeIfNeeded()
+                // 延迟到投屏窗口建立后再异步读取设备信息，避免与 startScrcpy 的 ADB 命令并发抢占
 
             case ScrcpyStatusConnected:
                 print("✅ [SessionConnectionManager] Status: Connected")
-                self.triggerDeviceIdentityProbeIfNeeded()
+                if self.currentSession?.deviceType == .vnc {
+                    self.triggerDeviceIdentityProbeIfNeeded()
+                }
                 
             case ScrcpyStatusSDLWindowAppeared:
                 print("✅ [SessionConnectionManager] Status: SDL Window Appeared")
@@ -268,8 +278,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     RemoteCameraOverlayController.shared.handleScrcpySessionConnected(host: self.defaultRemoteCameraHost())
                 }
 
-                // 记录连接时间并异步探测设备厂商/型号/设备名称（不阻塞画面渲染）
-                self.triggerDeviceIdentityProbeIfNeeded()
+                // 记录连接时间并在投屏稳定后异步探测设备厂商/型号/设备名称（不阻塞画面渲染）
+                self.triggerDeviceIdentityProbeIfNeeded(delay: 1.2)
 
                 // 连接成功后,如果启用了自动重连,保存当前会话
                 self.saveCurrentSessionIfAutoReconnectEnabled()
@@ -298,8 +308,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     RemoteCameraOverlayController.shared.handleScrcpySessionConnected(host: self.defaultRemoteCameraHost())
                 }
 
-                // 记录连接时间并异步探测设备厂商/型号/设备名称（去重防抖，不阻塞画面渲染）
-                self.triggerDeviceIdentityProbeIfNeeded()
+                // 记录连接时间并在投屏稳定后异步探测设备厂商/型号/设备名称（去重防抖，不阻塞画面渲染）
+                self.triggerDeviceIdentityProbeIfNeeded(delay: 1.2)
 
                 // 连接成功后,如果启用了自动重连,保存当前会话
                 self.saveCurrentSessionIfAutoReconnectEnabled()

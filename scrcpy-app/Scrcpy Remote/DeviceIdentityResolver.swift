@@ -162,7 +162,12 @@ struct DeviceIdentity: Codable, Equatable {
             let duplicateOfMfr = parts.last?.caseInsensitiveCompare(modelDisplay) == .orderedSame
             let alreadyContainsModel = !trimmedTitle.isEmpty && trimmedTitle.caseInsensitiveCompare(modelDisplay) == .orderedSame
             if !duplicateOfMfr && (!alreadyContainsModel || parts.isEmpty) {
-                parts.append(modelDisplay)
+                if let last = parts.last,
+                   modelDisplay.localizedCaseInsensitiveContains(last) {
+                    parts[parts.count - 1] = modelDisplay
+                } else {
+                    parts.append(modelDisplay)
+                }
             }
         }
 
@@ -217,23 +222,61 @@ enum DeviceIdentityResolver {
         "", "null", "unknown", "none", "n/a", "default", "undefined", "(null)", "<null>", "android", "generic"
     ]
 
-    /// Shell command executed in one lightweight ADB round-trip to gather read-only identity properties.
-    static let adbProbeShellCommand: String = [
-        "echo manufacturer=$(getprop ro.product.manufacturer)",
-        "echo brand=$(getprop ro.product.brand)",
-        "echo model=$(getprop ro.product.model)",
-        "echo marketname=$(getprop ro.product.marketname)",
-        "echo vendor_marketname=$(getprop ro.product.vendor.marketname)",
-        "echo oplus_marketname=$(getprop ro.vendor.oplus.market.name)",
-        "echo marketing_name=$(getprop ro.config.marketing_name)",
-        "echo odm_marketname=$(getprop ro.product.odm.marketname)",
-        "echo vivo_marketname=$(getprop ro.vivo.market.name)",
-        "echo oppo_marketname=$(getprop ro.oppo.market.name)",
-        "echo persist_device_name=$(getprop persist.sys.device_name)",
-        "echo os_version=$(getprop ro.build.version.release)",
-        "echo settings_device_name=$(settings get global device_name 2>/dev/null)",
-        "echo settings_bluetooth_name=$(settings get secure bluetooth_name 2>/dev/null)"
-    ].joined(separator: "; ")
+    /// Fast pure-`getprop` shell probe wrapped in unique `@@IDK:key=val@@` sentinels
+    /// and filtered through `tr -d '%'` so `adb-mobile`'s `capture_printf` never treats
+    /// payload text as printf format specifiers and stray heap tail bytes cannot corrupt keys.
+    static let adbFastGetpropShellCommand: String = {
+        let fields: [(String, String)] = [
+            ("manufacturer", "ro.product.manufacturer"),
+            ("brand", "ro.product.brand"),
+            ("model", "ro.product.model"),
+            ("marketname", "ro.product.marketname"),
+            ("vendor_marketname", "ro.product.vendor.marketname"),
+            ("oplus_marketname", "ro.vendor.oplus.market.name"),
+            ("marketing_name", "ro.config.marketing_name"),
+            ("odm_marketname", "ro.product.odm.marketname"),
+            ("vivo_marketname", "ro.vivo.market.name"),
+            ("oppo_marketname", "ro.oppo.market.name"),
+            ("persist_device_name", "persist.sys.device_name"),
+            ("os_version", "ro.build.version.release")
+        ]
+        let body = fields
+            .map { "printf '@@IDK:\($0.0)=%s@@\\n' \"$(getprop \($0.1))\"" }
+            .joined(separator: "; ")
+        return "(\(body)) | tr -d '%'"
+    }()
+
+    /// Separate lightweight probe for user-assigned Android device name via `settings`.
+    /// Executed independently so slow/restricted `settings` never blocks core `getprop` recognition.
+    static let adbDeviceNameShellCommand: String = {
+        let body = [
+            "printf '@@IDK:settings_device_name=%s@@\\n' \"$(settings get global device_name 2>/dev/null)\"",
+            "printf '@@IDK:settings_bluetooth_name=%s@@\\n' \"$(settings get secure bluetooth_name 2>/dev/null)\""
+        ].joined(separator: "; ")
+        return "(\(body)) | tr -d '%'"
+    }()
+
+    /// Combined shell command retained for callers/tests that perform a single round-trip.
+    static let adbProbeShellCommand: String = {
+        let fields: [(String, String)] = [
+            ("manufacturer", "ro.product.manufacturer"),
+            ("brand", "ro.product.brand"),
+            ("model", "ro.product.model"),
+            ("marketname", "ro.product.marketname"),
+            ("vendor_marketname", "ro.product.vendor.marketname"),
+            ("oplus_marketname", "ro.vendor.oplus.market.name"),
+            ("marketing_name", "ro.config.marketing_name"),
+            ("odm_marketname", "ro.product.odm.marketname"),
+            ("vivo_marketname", "ro.vivo.market.name"),
+            ("oppo_marketname", "ro.oppo.market.name"),
+            ("persist_device_name", "persist.sys.device_name"),
+            ("os_version", "ro.build.version.release")
+        ]
+        var statements = fields.map { "printf '@@IDK:\($0.0)=%s@@\\n' \"$(getprop \($0.1))\"" }
+        statements.append("printf '@@IDK:settings_device_name=%s@@\\n' \"$(settings get global device_name 2>/dev/null)\"")
+        statements.append("printf '@@IDK:settings_bluetooth_name=%s@@\\n' \"$(settings get secure bluetooth_name 2>/dev/null)\"")
+        return "(\(statements.joined(separator: "; "))) | tr -d '%'"
+    }()
 
     // MARK: - Value Sanitization
 
@@ -616,9 +659,65 @@ enum DeviceIdentityResolver {
         token.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Parses the key=value output produced by `adbProbeShellCommand` or raw `getprop` lines.
+    enum ADBListedDeviceState: Equatable {
+        case device
+        case unauthorized
+        case offline
+        case other(String)
+        case notFound
+    }
+
+    /// Inspects `adb devices -l` output and returns the connection state for `serial`.
+    static func parseADBDeviceState(_ output: String, matchingSerial serial: String) -> ADBListedDeviceState {
+        let targetSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetSerial.isEmpty else { return .notFound }
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty,
+                  !line.lowercased().hasPrefix("list of devices") else {
+                continue
+            }
+            let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard tokens.count >= 2, tokens[0] == targetSerial else { continue }
+            switch tokens[1].lowercased() {
+            case "device": return .device
+            case "unauthorized": return .unauthorized
+            case "offline": return .offline
+            default: return .other(tokens[1])
+            }
+        }
+        return .notFound
+    }
+
+    /// Parses the key=value output produced by `adbFastGetpropShellCommand`, `adbProbeShellCommand`,
+    /// or raw `getprop` lines. Resilient against stray heap garbage inserted between chunks by `adb-mobile`.
     static func parseADBGetpropOutput(_ output: String, now: Date = Date()) -> DeviceIdentity? {
         var values: [String: String] = [:]
+
+        // Pass 1: Extract sentinel-delimited `@@IDK:<key>=<value>@@` tokens anywhere in the buffer.
+        // This is 100% immune to stray chunk-tail bytes emitted by adb-mobile's capture_printf.
+        if let regex = try? NSRegularExpression(pattern: #"@@IDK:([a-zA-Z0-9_.]+)=([^@\r\n]*)@@"#, options: []) {
+            let nsOutput = output as NSString
+            let matches = regex.matches(in: output, options: [], range: NSRange(location: 0, length: nsOutput.length))
+            for match in matches where match.numberOfRanges == 3 {
+                let key = nsOutput.substring(with: match.range(at: 1))
+                let val = nsOutput.substring(with: match.range(at: 2))
+                if let clean = sanitizeValue(val) {
+                    values[key] = clean
+                }
+            }
+        }
+
+        // Pass 2: Standard line-based parsing for `[key]: [value]` and plain `key=value` formats,
+        // plus suffix recovery for known keys if a line was prefixed with stray chunk-tail bytes.
+        let knownKeys: [String] = [
+            "manufacturer", "brand", "model", "marketname",
+            "vendor_marketname", "oplus_marketname", "marketing_name",
+            "odm_marketname", "vivo_marketname", "oppo_marketname",
+            "persist_device_name", "os_version",
+            "settings_device_name", "settings_bluetooth_name"
+        ]
 
         for rawLine in output.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -631,18 +730,39 @@ enum DeviceIdentityResolver {
                 if val.hasSuffix("]") {
                     val = String(val.dropLast())
                 }
-                if let clean = sanitizeValue(val) {
+                if values[key] == nil, let clean = sanitizeValue(val) {
                     values[key] = clean
                 }
                 continue
             }
 
-            // Support `key=value` format from `adbProbeShellCommand`
+            // Skip sentinel lines already extracted above
+            if line.contains("@@IDK:") {
+                continue
+            }
+
+            // Support `key=value` format from plain shell output
             if let eqIdx = line.firstIndex(of: "=") {
-                let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawKey = String(line[..<eqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let val = String(line[line.index(after: eqIdx)...])
-                if let clean = sanitizeValue(val) {
-                    values[key] = clean
+                if knownKeys.contains(rawKey) || rawKey.hasPrefix("ro.") || rawKey.hasPrefix("persist.") {
+                    if values[rawKey] == nil, let clean = sanitizeValue(val) {
+                        values[rawKey] = clean
+                    }
+                    continue
+                }
+            }
+
+            // Recover known keys even when prefixed by garbage bytes containing earlier `=` signs
+            // (e.g. `$(getprop ...); echo brand=$(getprop ...)oplus_marketname=一加 13T`)
+            if let lastEqIdx = line.lastIndex(of: "=") {
+                let rawKey = String(line[..<lastEqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = String(line[line.index(after: lastEqIdx)...])
+                for key in knownKeys {
+                    if rawKey.hasSuffix(key), values[key] == nil, let clean = sanitizeValue(val) {
+                        values[key] = clean
+                        break
+                    }
                 }
             }
         }

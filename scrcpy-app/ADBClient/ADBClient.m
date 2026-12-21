@@ -83,6 +83,7 @@ void adb_connect_status_updated(const char *serial, const char *status)
 @interface ADBClient ()
 
 @property (nonatomic, strong)   NSMutableArray <ADBDevice *> *devicesInternal;
+@property (nonatomic, strong)   NSRecursiveLock *commandLock;
 
 @end
 
@@ -101,8 +102,97 @@ void adb_connect_status_updated(const char *serial, const char *status)
 - (instancetype)init
 {
     self = [super init];
-    if (self) { [self setup]; }
+    if (self) {
+        _commandLock = [[NSRecursiveLock alloc] init];
+        [self setup];
+    }
     return self;
+}
+
+- (BOOL)ensureADBLaunched
+{
+    [self.commandLock lock];
+    @try {
+        if (_isADBLaunched) {
+            return YES;
+        }
+        [self setup];
+        return _isADBLaunched;
+    } @finally {
+        [self.commandLock unlock];
+    }
+}
+
++ (NSString *)lossyUTF8StringFromBytes:(const char *)bytes length:(size_t)length
+{
+    if (bytes == NULL || length == 0) {
+        return @"";
+    }
+
+    // Fast path: valid UTF-8 data decodes directly with zero extra copies.
+    NSString *direct = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    if (direct != nil) {
+        return direct;
+    }
+
+    // Fallback: sanitize stray invalid UTF-8 bytes (e.g. un-terminated chunk tail
+    // bytes from adb-mobile ShellProtocol capture_printf) into U+FFFD so valid
+    // ASCII / CJK payloads are never discarded as nil.
+    const uint8_t *src = (const uint8_t *)bytes;
+    NSMutableData *cleaned = [NSMutableData dataWithCapacity:length + 16];
+    static const uint8_t kReplacementUTF8[3] = {0xEF, 0xBF, 0xBD};
+
+    size_t i = 0;
+    while (i < length) {
+        uint8_t c = src[i];
+        if (c == 0x00) {
+            i++;
+            continue;
+        }
+        if (c < 0x80) {
+            [cleaned appendBytes:&c length:1];
+            i++;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < length) {
+            uint8_t c1 = src[i + 1];
+            uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(c1 & 0x3F);
+            if ((c1 & 0xC0) == 0x80 && cp >= 0x80) {
+                [cleaned appendBytes:src + i length:2];
+                i += 2;
+            } else {
+                [cleaned appendBytes:kReplacementUTF8 length:3];
+                i++;
+            }
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < length) {
+            uint8_t c1 = src[i + 1];
+            uint8_t c2 = src[i + 2];
+            uint32_t cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(c1 & 0x3F) << 6) | (uint32_t)(c2 & 0x3F);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                [cleaned appendBytes:src + i length:3];
+                i += 3;
+            } else {
+                [cleaned appendBytes:kReplacementUTF8 length:3];
+                i++;
+            }
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < length) {
+            uint8_t c1 = src[i + 1];
+            uint8_t c2 = src[i + 2];
+            uint8_t c3 = src[i + 3];
+            uint32_t cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(c1 & 0x3F) << 12) | ((uint32_t)(c2 & 0x3F) << 6) | (uint32_t)(c3 & 0x3F);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 && cp >= 0x10000 && cp <= 0x10FFFF) {
+                [cleaned appendBytes:src + i length:4];
+                i += 4;
+            } else {
+                [cleaned appendBytes:kReplacementUTF8 length:3];
+                i++;
+            }
+        } else {
+            [cleaned appendBytes:kReplacementUTF8 length:3];
+            i++;
+        }
+    }
+
+    NSString *decoded = [[NSString alloc] initWithData:cleaned encoding:NSUTF8StringEncoding];
+    return decoded ?: @"";
 }
 
 - (void)setup
@@ -175,29 +265,50 @@ void adb_connect_status_updated(const char *serial, const char *status)
 
 - (NSString *)executeADBCommandUnderlying:(NSArray <NSString *>*)commands returnCode:(int*)returnCode
 {
-    char *output = NULL;
-    size_t output_size = 0;
-    // Convert NSArray to char**
-    const char **argv = malloc(sizeof(char *) * commands.count);
-    for (int i = 0; i < commands.count; i++) {
-        argv[i] = [NSString stringWithFormat:@"%@", commands[i]].UTF8String;
+    [self.commandLock lock];
+    @try {
+        char *output = NULL;
+        size_t output_size = 0;
+
+        // Keep strong NSString copies alive for the duration of the C call so UTF8String pointers remain valid.
+        NSMutableArray<NSString *> *stringArgs = [NSMutableArray arrayWithCapacity:commands.count];
+        const char **argv = (const char **)malloc(sizeof(char *) * MAX(commands.count, (NSUInteger)1));
+        for (NSUInteger i = 0; i < commands.count; i++) {
+            NSString *argStr = [NSString stringWithFormat:@"%@", commands[i]];
+            [stringArgs addObject:argStr];
+            argv[i] = argStr.UTF8String;
+        }
+
+        int ret = adb_commandline_porting_safe(&output, &output_size, (int)commands.count, argv);
+        free(argv);
+
+        if (returnCode) { *returnCode = ret; }
+
+        NSString *resultString = @"";
+        if (output != NULL) {
+            size_t safeLength = output_size > 0 ? output_size : strlen(output);
+            resultString = [self.class lossyUTF8StringFromBytes:output length:safeLength];
+            free(output);
+            output = NULL;
+        }
+
+        NSLog(@"> adb_commandline_porting [%@]\n> return code: %d\n> output length: %lu",
+              [commands componentsJoinedByString:@" "], ret, (unsigned long)resultString.length);
+
+        // Special for connect and disconnect commands, we need to update devices after executed
+        if (commands.count > 0 && [@[@"connect", @"disconnect"] containsObject:commands[0]]) {
+            [self updateDevices];
+        }
+
+        return resultString;
+    } @finally {
+        [self.commandLock unlock];
     }
-    int ret = adb_commandline_porting_safe(&output, &output_size, (int)commands.count, argv);
-    if (returnCode) { *returnCode = ret; }
-    NSLog(@"> adb_commandline_porting [%@]\n> return code: %d\n> output text:\n%s",
-          [commands componentsJoinedByString:@" "], ret, output);
-    
-    // Special for connect and disconnect commands, we need to update devices after executed
-    if (commands.count > 0 && [@[@"connect", @"disconnect"] containsObject:commands[0]]) {
-        [self updateDevices];
-    }
-    
-    return output_size > 0 && output != NULL ? [NSString stringWithUTF8String:output] : @"";
 }
 
 - (NSString *)executeADBCommand:(NSArray <NSString *>*)commands returnCode:(int * __nullable)returnCode
 {
-    if (!_isADBLaunched) {
+    if (!_isADBLaunched && ![self ensureADBLaunched]) {
         NSLog(@"❌ ADB Client not launched yet!");
         if (returnCode) { *returnCode = -1; }
         return nil;
@@ -207,13 +318,12 @@ void adb_connect_status_updated(const char *serial, const char *status)
 
 - (void)executeADBCommandAsync:(NSArray<NSString *> *)commands callback:(ADBClientCallback)callback
 {
-    if (!_isADBLaunched) {
-        NSLog(@"❌ ADB Client not launched yet!");
-        if (callback) { callback(nil, -1); }
-        return;
-    }
-    
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        if (!self->_isADBLaunched && ![self ensureADBLaunched]) {
+            NSLog(@"❌ ADB Client not launched yet!");
+            if (callback) { callback(nil, -1); }
+            return;
+        }
         int returnCode = -1;
         NSString *output = [self executeADBCommand:commands returnCode:&returnCode];
         if (callback) { callback(output, returnCode); }

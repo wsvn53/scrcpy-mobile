@@ -296,11 +296,16 @@ private extension RemoteCameraLens {
 
         if isNewOverlay {
             pip.alpha = 0
-            pip.transform = CGAffineTransform(scaleX: 0.9, y: 0.9)
-            UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0.4, options: .curveEaseOut) {
+            pip.layoutIfNeeded()
+            UIView.animate(withDuration: 0.20, delay: 0, options: .curveEaseOut) {
                 pip.alpha = 1
-                pip.transform = .identity
+            } completion: { _ in
+                pip.ensurePreviewLayerAttachedAndSized()
+                pip.updatePreviewOrientation()
             }
+        } else {
+            pip.ensurePreviewLayerAttachedAndSized()
+            pip.updatePreviewOrientation()
         }
 
         installOrientationObserver()
@@ -707,7 +712,7 @@ extension RemoteCameraOverlayController: UNUserNotificationCenterDelegate {
 
 // MARK: - Draggable & Collapsible PiP Overlay View
 
-private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
+final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
     private static let expandedSize = CGSize(width: 228, height: 304)
     private static let collapsedSize = CGSize(width: 204, height: 36)
     private static let edgePadding: CGFloat = 12
@@ -727,16 +732,16 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
     private var previewTapGesture: UITapGestureRecognizer?
 
     // Container layers
-    private let cardView = UIView()
-    private var cardGlassView: UIVisualEffectView?
+    let cardView = UIView()
     private let headerBar = UIView()
     private let statusDot = UIView()
     private let statusLabel = UILabel()
     private let collapseButton = UIButton(type: .system)
     private let stopMiniButton = UIButton(type: .system)
 
-    // Preview section
-    private let previewContainer = UIView()
+    // Preview section (intentionally free of any UIGlassEffect/UIVisualEffectView ancestor or sibling
+    // so iOS 26/27 Liquid Glass compositing never occludes or blacks out AVCaptureVideoPreviewLayer)
+    let previewContainer = UIView()
     private let focusIndicatorView = UIView()
     private let errorBannerLabel = UILabel()
 
@@ -768,11 +773,33 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        ensurePreviewLayerAttachedAndSized()
+        updatePreviewOrientation()
+        updatePreviewMirroring()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         cardView.frame = bounds
-        cardGlassView?.frame = cardView.bounds
         layoutCardContents()
+    }
+
+    func ensurePreviewLayerAttachedAndSized() {
+        if streamer.previewLayer.superlayer !== previewContainer.layer {
+            streamer.previewLayer.removeFromSuperlayer()
+            streamer.previewLayer.videoGravity = .resizeAspectFill
+            previewContainer.layer.insertSublayer(streamer.previewLayer, at: 0)
+        }
+        if let connection = streamer.previewLayer.connection {
+            connection.isEnabled = true
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        streamer.previewLayer.frame = previewContainer.bounds
+        CATransaction.commit()
     }
 
     // MARK: UI Construction
@@ -780,36 +807,23 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
     private func setupUI() {
         backgroundColor = .clear
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.38
+        layer.shadowOpacity = 0.42
         layer.shadowOffset = CGSize(width: 0, height: 6)
         layer.shadowRadius = 14
 
-        cardView.backgroundColor = .clear
-        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 18
+        // Use a solid dark chrome surface rather than UIGlassEffect behind/around AVCaptureVideoPreviewLayer.
+        // On iOS 26/27 mounted over SDL's Metal UIWindow, full-card UIGlassEffect breaks hardware camera
+        // layer compositing and produces a black preview.
+        cardView.backgroundColor = UIColor(white: 0.08, alpha: 0.94)
+        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 16
         cardView.layer.cornerCurve = .continuous
+        cardView.layer.borderWidth = 0.8
+        cardView.layer.borderColor = UIColor(white: 1.0, alpha: 0.20).cgColor
         cardView.clipsToBounds = true
         addSubview(cardView)
 
-        let effect: UIVisualEffect
-        if #available(iOS 26.0, *) {
-            let glass = UIGlassEffect(style: .regular)
-            glass.isInteractive = true
-            glass.tintColor = UIColor(white: 0.08, alpha: 0.45)
-            effect = glass
-        } else {
-            effect = UIBlurEffect(style: .systemChromeMaterialDark)
-            cardView.layer.borderWidth = 0.75
-            cardView.layer.borderColor = UIColor(white: 1.0, alpha: 0.22).cgColor
-        }
-        let glassView = UIVisualEffectView(effect: effect)
-        glassView.frame = cardView.bounds
-        glassView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        glassView.isUserInteractionEnabled = false
-        cardView.addSubview(glassView)
-        cardGlassView = glassView
-
         // Header bar (serves as Mini Pill when collapsed, title bar when expanded)
-        headerBar.backgroundColor = UIColor(white: 0.10, alpha: 0.45)
+        headerBar.backgroundColor = UIColor(white: 0.14, alpha: 0.92)
         cardView.addSubview(headerBar)
 
         statusDot.layer.cornerRadius = 4
@@ -861,7 +875,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
         previewContainer.addSubview(errorBannerLabel)
 
         // Controls container
-        controlsContainer.backgroundColor = UIColor(white: 0.08, alpha: 0.52)
+        controlsContainer.backgroundColor = UIColor(white: 0.11, alpha: 0.95)
         cardView.addSubview(controlsContainer)
 
         // Mode/Bitrate selector button: explicit touchUpInside -> UIAlertController ActionSheet
@@ -943,7 +957,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
         let iconName = isCollapsed ? "chevron.down.circle.fill" : "chevron.up.circle.fill"
         let cfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         collapseButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
-        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 18
+        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 16
         renderCurrentStatus()
     }
 
@@ -975,10 +989,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
 
         previewContainer.isHidden = false
         previewContainer.frame = CGRect(x: 0, y: headerH, width: w, height: previewH)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        streamer.previewLayer.frame = previewContainer.bounds
-        CATransaction.commit()
+        ensurePreviewLayerAttachedAndSized()
 
         errorBannerLabel.frame = CGRect(x: 0, y: previewH - 28, width: w, height: 28)
 
@@ -1156,6 +1167,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
                 completion: { _ in
                     self.clampToSuperviewBounds(animated: true)
                     if !self.isCollapsed {
+                        self.ensurePreviewLayerAttachedAndSized()
                         self.updatePreviewOrientation()
                         self.updatePreviewMirroring()
                     }
@@ -1166,6 +1178,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
             layoutIfNeeded()
             clampToSuperviewBounds(animated: false)
             if !isCollapsed {
+                ensurePreviewLayerAttachedAndSized()
                 updatePreviewOrientation()
                 updatePreviewMirroring()
             }
@@ -1244,6 +1257,16 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
     // MARK: Reactive Streamer Bindings
 
     private func bindStreamer() {
+        streamer.$isCaptureRunning
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isRunning in
+                guard let self = self, isRunning else { return }
+                self.ensurePreviewLayerAttachedAndSized()
+                self.updatePreviewOrientation()
+                self.updatePreviewMirroring()
+            }
+            .store(in: &cancellables)
+
         streamer.$state
             .combineLatest(streamer.$currentFPS, streamer.$currentBitrateKbps, streamer.$cameraPosition)
             .receive(on: DispatchQueue.main)

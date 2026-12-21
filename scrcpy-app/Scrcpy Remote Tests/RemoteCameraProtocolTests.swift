@@ -7,9 +7,11 @@
 //
 
 import Foundation
+import UIKit
 import Testing
 @testable import Scrcpy_Remote
 
+@Suite(.serialized)
 struct RemoteCameraProtocolTests {
 
     // MARK: - Header Packing & Endianness
@@ -897,5 +899,45 @@ struct RemoteCameraProtocolTests {
             #expect(sw.sortRank > hwHevc.sortRank)
             #expect(sw.sortRank > hwAvc.sortRank)
         }
+    }
+
+    // MARK: - Remote Camera PiP Overlay Preview Layer Regression Guard
+
+    @MainActor
+    @Test func remoteCameraPiPView_noGlassOcclusionAndValidPreviewLayerFrame() {
+        let streamer = RemoteCameraStreamer()
+        let pip = RemoteCameraPiPView(streamer: streamer, initialCollapsed: false)
+        pip.setNeedsLayout()
+        pip.layoutIfNeeded()
+
+        // Guard against iOS 26/27 UIGlassEffect black-screen regression:
+        // no UIVisualEffectView should exist inside cardView around AVCaptureVideoPreviewLayer.
+        func containsVisualEffectView(_ view: UIView) -> Bool {
+            if view is UIVisualEffectView { return true }
+            return view.subviews.contains(where: containsVisualEffectView)
+        }
+        #expect(containsVisualEffectView(pip.cardView) == false)
+
+        // Expanded PiP must expose a visible, non-zero previewContainer with previewLayer attached & sized.
+        #expect(pip.previewContainer.isHidden == false)
+        #expect(pip.previewContainer.bounds.width > 100)
+        #expect(pip.previewContainer.bounds.height > 100)
+        #expect(streamer.previewLayer.superlayer === pip.previewContainer.layer)
+        #expect(streamer.previewLayer.frame == pip.previewContainer.bounds)
+
+        // Auto-follow collapsed -> expanded transition must restore non-zero previewContainer & previewLayer frame.
+        let collapsedPiP = RemoteCameraPiPView(streamer: streamer, initialCollapsed: true)
+        collapsedPiP.setNeedsLayout()
+        collapsedPiP.layoutIfNeeded()
+        #expect(collapsedPiP.previewContainer.isHidden == true)
+
+        collapsedPiP.setCollapsed(false, animated: false)
+        collapsedPiP.setNeedsLayout()
+        collapsedPiP.layoutIfNeeded()
+        #expect(collapsedPiP.previewContainer.isHidden == false)
+        #expect(collapsedPiP.previewContainer.bounds.width > 100)
+        #expect(collapsedPiP.previewContainer.bounds.height > 100)
+        #expect(streamer.previewLayer.superlayer === collapsedPiP.previewContainer.layer)
+        #expect(streamer.previewLayer.frame == collapsedPiP.previewContainer.bounds)
     }
 }

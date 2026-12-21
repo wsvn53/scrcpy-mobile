@@ -120,6 +120,7 @@ struct SessionsView: View {
 
     @State private var testingLatencySessionId: UUID? = nil
     @State private var probingIdentitySessionIds: Set<UUID> = []
+    @State private var identityFeedbacks: [UUID: IdentityFeedbackBanner] = [:]
     @State private var latencyResults: [UUID: Double] = [:]
     @State private var latencyErrors: [UUID: String] = [:]
     @State private var isRefreshing: Bool = false
@@ -246,6 +247,7 @@ struct SessionsView: View {
                                 hasLatencyError: latencyErrors[session.id] != nil,
                                 isTestingLatency: testingLatencySessionId == session.id,
                                 isProbingIdentity: probingIdentitySessionIds.contains(session.id),
+                                identityFeedback: identityFeedbacks[session.id],
                                 onConnect: {
                                     onConnectSession?(session)
                                 },
@@ -261,6 +263,11 @@ struct SessionsView: View {
                                 onRefreshIdentity: {
                                     ScrcpyHaptics.lightImpact()
                                     refreshDeviceIdentity(for: session)
+                                },
+                                onDismissFeedback: {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        identityFeedbacks.removeValue(forKey: session.id)
+                                    }
                                 },
                                 onCopyAddress: {
                                     copyAddress(for: session)
@@ -403,9 +410,54 @@ struct SessionsView: View {
     // MARK: - Actions & Clipboard Helpers
 
     private func refreshDeviceIdentity(for session: ScrcpySession) {
-        probingIdentitySessionIds.insert(session.id)
-        DeviceIdentityProbeService.shared.refreshIdentity(for: session.sessionModel) { _ in
-            probingIdentitySessionIds.remove(session.id)
+        let sessionId = session.id
+        guard !probingIdentitySessionIds.contains(sessionId) else { return }
+
+        withAnimation(.easeInOut(duration: 0.18)) {
+            probingIdentitySessionIds.insert(sessionId)
+            identityFeedbacks.removeValue(forKey: sessionId)
+        }
+
+        DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: session.sessionModel) { outcome in
+            let feedback: IdentityFeedbackBanner
+            switch outcome {
+            case .success(let identity):
+                let summary = identity.summarySubtitle() ?? identity.resolvedDeviceName ?? identity.resolvedModelDisplay ?? session.addressDisplay
+                let text = String(
+                    format: NSLocalizedString("Identified: %@", comment: "Device identity probe succeeded banner"),
+                    summary
+                )
+                feedback = IdentityFeedbackBanner(isSuccess: true, message: text)
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.success)
+
+                // Immediately reflect updated identity in the bound array as well
+                if let idx = savedSessions.firstIndex(where: { $0.id == sessionId }) {
+                    var updated = savedSessions[idx]
+                    updated.sessionModel.deviceIdentity = updated.sessionModel.deviceIdentity?.merged(with: identity) ?? identity
+                    savedSessions[idx] = updated
+                }
+
+            case .failure(let reason):
+                feedback = IdentityFeedbackBanner(isSuccess: false, message: reason.localizedMessage)
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.warning)
+            }
+
+            withAnimation(.easeInOut(duration: 0.22)) {
+                probingIdentitySessionIds.remove(sessionId)
+                identityFeedbacks[sessionId] = feedback
+            }
+
+            let token = feedback.id
+            let dismissDelay: TimeInterval = feedback.isSuccess ? 4.0 : 6.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + dismissDelay) {
+                if identityFeedbacks[sessionId]?.id == token {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        identityFeedbacks.removeValue(forKey: sessionId)
+                    }
+                }
+            }
         }
     }
 
@@ -659,6 +711,14 @@ struct SessionsView: View {
     }
 }
 
+// MARK: - Identity Probe Feedback Banner Model
+
+private struct IdentityFeedbackBanner: Equatable {
+    let id = UUID()
+    let isSuccess: Bool
+    let message: String
+}
+
 // MARK: - Modern Home Session Card
 
 private struct SessionHomeCardView: View {
@@ -667,11 +727,13 @@ private struct SessionHomeCardView: View {
     let hasLatencyError: Bool
     let isTestingLatency: Bool
     let isProbingIdentity: Bool
+    let identityFeedback: IdentityFeedbackBanner?
 
     let onConnect: () -> Void
     let onTapLatency: () -> Void
     let onEdit: () -> Void
     let onRefreshIdentity: () -> Void
+    let onDismissFeedback: () -> Void
     let onCopyAddress: () -> Void
     let onDuplicate: () -> Void
     let onCopyURLScheme: () -> Void
@@ -692,90 +754,125 @@ private struct SessionHomeCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Top Row: Brand Badge + Device Title & Identity Subtitle + Latency Pill
-            HStack(alignment: .top, spacing: 12) {
-                deviceBrandBadge
+            // Tappable upper/body info area opens the session directly without swallowing bottom control buttons
+            VStack(alignment: .leading, spacing: 14) {
+                // Top Row: Brand Badge + Device Title & Identity Subtitle + Latency Pill
+                HStack(alignment: .top, spacing: 12) {
+                    deviceBrandBadge
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(session.title)
-                        .font(.headline.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if let subtitle = session.identitySubtitle {
-                        Text(subtitle)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(session.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundColor(.primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                    } else if isProbingIdentity {
-                        HStack(spacing: 5) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Identifying device...")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    } else {
-                        Text(brand.localizedDisplayName)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
 
-                    if let originalName = session.originalDeviceNameIfDifferent {
-                        HStack(spacing: 4) {
-                            Image(systemName: "tag")
-                                .font(.system(size: 10))
-                            Text(originalName)
-                                .font(.caption)
+                        if isProbingIdentity {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Identifying device...")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(.accentColor)
+                            }
+                        } else if let subtitle = session.identitySubtitle {
+                            Text(subtitle)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } else {
+                            Text(brand.localizedDisplayName)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
                                 .lineLimit(1)
                         }
+
+                        if let originalName = session.originalDeviceNameIfDifferent {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tag")
+                                    .font(.system(size: 10))
+                                Text(originalName)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    latencyStatusBadge
+                }
+
+                // Middle Metadata Tags: Manufacturer / Model / Protocol / Tailscale
+                metadataPillsRow
+
+                // Address & Last Connected Info Row
+                HStack(spacing: 6) {
+                    Image(systemName: session.sessionModel.useTailscale ? "network" : "dot.radiowaves.left.and.right")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
+
+                    Text(session.addressDisplay)
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 6)
+
+                    if let lastConnected = relativeLastConnectedText {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10))
+                            Text(lastConnected)
+                                .font(.caption2)
+                        }
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                latencyStatusBadge
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color(UIColor.tertiarySystemFill).opacity(colorScheme == .dark ? 0.55 : 0.7))
+                )
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onConnect()
             }
 
-            // Middle Metadata Tags: Manufacturer / Model / Protocol / Tailscale
-            metadataPillsRow
-
-            // Address & Last Connected Info Row
-            HStack(spacing: 6) {
-                Image(systemName: session.sessionModel.useTailscale ? "network" : "dot.radiowaves.left.and.right")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-
-                Text(session.addressDisplay)
-                    .font(.caption.monospaced())
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Spacer(minLength: 6)
-
-                if let lastConnected = relativeLastConnectedText {
-                    HStack(spacing: 3) {
-                        Image(systemName: "clock")
-                            .font(.system(size: 10))
-                        Text(lastConnected)
-                            .font(.caption2)
+            if let feedback = identityFeedback {
+                HStack(spacing: 7) {
+                    Image(systemName: feedback.isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(feedback.isSuccess ? .green : .orange)
+                    Text(feedback.message)
+                        .font(.caption)
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(action: onDismissFeedback) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .padding(4)
                     }
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill((feedback.isSuccess ? Color.green : Color.orange).opacity(colorScheme == .dark ? 0.18 : 0.12))
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(Color(UIColor.tertiarySystemFill).opacity(colorScheme == .dark ? 0.55 : 0.7))
-            )
 
-            // Bottom Action Bar: Secondary Actions + Primary One-Tap Connect Button
+            // Bottom Action Bar: Secondary Actions + Direct Identify Button + Primary One-Tap Connect Button
             HStack(spacing: 10) {
                 AdaptiveGlassContainer(spacing: 8) {
                     HStack(spacing: 8) {
@@ -789,10 +886,29 @@ private struct SessionHomeCardView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(Text("Edit Session"))
 
+                        Button(action: onRefreshIdentity) {
+                            Group {
+                                if isProbingIdentity {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                }
+                            }
+                            .frame(width: 34, height: 34)
+                            .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isProbingIdentity)
+                        .accessibilityLabel(Text("Identify Device"))
+
                         Menu {
                             Button(action: onRefreshIdentity) {
                                 Label("Identify Device", systemImage: "sparkles")
                             }
+                            .disabled(isProbingIdentity)
                             Button(action: onEdit) {
                                 Label("Edit Session", systemImage: "pencil")
                             }
@@ -842,9 +958,6 @@ private struct SessionHomeCardView: View {
             accentColor: brand.accentColor
         )
         .contentShape(RoundedRectangle(cornerRadius: ScrcpyDesign.cardCornerRadius, style: .continuous))
-        .onTapGesture {
-            onConnect()
-        }
         .contextMenu {
             Button(action: onConnect) {
                 Label("Connect Session", systemImage: "play.fill")

@@ -169,6 +169,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     @Published public private(set) var targetPort: UInt16 = RemoteCameraSettings.defaultPort
     @Published public private(set) var currentFPS: Double = 0
     @Published public private(set) var currentBitrateKbps: Double = 0
+    @Published public private(set) var isCaptureRunning: Bool = false
     @Published public private(set) var lastError: String?
 
     /// Live preview layer bound to the underlying `AVCaptureSession`.
@@ -188,6 +189,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     private let videoDataOutput = AVCaptureVideoDataOutput()
     private var isCaptureConfigured = false
     private var isCaptureActive = false
+    private var hasLoggedFirstCapturedFrame = false
     private var activePosition: AVCaptureDevice.Position = .back
     private var activeResolution: RemoteCameraResolution = RemoteCameraSettings.preferredResolution
     private var frontMirrorEnabled: Bool = RemoteCameraSettings.mirrorFrontCamera
@@ -241,7 +243,19 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     }
 
     deinit {
-        stop()
+        reconnectWorkItem?.cancel()
+        heartbeatTimer?.cancel()
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        if let session = compressionSession {
+            VTCompressionSessionInvalidate(session)
+        }
+        if let observer = subjectAreaObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if captureSession.isRunning {
+            captureSession.stopRunning()
+        }
     }
 
     // MARK: Public Control API
@@ -367,6 +381,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
 
         publishOnMain {
             self.isTorchOn = false
+            self.isCaptureRunning = false
             self.currentFPS = 0
             self.currentBitrateKbps = 0
             self.state = .disconnected
@@ -639,12 +654,14 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
 
     private func requestCameraAccessAndStart(host: String, port: UInt16, initialPosition: AVCaptureDevice.Position?) {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
+        print("📷 [RemoteCamera] start requested -> \(host):\(port) authStatus=\(status.rawValue) initialPos=\(initialPosition?.rawValue ?? -1)")
         switch status {
         case .authorized:
             startCaptureAndNetwork(host: host, port: port, initialPosition: initialPosition)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self = self else { return }
+                print("📷 [RemoteCamera] camera permission prompt result: granted=\(granted)")
                 if granted {
                     self.startCaptureAndNetwork(host: host, port: port, initialPosition: initialPosition)
                 } else {
@@ -655,6 +672,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
                 }
             }
         case .denied, .restricted:
+            print("⚠️ [RemoteCamera] Camera permission denied or restricted (status=\(status.rawValue))")
             publishOnMain {
                 self.lastError = "Camera permission denied. Enable in Settings."
                 self.state = .failed("Camera Denied")
@@ -671,6 +689,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
         captureQueue.async { [weak self] in
             guard let self = self else { return }
             do {
+                self.hasLoggedFirstCapturedFrame = false
                 if let targetPos = initialPosition {
                     self.activePosition = targetPos
                 }
@@ -682,7 +701,8 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
                 if !self.captureSession.isRunning {
                     self.captureSession.startRunning()
                 }
-                self.isCaptureActive = true
+                self.isCaptureActive = self.captureSession.isRunning
+                print("📷 [RemoteCamera] AVCaptureSession running=\(self.captureSession.isRunning) pos=\(self.activePosition.rawValue) preset=\(self.captureSession.sessionPreset.rawValue)")
 
                 let mirror = (self.activePosition == .front) ? self.frontMirrorEnabled : self.backMirrorEnabled
                 let torchAvailable = self.activeVideoDevice?.hasTorch == true && self.activeVideoDevice?.isTorchAvailable == true
@@ -690,13 +710,17 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
                 self.encodeQueue.async { [weak self] in
                     self?.activeMirror = mirror
                 }
+                let runningNow = self.captureSession.isRunning
                 self.publishOnMain {
                     self.cameraPosition = self.activePosition
                     self.mirrorHorizontal = mirror
                     self.isTorchAvailable = torchAvailable
+                    self.isCaptureRunning = runningNow
                 }
             } catch {
+                print("❌ [RemoteCamera] Capture start failed: \(error.localizedDescription)")
                 self.publishOnMain {
+                    self.isCaptureRunning = false
                     self.lastError = "Camera error: \(error.localizedDescription)"
                     self.state = .failed("Camera Error")
                 }
@@ -1211,6 +1235,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
     private func handleConnectionStateChange(_ newState: NWConnection.State) {
         switch newState {
         case .ready:
+            print("✅ [RemoteCamera] SCAM stream TCP connected -> \(networkHost):\(networkPort) mode=\(networkTransferMode.rawValue)")
             isConnectionReady = true
             backpressureQueue.reset(awaitingKeyframe: !networkTransferMode.isAllIndependentFrames)
             reconnectAttempt = 0
@@ -1234,6 +1259,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             enqueueHeartbeatLocked()
 
         case .waiting(let error):
+            print("⏳ [RemoteCamera] SCAM stream TCP waiting (\(networkHost):\(networkPort)): \(error.localizedDescription)")
             isConnectionReady = false
             publishOnMain {
                 self.lastError = error.localizedDescription
@@ -1242,6 +1268,7 @@ public final class RemoteCameraStreamer: NSObject, ObservableObject {
             scheduleReconnect()
 
         case .failed(let error):
+            print("❌ [RemoteCamera] SCAM stream TCP failed (\(networkHost):\(networkPort)): \(error.localizedDescription)")
             isConnectionReady = false
             publishOnMain {
                 self.lastError = error.localizedDescription
@@ -1423,6 +1450,13 @@ extension RemoteCameraStreamer: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        if !hasLoggedFirstCapturedFrame {
+            hasLoggedFirstCapturedFrame = true
+            let w = CVPixelBufferGetWidth(pixelBuffer)
+            let h = CVPixelBufferGetHeight(pixelBuffer)
+            print("🎞️ [RemoteCamera] First camera frame captured: \(w)x\(h) mode=\(activeTransferMode.rawValue)")
+        }
 
         switch activeTransferMode {
         case .hevcAllIntra, .h264AllIntra, .h264HighBitrate:

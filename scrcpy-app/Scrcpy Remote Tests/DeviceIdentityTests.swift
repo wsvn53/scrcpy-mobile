@@ -253,5 +253,92 @@ struct DeviceIdentityTests {
         #expect(zhDict["Brand Xiaomi"] == "小米")
         #expect(zhDict["Brand Samsung"] == "三星")
         #expect(zhDict["Identify Device"] == "识别设备信息")
+        #expect(zhDict["Identified: %@"] == "已识别：%@")
+        #expect(zhDict["Unable to reach device. Check IP, port, and wireless debugging."]?.isEmpty == false)
+        #expect(zhDict["Device unauthorized. Please allow USB/wireless debugging on Android."]?.isEmpty == false)
+        #expect(zhDict["VNC device name will be detected automatically after connecting."]?.isEmpty == false)
+    }
+
+    // MARK: - 7. Regression Tests: adb-mobile Heap Garbage & Lossy UTF-8 Decoding
+
+    @Test func adbLossyUTF8Decoder_preservesValidCJKDespiteInvalidTailBytes() {
+        // Reproduces real-device adb-mobile `capture_printf` non-null-terminated chunk bug:
+        // valid UTF-8 sentinel payload followed by stray invalid UTF-8 heap bytes (0x80, 0xFF, 0xFE).
+        var rawBytes = Array("@@IDK:manufacturer=OnePlus@@\n".utf8)
+        rawBytes.append(contentsOf: [0xFF, 0xFE, 0x80, 0xC0])
+        rawBytes.append(contentsOf: Array("@@IDK:oplus_marketname=一加 13T@@\n".utf8))
+        rawBytes.append(contentsOf: [0xE4, 0x20, 0xF5])
+        rawBytes.append(contentsOf: Array("@@IDK:settings_device_name=风火轮@@\n".utf8))
+
+        let decoded: String = rawBytes.withUnsafeBufferPointer { buf in
+            let ptr = UnsafeRawPointer(buf.baseAddress!).assumingMemoryBound(to: CChar.self)
+            return ADBClient.lossyUTF8String(fromBytes: ptr, length: buf.count)
+        }
+
+        #expect(!decoded.isEmpty)
+        #expect(decoded.contains("@@IDK:manufacturer=OnePlus@@"))
+        #expect(decoded.contains("@@IDK:oplus_marketname=一加 13T@@"))
+        #expect(decoded.contains("@@IDK:settings_device_name=风火轮@@"))
+    }
+
+    @Test func parseADBGetpropOutput_sentinelAndGarbagePrefixedOnePlus13T() {
+        // Case 1: Sentinel output with arbitrary heap/argv garbage interleaved between chunks
+        let sentinelCorrupted = """
+        vzm|`\u{FFFD}garbage@@IDK:manufacturer=OnePlus@@trailing_heap_bytes
+        $(getprop ro.product.manufacturer)@@IDK:brand=OnePlus@@
+        @@IDK:model=PKX110@@garbage@@IDK:oplus_marketname=一加 13T@@
+        junk@@IDK:os_version=17@@@@IDK:settings_device_name=风火轮@@
+        @@IDK:settings_bluetooth_name=vivo_3f9a2c@@
+        """
+        let identity = DeviceIdentityResolver.parseADBGetpropOutput(sentinelCorrupted)
+        #expect(identity != nil)
+        #expect(identity?.resolvedManufacturer == "OnePlus")
+        #expect(identity?.model == "PKX110")
+        #expect(identity?.marketName == "一加 13T")
+        #expect(identity?.resolvedModelDisplay == "一加 13T")
+        #expect(identity?.distinctModelCode == "PKX110")
+        #expect(identity?.resolvedDeviceName == "风火轮")
+        #expect(identity?.osVersion == "17")
+
+        // Case 2: Legacy non-sentinel lines prefixed with chunk-tail garbage (exact real-device pattern)
+        let garbagePrefixed = """
+        vzm|`x>Mmanufacturer=OnePlus
+        $(getprop ro.product.manufacturer); echo brand=$(getprop ro.product.brand)oplus_marketname=一加 13T
+        $(getprop ro.product.model)model=PKX110
+        garbage_prefix_os_version=17
+        garbage_prefix_settings_device_name=风火轮
+        """
+        let recovered = DeviceIdentityResolver.parseADBGetpropOutput(garbagePrefixed)
+        #expect(recovered?.resolvedManufacturer == "OnePlus")
+        #expect(recovered?.marketName == "一加 13T")
+        #expect(recovered?.model == "PKX110")
+        #expect(recovered?.osVersion == "17")
+        #expect(recovered?.resolvedDeviceName == "风火轮")
+    }
+
+    @Test func parseADBDeviceState_andProbeCommandSafety() {
+        let output = """
+        List of devices attached
+        192.168.1.223:5555     device product:PKX110 model:PKX110 device:OP60F5L1 transport_id:1
+        192.168.1.224:5555     unauthorized transport_id:2
+        192.168.1.225:5555     offline transport_id:3
+        """
+        #expect(DeviceIdentityResolver.parseADBDeviceState(output, matchingSerial: "192.168.1.223:5555") == .device)
+        #expect(DeviceIdentityResolver.parseADBDeviceState(output, matchingSerial: "192.168.1.224:5555") == .unauthorized)
+        #expect(DeviceIdentityResolver.parseADBDeviceState(output, matchingSerial: "192.168.1.225:5555") == .offline)
+        #expect(DeviceIdentityResolver.parseADBDeviceState(output, matchingSerial: "192.168.1.99:5555") == .notFound)
+
+        // Ensure fast getprop command uses sentinels, strips `%` to avoid capture_printf format bugs,
+        // and does NOT invoke slow `settings` binary.
+        #expect(DeviceIdentityResolver.adbFastGetpropShellCommand.contains("@@IDK:"))
+        #expect(DeviceIdentityResolver.adbFastGetpropShellCommand.contains("tr -d '%'"))
+        #expect(!DeviceIdentityResolver.adbFastGetpropShellCommand.contains("settings get"))
+        #expect(DeviceIdentityResolver.adbDeviceNameShellCommand.contains("@@IDK:settings_device_name="))
+        #expect(DeviceIdentityResolver.adbDeviceNameShellCommand.contains("tr -d '%'"))
+
+        // Error classifier verifies actionable failure reasons
+        #expect(DeviceIdentityProbeService.classifyADBErrorOutput("error: device unauthorized.") == .unauthorized)
+        #expect(DeviceIdentityProbeService.classifyADBErrorOutput("error: device offline") == .offline)
+        #expect(DeviceIdentityProbeService.classifyADBErrorOutput("failed to connect to 192.168.1.50:5555") == .unreachable)
     }
 }

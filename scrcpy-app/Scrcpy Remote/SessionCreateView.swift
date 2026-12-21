@@ -34,6 +34,9 @@ struct SessionCreateView: View {
     @State private var enableADBaudio: Bool = false
     @State private var startNewDisplay: Bool = false
     @State private var isProbingIdentity: Bool = false
+    @State private var recognizedIdentity: DeviceIdentity? = nil
+    @State private var identityProbeStatusMessage: String? = nil
+    @State private var identityProbeSucceeded: Bool = true
     private let isEditMode: Bool
     
     // Check if ADB is auto-selected based on input (not forced by user)
@@ -84,16 +87,29 @@ struct SessionCreateView: View {
         _enableVNCaudio = State(initialValue: sessionModel.vncOptions.enableAudio)
         _enableADBaudio = State(initialValue: sessionModel.adbOptions.enableAudio)
         _startNewDisplay = State(initialValue: sessionModel.adbOptions.startNewDisplay)
+        _recognizedIdentity = State(initialValue: sessionModel.effectiveIdentity)
         isEditMode = true
+    }
+
+    private var currentBrandProfile: DeviceBrandProfile {
+        DeviceIdentityResolver.brandProfile(
+            for: recognizedIdentity?.resolvedManufacturer,
+            deviceType: effectiveDeviceType
+        )
+    }
+
+    private var canProbeIdentity: Bool {
+        !hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        isValidPort(portInput)
     }
     
     private var formContent: some View {
         Form {
-            if let identity = sessionModel.effectiveIdentity, !identity.isEmpty {
+            if let identity = recognizedIdentity, !identity.isEmpty {
                 Section(header: Text("Recognized Device")) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 12) {
-                            let profile = sessionModel.brandProfile
+                            let profile = currentBrandProfile
                             ZStack {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .fill(profile.accentColor.opacity(0.16))
@@ -106,30 +122,36 @@ struct SessionCreateView: View {
                                 Text(identity.resolvedDeviceName ?? identity.resolvedModelDisplay ?? profile.localizedDisplayName)
                                     .font(.headline)
                                     .foregroundColor(.primary)
-                                if let summary = identity.summarySubtitle(excludingTitle: identity.resolvedDeviceName) {
+                                if isProbingIdentity {
+                                    HStack(spacing: 5) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                        Text("Identifying device...")
+                                            .font(.caption)
+                                            .foregroundColor(.accentColor)
+                                    }
+                                } else if let summary = identity.summarySubtitle(excludingTitle: identity.resolvedDeviceName) {
                                     Text(summary)
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
                             }
                             Spacer()
-                            if isEditMode {
-                                Button {
-                                    ScrcpyHaptics.lightImpact()
-                                    probeCurrentDeviceIdentity()
-                                } label: {
-                                    if isProbingIdentity {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                    } else {
-                                        Image(systemName: "arrow.clockwise")
-                                            .font(.subheadline.weight(.semibold))
-                                    }
+                            Button {
+                                ScrcpyHaptics.lightImpact()
+                                probeCurrentDeviceIdentity()
+                            } label: {
+                                if isProbingIdentity {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
                                 }
-                                .buttonStyle(.borderless)
-                                .disabled(isProbingIdentity)
-                                .accessibilityLabel(Text("Identify Device"))
                             }
+                            .buttonStyle(.borderless)
+                            .disabled(isProbingIdentity || !canProbeIdentity)
+                            .accessibilityLabel(Text("Identify Device"))
                         }
 
                         Divider()
@@ -149,6 +171,19 @@ struct SessionCreateView: View {
                         }
                         if let osVer = identity.osVersion {
                             deviceMetadataRow(label: LocalizedStringKey("Android Version"), value: "Android \(osVer)")
+                        }
+
+                        if let statusMessage = identityProbeStatusMessage {
+                            HStack(spacing: 6) {
+                                Image(systemName: identityProbeSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(identityProbeSucceeded ? .green : .orange)
+                                Text(statusMessage)
+                                    .font(.caption)
+                                    .foregroundColor(identityProbeSucceeded ? .secondary : .orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.top, 2)
                         }
                     }
                     .padding(.vertical, 4)
@@ -172,6 +207,40 @@ struct SessionCreateView: View {
                     .autocapitalization(.none)
                 TextField("Port", text: $portInput)
                     .keyboardType(.numberPad)
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    probeCurrentDeviceIdentity()
+                } label: {
+                    HStack(spacing: 8) {
+                        if isProbingIdentity {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Identifying device...")
+                                .foregroundColor(.secondary)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .foregroundColor(.accentColor)
+                            Text("Identify Device")
+                                .foregroundColor(.accentColor)
+                        }
+                        Spacer()
+                    }
+                }
+                .disabled(isProbingIdentity || !canProbeIdentity)
+
+                if (recognizedIdentity == nil || recognizedIdentity?.isEmpty == true),
+                   let statusMessage = identityProbeStatusMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: identityProbeSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundColor(identityProbeSucceeded ? .green : .orange)
+                        Text(statusMessage)
+                            .font(.caption)
+                            .foregroundColor(identityProbeSucceeded ? .secondary : .orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
                 
                 // Show force VNC mode option when ADB is auto-selected
@@ -485,6 +554,7 @@ struct SessionCreateView: View {
                 enableVNCaudio = sessionModel.vncOptions.enableAudio
                 enableADBaudio = sessionModel.adbOptions.enableAudio
                 startNewDisplay = sessionModel.adbOptions.startNewDisplay
+                recognizedIdentity = sessionModel.effectiveIdentity
             }
             .onChange(of: hostInput) { newValue in
                 // If user types explicit scheme, ignore any previous force toggle
@@ -717,11 +787,43 @@ struct SessionCreateView: View {
     }
 
     private func probeCurrentDeviceIdentity() {
+        guard canProbeIdentity else {
+            identityProbeSucceeded = false
+            identityProbeStatusMessage = DeviceIdentityProbeFailureReason.invalidEndpoint.localizedMessage
+            return
+        }
+
         isProbingIdentity = true
-        DeviceIdentityProbeService.shared.refreshIdentity(for: sessionModel) { identity in
+        identityProbeStatusMessage = nil
+
+        let trimmedHost = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPort = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(
+            for: sessionModel,
+            overrideHost: trimmedHost,
+            overridePort: trimmedPort,
+            overrideDeviceType: effectiveDeviceType,
+            overrideUseTailscale: useTailscale,
+            persistToStore: isEditMode
+        ) { outcome in
             isProbingIdentity = false
-            if let identity = identity, !identity.isEmpty {
-                sessionModel.deviceIdentity = sessionModel.deviceIdentity?.merged(with: identity) ?? identity
+            switch outcome {
+            case .success(let identity):
+                let merged = sessionModel.deviceIdentity?.merged(with: identity) ?? identity
+                sessionModel.deviceIdentity = merged
+                recognizedIdentity = merged
+                identityProbeSucceeded = true
+                let summary = merged.summarySubtitle() ?? merged.resolvedDeviceName ?? merged.resolvedModelDisplay ?? trimmedHost
+                identityProbeStatusMessage = String(
+                    format: NSLocalizedString("Identified: %@", comment: "Device identity probe succeeded banner"),
+                    summary
+                )
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            case .failure(let reason):
+                identityProbeSucceeded = false
+                identityProbeStatusMessage = reason.localizedMessage
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
             }
         }
     }
