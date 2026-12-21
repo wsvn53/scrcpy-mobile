@@ -110,6 +110,7 @@ struct SessionsView: View {
     var onDeleteSession: ((UUID) -> Void)?
     var onConnectSession: ((ScrcpySession) -> Void)?
     var onConnectVirtualDesktop: ((ScrcpySession) -> Void)? = nil
+    var onOpenAppLauncher: ((ScrcpySession) -> Void)? = nil
     var onEditSession: ((ScrcpySession) -> Void)?
     var onDuplicateSession: ((ScrcpySession) -> Void)?
     var onCreateSession: (() -> Void)? = nil
@@ -275,6 +276,9 @@ struct SessionsView: View {
                                     },
                                     onConnectVirtualDesktop: {
                                         onConnectVirtualDesktop?(session)
+                                    },
+                                    onOpenAppLauncher: {
+                                        onOpenAppLauncher?(session)
                                     },
                                     onTapLatency: {
                                         guard testingLatencySessionId == nil else { return }
@@ -876,6 +880,7 @@ private struct SessionHomeCardView: View {
 
     let onConnect: () -> Void
     let onConnectVirtualDesktop: () -> Void
+    let onOpenAppLauncher: () -> Void
     let onTapLatency: () -> Void
     let onEdit: () -> Void
     let onRefreshIdentity: () -> Void
@@ -1050,8 +1055,28 @@ private struct SessionHomeCardView: View {
                         .disabled(isProbingIdentity)
                         .accessibilityLabel(Text("Identify Device"))
 
+                        if session.sessionModel.deviceType == .adb {
+                            Button(action: onOpenAppLauncher) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "square.grid.2x2.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("Apps")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 10)
+                                .frame(height: 34)
+                                .adaptiveGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Apps & Multi-Window"))
+                        }
+
                         Menu {
                             if session.sessionModel.deviceType == .adb {
+                                Button(action: onOpenAppLauncher) {
+                                    Label("Apps & Multi-Window", systemImage: "square.grid.2x2.fill")
+                                }
                                 Button(action: onConnectVirtualDesktop) {
                                     Label("Open in Virtual Desktop (DeX)", systemImage: "macwindow.on.rectangle")
                                 }
@@ -1116,6 +1141,9 @@ private struct SessionHomeCardView: View {
                 Label("Connect Session", systemImage: "play.fill")
             }
             if session.sessionModel.deviceType == .adb {
+                Button(action: onOpenAppLauncher) {
+                    Label("Apps & Multi-Window", systemImage: "square.grid.2x2.fill")
+                }
                 Button(action: onConnectVirtualDesktop) {
                     Label("Open in Virtual Desktop (DeX)", systemImage: "macwindow.on.rectangle")
                 }

@@ -364,7 +364,10 @@ struct ScreenshotHardwareKeyIPadTests {
         let photoDesc = info["NSPhotoLibraryAddUsageDescription"] as? String
         #expect(photoDesc?.isEmpty == false)
 
-        let ipadOrientations = info["UISupportedInterfaceOrientations~ipad"] as? [String] ?? []
+        let rawPlist = NSDictionary(contentsOf: appBundle.bundleURL.appendingPathComponent("Info.plist")) as? [String: Any]
+        let ipadOrientations = (info["UISupportedInterfaceOrientations~ipad"] as? [String])
+            ?? (rawPlist?["UISupportedInterfaceOrientations~ipad"] as? [String])
+            ?? []
         #expect(ipadOrientations.contains("UIInterfaceOrientationPortrait"))
         #expect(ipadOrientations.contains("UIInterfaceOrientationPortraitUpsideDown"))
         #expect(ipadOrientations.contains("UIInterfaceOrientationLandscapeLeft"))

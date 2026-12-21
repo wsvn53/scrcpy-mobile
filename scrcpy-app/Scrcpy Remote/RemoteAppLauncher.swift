@@ -461,39 +461,7 @@ struct RemoteAppLauncherSheet: View {
                             .foregroundColor(.secondary)
                     } else {
                         ForEach(filteredApps) { app in
-                            Button {
-                                handleAppTap(app)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill((app.isSystemApp ? Color.secondary : Color.accentColor).opacity(0.14))
-                                            .frame(width: 36, height: 36)
-                                        Image(systemName: app.isSystemApp ? "gearshape.fill" : "app.fill")
-                                            .font(.system(size: 16, weight: .semibold))
-                                            .foregroundColor(app.isSystemApp ? .secondary : .accentColor)
-                                    }
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(app.displayName)
-                                            .font(.body.weight(.medium))
-                                            .foregroundColor(.primary)
-                                            .lineLimit(1)
-                                        Text(app.packageName)
-                                            .font(.caption.monospaced())
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                    }
-
-                                    Spacer()
-
-                                    Image(systemName: isSelectionOnlyMode ? "checkmark.circle" : "arrow.up.forward.app")
-                                        .font(.subheadline)
-                                        .foregroundColor(.accentColor)
-                                }
-                                .padding(.vertical, 2)
-                            }
-                            .buttonStyle(.plain)
+                            remoteAppRow(app)
                         }
                     }
                 }
@@ -568,6 +536,100 @@ struct RemoteAppLauncherSheet: View {
             }
             .padding(.vertical, 2)
         }
+    }
+
+    @ViewBuilder
+    private func remoteAppRow(_ app: RemoteAndroidApp) -> some View {
+        let row = Button {
+            handleAppTap(app)
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(AppBadgeColorPalette.gradient(for: app.packageName))
+                        .frame(width: 36, height: 36)
+                    if let symbol = AppBadgeColorPalette.symbolName(for: app.packageName, isSystemApp: app.isSystemApp) {
+                        Image(systemName: symbol)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                    } else {
+                        Text(String(app.displayName.prefix(1)).uppercased())
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.white)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(app.displayName)
+                        .font(.body.weight(.medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text(app.packageName)
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: isSelectionOnlyMode ? "checkmark.circle" : "arrow.up.forward.app")
+                    .font(.subheadline)
+                    .foregroundColor(.accentColor)
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !isSelectionOnlyMode, let payload = buildMultiWindowPayload(for: app) {
+                Button {
+                    onDismiss()
+                    MultiWindowVirtualAppOpener.open(payload: payload)
+                } label: {
+                    Label("Open in New Window", systemImage: "macwindow.badge.plus")
+                }
+            }
+            Button {
+                handleAppTap(app)
+            } label: {
+                Label("Open in Current Display", systemImage: "arrow.up.forward.app")
+            }
+        }
+
+        if !isSelectionOnlyMode, UIApplication.shared.supportsMultipleScenes, let payload = buildMultiWindowPayload(for: app) {
+            row.onDrag {
+                payload.toItemProvider()
+            }
+        } else {
+            row
+        }
+    }
+
+    private func buildMultiWindowPayload(for app: RemoteAndroidApp) -> VirtualAppWindowPayload? {
+        let manager = SessionConnectionManager.shared
+        guard let session = manager.currentSession else {
+            let parts = deviceSerial.split(separator: ":")
+            guard parts.count == 2 else { return nil }
+            return VirtualAppWindowPayload(
+                sessionID: UUID(),
+                host: String(parts[0]),
+                port: String(parts[1]),
+                packageName: app.packageName,
+                appLabel: app.displayName,
+                deviceDisplayName: deviceSerial,
+                useTailscale: false,
+                forceStopBeforeStart: forceMoveToVirtualDisplay
+            )
+        }
+        return VirtualAppWindowPayload(
+            sessionID: session.id,
+            host: session.hostReal,
+            port: session.port,
+            packageName: app.packageName,
+            appLabel: app.displayName,
+            deviceDisplayName: session.displayTitle,
+            useTailscale: session.useTailscale,
+            forceStopBeforeStart: forceMoveToVirtualDisplay
+        )
     }
 
     private func handleAppTap(_ app: RemoteAndroidApp) {

@@ -58,6 +58,7 @@ struct MainContentView: View {
     @State private var isNearbyDevicesPresented = false
     @State private var isNewActionPresented = false
     @State private var editingSession: ScrcpySession? = nil
+    @State private var appLauncherSession: ScrcpySession? = nil
     @State private var savedSessions: [ScrcpySession] = []
     @State private var currentStatusMessage: String?
     @State private var isNavigationBarHidden: Bool = false
@@ -220,6 +221,10 @@ struct MainContentView: View {
                 },
                 onConnectVirtualDesktop: { session in
                     connectToSession(session, virtualDesktopOverride: true)
+                },
+                onOpenAppLauncher: { session in
+                    ScrcpyHaptics.lightImpact()
+                    appLauncherSession = session
                 },
                 onEditSession: { session in
                     print("Editing session:", session.title)
@@ -450,6 +455,20 @@ struct MainContentView: View {
                             .environmentObject(appSettings)
                             .adaptiveIPadSheetSizing()
                     }
+                    .sheet(item: $appLauncherSession) { item in
+                        DeviceAppLauncherView(
+                            sessionID: item.sessionModel.id,
+                            host: item.sessionModel.hostReal,
+                            port: item.sessionModel.port,
+                            deviceDisplayName: item.title,
+                            useTailscale: item.sessionModel.useTailscale,
+                            mode: .multiWindowLauncher,
+                            onDismiss: {
+                                appLauncherSession = nil
+                            }
+                        )
+                        .adaptiveIPadSheetSizing()
+                    }
                     .onReceive(NotificationCenter.default.publisher(for: .startSchemeConnection)) { notification in
                         guard let session = notification.userInfo?["session"] as? ScrcpySessionModel else {
                             return
@@ -624,6 +643,20 @@ struct MainContentView: View {
                         SessionCreateView(sessionModel: item.sessionModel)
                             .environmentObject(appSettings)
                             .adaptiveIPadSheetSizing()
+                    }
+                    .sheet(item: $appLauncherSession) { item in
+                        DeviceAppLauncherView(
+                            sessionID: item.sessionModel.id,
+                            host: item.sessionModel.hostReal,
+                            port: item.sessionModel.port,
+                            deviceDisplayName: item.title,
+                            useTailscale: item.sessionModel.useTailscale,
+                            mode: .multiWindowLauncher,
+                            onDismiss: {
+                                appLauncherSession = nil
+                            }
+                        )
+                        .adaptiveIPadSheetSizing()
                     }
                     .onAppear {
                         if savedSessions.isEmpty {

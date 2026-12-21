@@ -1,0 +1,419 @@
+//
+//  NativeMultiWindowVirtualAppTests.swift
+//  Scrcpy Remote Tests
+//
+//  Comprehensive physical-device unit tests for the SDL-free Native Multi-Window
+//  Virtual App Engine & iPadOS Drag-to-Create Window experience:
+//  1. ADB local daemon socket protocol encoding & status parsing.
+//  2. scrcpy v4.0 server launch command builder & virtual display ID log extraction.
+//  3. scrcpy v4.0 stream protocol header parsing (64B device meta, 4B codec id,
+//     12B session packet with MSB=1, 12B media packet with config/keyframe/PTS).
+//  4. Exact scrcpy v4.0 control message binary serialization (`control_msg.c` parity):
+//     INJECT_KEYCODE, INJECT_TEXT, INJECT_TOUCH_EVENT, INJECT_SCROLL_EVENT,
+//     BACK_OR_SCREEN_ON, SET_CLIPBOARD, ROTATE_DEVICE, START_APP, RESET_VIDEO, RESIZE_DISPLAY.
+//  5. Annex-B -> AVCC/HVCC NAL extraction, length-prefixed packing, real H.264
+//     `CMVideoFormatDescription` creation, and low-latency `CMSampleBuffer` assembly.
+//  6. Multi-instance `scid` & port isolation allocator (zero collisions across concurrent windows).
+//  7. `VirtualAppWindowPayload` + `NSUserActivity` drag-and-drop serialization & `Info.plist` checks.
+//  8. Multi-touch viewport coordinate mapping & debounced resize threshold checks.
+//
+
+import CoreMedia
+import Foundation
+import Testing
+import UIKit
+@testable import Scrcpy_Remote
+
+@Suite(.serialized)
+struct NativeMultiWindowVirtualAppTests {
+
+    // MARK: - 1. ADB Local Daemon Protocol
+
+    @Test func adbSocketProtocol_encodesHexLengthPrefixCorrectly() {
+        let cmd = "host:transport:192.168.1.50:5555"
+        let encoded = ADBSocketProtocol.encodeCommand(cmd)
+        let text = String(decoding: encoded, as: UTF8.self)
+        #expect(text == "0020host:transport:192.168.1.50:5555")
+    }
+
+    @Test func adbSocketProtocol_parsesOkayAndFailStatuses() {
+        #expect(ADBSocketProtocol.parseStatus(from: Data("OKAY".utf8)) == .okay)
+
+        let failPayload = Data("FAIL0010device not found".utf8)
+        #expect(ADBSocketProtocol.parseStatus(from: failPayload) == .fail("device not found"))
+
+        #expect(ADBSocketProtocol.parseStatus(from: Data("OK".utf8)) == nil)
+    }
+
+    // MARK: - 2. scrcpy v4.0 Server Command Builder & Display ID Log Parser
+
+    @Test func serverCommandBuilder_buildsSafeConcurrentV4Command() {
+        let spec = VirtualDisplaySpec(width: 1120, height: 1488, dpi: 220)
+        let config = ScrcpyV4ServerLaunchConfig(
+            scid: 0x0A1B2C3D,
+            displaySpec: spec,
+            videoCodec: .h265,
+            videoBitRate: 8_000_000,
+            maxFPS: 60,
+            vdDestroyContent: false,
+            keepActive: true
+        )
+
+        let cmd = config.buildShellCommand()
+        #expect(cmd.contains("CLASSPATH=/data/local/tmp/scrcpy-server.jar"))
+        #expect(cmd.contains("com.genymobile.scrcpy.Server 4.0"))
+        #expect(cmd.contains("scid=0a1b2c3d"))
+        #expect(cmd.contains("video=true"))
+        #expect(cmd.contains("audio=false"))
+        #expect(cmd.contains("control=true"))
+        #expect(cmd.contains("tunnel_forward=true"))
+        #expect(cmd.contains("new_display=1120x1488/220"))
+        #expect(cmd.contains("flex_display=true"))
+        #expect(cmd.contains("display_ime_policy=local"))
+        #expect(cmd.contains("vd_destroy_content=false"))
+        #expect(cmd.contains("power_on=false"))
+        #expect(cmd.contains("cleanup=false"))
+        #expect(cmd.contains("video_codec=h265"))
+        #expect(cmd.contains("video_bit_rate=8000000"))
+        #expect(cmd.contains("max_fps=60"))
+        #expect(cmd.contains("keep_active=true"))
+    }
+
+    @Test func serverLogParser_extractsVirtualDisplayId() {
+        let logLine = "[server] INFO: New display: 1200x1600/220 (id=7)"
+        #expect(ScrcpyV4ServerLaunchConfig.parseVirtualDisplayId(fromServerLogLine: logLine) == "7")
+        #expect(ScrcpyV4ServerLaunchConfig.parseVirtualDisplayId(fromServerLogLine: "[server] INFO: Device: OnePlus 13T") == nil)
+    }
+
+    // MARK: - 3. scrcpy v4.0 Video Stream Framing Parser
+
+    @Test func streamParser_decodesDeviceNameMeta() {
+        var meta = Data(repeating: 0, count: 64)
+        let nameBytes = Array("OnePlus 13T".utf8)
+        meta.replaceSubrange(0..<nameBytes.count, with: nameBytes)
+        #expect(ScrcpyV4StreamParser.parseDeviceName(from: meta) == "OnePlus 13T")
+        #expect(ScrcpyV4StreamParser.parseDeviceName(from: Data(repeating: 0, count: 16)) == nil)
+    }
+
+    @Test func streamParser_decodesCodecIdentifiers() {
+        #expect(ScrcpyV4StreamParser.parseCodecId(from: Data([0x68, 0x32, 0x36, 0x34])) == .h264)
+        #expect(ScrcpyV4StreamParser.parseCodecId(from: Data([0x68, 0x32, 0x36, 0x35])) == .h265)
+        #expect(ScrcpyV4StreamParser.parseCodecId(from: Data([0x00, 0x61, 0x76, 0x31])) == .av1)
+        #expect(ScrcpyV4StreamParser.parseCodecId(from: Data([0x00, 0x00, 0x00, 0x00])) == .disabled)
+        #expect(ScrcpyV4StreamParser.parseCodecId(from: Data([0x00, 0x00, 0x00, 0x01])) == .configError)
+    }
+
+    @Test func streamParser_decodesV4SessionPacketHeader() {
+        // MSB=1, client_resized=1, width=1280 (0x00000500), height=960 (0x000003C0)
+        let header = Data([
+            0x80, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x03, 0xC0
+        ])
+        let parsed = ScrcpyV4StreamParser.parsePacketHeader(from: header)
+        #expect(parsed == .session(width: 1280, height: 960, isClientResized: true))
+    }
+
+    @Test func streamParser_decodesV4ConfigAndKeyFrameMediaHeaders() {
+        // Config packet: bit 62 set (0x40), packet size = 42 (0x2A)
+        let configHeader = Data([
+            0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x2A
+        ])
+        #expect(
+            ScrcpyV4StreamParser.parsePacketHeader(from: configHeader)
+                == .media(ptsUs: 0, isConfig: true, isKeyFrame: false, packetSize: 42)
+        )
+
+        // Keyframe media packet: bit 61 set (0x20), PTS = 0x0000_0000_0001_86A0 (100_000 us), size = 4096 (0x1000)
+        let keyFrameHeader = Data([
+            0x20, 0x00, 0x00, 0x00, 0x00, 0x01, 0x86, 0xA0,
+            0x00, 0x00, 0x10, 0x00
+        ])
+        #expect(
+            ScrcpyV4StreamParser.parsePacketHeader(from: keyFrameHeader)
+                == .media(ptsUs: 100_000, isConfig: false, isKeyFrame: true, packetSize: 4096)
+        )
+    }
+
+    // MARK: - 4. scrcpy v4.0 Control Message Binary Serialization (exact `control_msg.c` parity)
+
+    @Test func controlEncoder_injectKeycodeExactBytes() {
+        let data = ScrcpyV4ControlMessageEncoder.injectKeycode(
+            action: .down,
+            keycode: AndroidKeycode.home.rawValue,
+            repeatCount: 0,
+            metaState: 0
+        )
+        #expect(data.count == 14)
+        #expect([UInt8](data) == [
+            0x00, // SC_CONTROL_MSG_TYPE_INJECT_KEYCODE
+            0x00, // ACTION_DOWN
+            0x00, 0x00, 0x00, 0x03, // KEYCODE_HOME = 3
+            0x00, 0x00, 0x00, 0x00, // repeat = 0
+            0x00, 0x00, 0x00, 0x00  // metastate = 0
+        ])
+    }
+
+    @Test func controlEncoder_injectTouchExact32Bytes() {
+        let data = ScrcpyV4ControlMessageEncoder.injectTouch(
+            action: .down,
+            pointerId: 7,
+            x: 540,
+            y: 960,
+            screenWidth: 1080,
+            screenHeight: 1920,
+            pressure: 1.0,
+            actionButton: 0,
+            buttons: 0
+        )
+        #expect(data.count == 32)
+        #expect([UInt8](data) == [
+            0x02, // SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT
+            0x00, // ACTION_DOWN
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, // pointerId = 7
+            0x00, 0x00, 0x02, 0x1C, // x = 540
+            0x00, 0x00, 0x03, 0xC0, // y = 960
+            0x04, 0x38,             // width = 1080
+            0x07, 0x80,             // height = 1920
+            0xFF, 0xFF,             // pressure = 1.0 -> u16fp 0xFFFF
+            0x00, 0x00, 0x00, 0x00, // actionButton = 0
+            0x00, 0x00, 0x00, 0x00  // buttons = 0
+        ])
+    }
+
+    @Test func controlEncoder_injectScrollExact21Bytes() {
+        let data = ScrcpyV4ControlMessageEncoder.injectScroll(
+            x: 300,
+            y: 400,
+            screenWidth: 1200,
+            screenHeight: 1600,
+            hScroll: 0.0,
+            vScroll: 16.0,
+            buttons: 0
+        )
+        #expect(data.count == 21)
+        #expect([UInt8](data) == [
+            0x03,                   // SC_CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT
+            0x00, 0x00, 0x01, 0x2C, // x = 300
+            0x00, 0x00, 0x01, 0x90, // y = 400
+            0x04, 0xB0,             // width = 1200
+            0x06, 0x40,             // height = 1600
+            0x00, 0x00,             // hscroll = 0
+            0x7F, 0xFF,             // vscroll = +16 -> norm +1.0 -> i16fp 0x7FFF
+            0x00, 0x00, 0x00, 0x00  // buttons = 0
+        ])
+    }
+
+    @Test func controlEncoder_resizeDisplayStartAppAndRotateExactBytes() {
+        // RESIZE_DISPLAY = type 21 (0x15), 5 bytes total
+        let resize = ScrcpyV4ControlMessageEncoder.resizeDisplay(width: 1280, height: 800)
+        #expect([UInt8](resize) == [0x15, 0x05, 0x00, 0x03, 0x20])
+
+        // START_APP = type 16 (0x10), 1-byte tiny length prefix + UTF-8 bytes
+        let startApp = ScrcpyV4ControlMessageEncoder.startApp(name: "+com.tencent.mm")
+        #expect(startApp[0] == 16)
+        #expect(startApp[1] == 15)
+        #expect(String(decoding: startApp.dropFirst(2), as: UTF8.self) == "+com.tencent.mm")
+
+        // ROTATE_DEVICE = type 11 (0x0B), 1 byte
+        #expect([UInt8](ScrcpyV4ControlMessageEncoder.rotateDevice()) == [0x0B])
+
+        // RESET_VIDEO = type 17 (0x11), 1 byte
+        #expect([UInt8](ScrcpyV4ControlMessageEncoder.resetVideo()) == [0x11])
+
+        // BACK_OR_SCREEN_ON = type 4 (0x04), 2 bytes
+        #expect([UInt8](ScrcpyV4ControlMessageEncoder.backOrScreenOn(action: .down)) == [0x04, 0x00])
+    }
+
+    @Test func controlEncoder_truncatesUTF8SafelyWithoutSplittingMultibyteChars() {
+        // Each Chinese character is 3 UTF-8 bytes; truncating to 5 bytes should cleanly yield 1 char (3 bytes)
+        let truncated = ScrcpyV4ControlMessageEncoder.truncatedUTF8("你好世界", maxBytes: 5)
+        #expect(truncated.count == 3)
+        #expect(String(data: truncated, encoding: .utf8) == "你")
+    }
+
+    // MARK: - 5. Annex-B -> AVCC Conversion & Real CMVideoFormatDescription / CMSampleBuffer
+
+    @Test func annexBAssembler_extractsMixed3And4ByteStartCodesAndPacksAVCC() {
+        let annexB = Data([
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80
+        ])
+        let units = NativeAnnexBVideoAssembler.extractAnnexBNALUnits(from: annexB)
+        #expect(units.count == 2)
+        #expect([UInt8](units[0]) == [0x67, 0x42, 0x00, 0x1E])
+        #expect([UInt8](units[1]) == [0x68, 0xCE, 0x38, 0x80])
+
+        let avcc = NativeAnnexBVideoAssembler.packLengthPrefixedNALUnits(units)
+        #expect([UInt8](avcc) == [
+            0x00, 0x00, 0x00, 0x04, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x04, 0x68, 0xCE, 0x38, 0x80
+        ])
+    }
+
+    @Test func annexBAssembler_createsValidH264FormatDescriptionAndSampleBuffer() {
+        let assembler = NativeAnnexBVideoAssembler(codec: .h264)
+
+        // Valid minimal H.264 Baseline Profile SPS (16x16) + PPS
+        let validSPS: [UInt8] = [
+            0x67, 0x42, 0xC0, 0x0A, 0xDA, 0x0F, 0x0A, 0x68, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0C, 0x83, 0xC4, 0x89, 0x65, 0x80
+        ]
+        let validPPS: [UInt8] = [0x68, 0xCE, 0x3C, 0x80]
+
+        var configPacket = Data([0x00, 0x00, 0x00, 0x01])
+        configPacket.append(contentsOf: validSPS)
+        configPacket.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        configPacket.append(contentsOf: validPPS)
+
+        let configResult = assembler.ingestPacket(configPacket, ptsUs: 0, isConfig: true, isKeyFrame: false)
+        #expect(configResult == nil)
+        #expect(assembler.formatDescription != nil)
+
+        if let desc = assembler.formatDescription {
+            #expect(CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_H264)
+            let dims = CMVideoFormatDescriptionGetDimensions(desc)
+            #expect(dims.width > 0 && dims.height > 0)
+        }
+
+        // Feed an IDR slice packet and verify CMSampleBuffer output with DisplayImmediately = true
+        let idrPacket = Data([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33])
+        let sample = assembler.ingestPacket(idrPacket, ptsUs: 33_333, isConfig: false, isKeyFrame: true)
+        #expect(sample != nil)
+
+        if let sample {
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+            #expect(pts.value == 33_333 && pts.timescale == 1_000_000)
+
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+            let displayImmediately = attachments?.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool
+            let notSync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool
+            #expect(displayImmediately == true)
+            #expect(notSync == nil || notSync == false)
+        }
+
+        // Feed a non-IDR P-frame and verify NotSync attachment is marked true
+        let pFramePacket = Data([0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11])
+        let pSample = assembler.ingestPacket(pFramePacket, ptsUs: 66_666, isConfig: false, isKeyFrame: false)
+        #expect(pSample != nil)
+        if let pSample {
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(pSample, createIfNecessary: false) as? [[CFString: Any]]
+            let notSync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool
+            #expect(notSync == true)
+        }
+    }
+
+    // MARK: - 6. Multi-Instance SCID & Port Isolation Allocator
+
+    @Test func resourceAllocator_isolatesConcurrentSCIDsAndPorts() {
+        let allocator = NativeVirtualAppResourceAllocator(portRange: 29100...29105)
+
+        var scids = Set<UInt32>()
+        for _ in 0..<24 {
+            let id = allocator.allocateSCID()
+            #expect(id > 0 && id <= 0x7FFF_FFFE)
+            #expect(!scids.contains(id))
+            scids.insert(id)
+        }
+        #expect(allocator.activeSCIDCount() == 24)
+
+        let sockName = NativeVirtualAppResourceAllocator.socketName(forSCID: 0x000012AB)
+        #expect(sockName == "scrcpy_000012ab")
+
+        for id in scids {
+            allocator.releaseSCID(id)
+        }
+        #expect(allocator.activeSCIDCount() == 0)
+
+        // Port pool exhaustion & clean release/reuse
+        var ports: [UInt16] = []
+        while let p = allocator.allocatePort() {
+            ports.append(p)
+        }
+        #expect(ports.count == 6)
+        #expect(Set(ports).count == 6)
+        #expect(allocator.allocatePort() == nil)
+
+        allocator.releasePort(ports[2])
+        #expect(allocator.allocatePort() == ports[2])
+    }
+
+    // MARK: - 7. Drag-to-Create Window Payload & NSUserActivity Round-Trip
+
+    @Test func windowPayload_roundTripsThroughNSUserActivityAndPreservesUniqueness() {
+        let sessionID = UUID()
+        let original = VirtualAppWindowPayload(
+            sessionID: sessionID,
+            host: "192.168.1.88",
+            port: "5555",
+            packageName: "com.tencent.mm",
+            appLabel: "WeChat · 微信",
+            deviceDisplayName: "OnePlus 13T",
+            useTailscale: false,
+            forceStopBeforeStart: true
+        )
+
+        let activity = original.toUserActivity()
+        #expect(activity.activityType == VirtualAppWindowPayload.activityType)
+        #expect(activity.title == "WeChat · 微信 · OnePlus 13T")
+        #expect(activity.targetContentIdentifier == original.targetContentIdentifier)
+
+        let decoded = VirtualAppWindowPayload(userActivity: activity)
+        #expect(decoded == original)
+
+        // Fresh window instance produces distinct targetContentIdentifier so iPadOS spawns a separate window
+        let secondWindow = original.withFreshWindowInstance()
+        #expect(secondWindow.windowInstanceID != original.windowInstanceID)
+        #expect(secondWindow.targetContentIdentifier != original.targetContentIdentifier)
+        #expect(secondWindow.packageName == original.packageName)
+
+        let itemProvider = original.toItemProvider()
+        #expect(itemProvider.suggestedName == "WeChat · 微信")
+        #expect(itemProvider.canLoadObject(ofClass: NSUserActivity.self))
+    }
+
+    // MARK: - 8. Coordinate Mapping, Resize Calculation & Info.plist Multi-Scene Verification
+
+    @Test func multiWindowViewport_mapsCoordinatesAndResizesIndependently() {
+        // Window A: narrow portrait iPad Stage Manager window running WeChat
+        let specA = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: CGSize(width: 460, height: 780),
+            scale: 2.0,
+            dpiMode: .autoTablet,
+            isPad: true
+        )
+        #expect(specA.width % 16 == 0 && specA.height % 16 == 0)
+        #expect(specA.height > specA.width)
+
+        // Window B: wide landscape iPad Stage Manager window running Bilibili
+        let specB = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: CGSize(width: 900, height: 560),
+            scale: 2.0,
+            dpiMode: .autoTablet,
+            isPad: true
+        )
+        #expect(specB.width % 16 == 0 && specB.height % 16 == 0)
+        #expect(specB.width > specB.height)
+
+        // Center touch in Window B maps accurately to center of remote frame
+        let mapped = IPadWindowViewportCalculator.mapWindowPointToRemoteFrame(
+            point: CGPoint(x: 450, y: 280),
+            windowBounds: CGRect(x: 0, y: 0, width: 900, height: 560),
+            remoteFrameSize: CGSize(width: specB.width, height: specB.height)
+        )
+        #expect(mapped != nil)
+        if let mapped {
+            #expect(abs(mapped.x - CGFloat(specB.width) / 2.0) <= 2.0)
+            #expect(abs(mapped.y - CGFloat(specB.height) / 2.0) <= 2.0)
+        }
+    }
+
+    @Test func infoPlist_declaresMultipleScenesAndVirtualAppUserActivityType() {
+        let manifest = Bundle.main.object(forInfoDictionaryKey: "UIApplicationSceneManifest") as? [String: Any]
+        let supportsMultiple = manifest?["UIApplicationSupportsMultipleScenes"] as? Bool
+        #expect(supportsMultiple == true)
+
+        let activityTypes = Bundle.main.object(forInfoDictionaryKey: "NSUserActivityTypes") as? [String] ?? []
+        #expect(activityTypes.contains(VirtualAppWindowPayload.activityType))
+    }
+}

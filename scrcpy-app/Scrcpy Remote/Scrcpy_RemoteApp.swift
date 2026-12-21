@@ -6,8 +6,115 @@
 //
 
 import SwiftUI
+import UIKit
 import ActivityKit
 import WidgetKit
+
+/// Configures the main hub window's `UISceneActivationConditions` so iPadOS never
+/// hijacks the hub window when the user drags an Android app onto the desktop or taps
+/// "Open in New Window" (whose `targetContentIdentifier` starts with `virtual-app:`).
+private struct MainHubSceneActivationConfigurator: UIViewRepresentable {
+    func makeUIView(context: Context) -> ObservingView {
+        let view = ObservingView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onAttach = { scene in
+            configureHubActivationConditions(for: scene)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ObservingView, context: Context) {
+        if let scene = uiView.window?.windowScene {
+            configureHubActivationConditions(for: scene)
+        }
+    }
+
+    private func configureHubActivationConditions(for scene: UIWindowScene) {
+        let predicate = NSPredicate(
+            format: "NOT (SELF BEGINSWITH %@)",
+            VirtualAppWindowPayload.targetContentPrefix
+        )
+        scene.activationConditions.canActivateForTargetContentIdentifierPredicate = predicate
+        scene.activationConditions.prefersToActivateForTargetContentIdentifierPredicate = NSPredicate(
+            format: "SELF == 'scrcpy-main-hub'"
+        )
+    }
+
+    final class ObservingView: UIView {
+        var onAttach: ((UIWindowScene) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let scene = window?.windowScene {
+                onAttach?(scene)
+            }
+        }
+    }
+}
+
+/// Routes each iPadOS / iOS `UIWindowScene` either to the main Scrcpy hub or to a
+/// dedicated standalone `NativeVirtualAppWindowView` spawned via Drag & Drop or
+/// `requestSceneSessionActivation(userActivity:)`.
+private struct SceneRootRouterView: View {
+    @EnvironmentObject private var appSettings: AppSettings
+    @EnvironmentObject private var schemeManager: AppSchemeManagerV2
+
+    let onInitializeAppServices: () -> Void
+    let onDidBecomeActive: () -> Void
+    let onWillEnterForeground: () -> Void
+
+    @State private var dedicatedVirtualAppPayload: VirtualAppWindowPayload? = nil
+
+    var body: some View {
+        Group {
+            if let payload = dedicatedVirtualAppPayload {
+                NativeVirtualAppWindowView(
+                    payload: payload,
+                    isDedicatedWindowScene: true,
+                    onDismissInline: {
+                        dedicatedVirtualAppPayload = nil
+                    }
+                )
+            } else {
+                ZStack {
+                    MainHubSceneActivationConfigurator()
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+
+                    MainContentView()
+                        .environmentObject(appSettings)
+                        .environmentObject(schemeManager)
+                }
+                .onAppear {
+                    onInitializeAppServices()
+                }
+                .onOpenURL { url in
+                    print("📱 [App] Received URL: \(url)")
+                    _ = schemeManager.handleURL(url)
+                }
+                .alert("URL Scheme Connection",
+                       isPresented: $schemeManager.shouldShowConnectionAlert) {
+                    Button("OK") {
+                        schemeManager.shouldShowConnectionAlert = false
+                    }
+                } message: {
+                    Text(schemeManager.connectionMessage)
+                }
+            }
+        }
+        .onContinueUserActivity(VirtualAppWindowPayload.activityType) { activity in
+            if let payload = VirtualAppWindowPayload(userActivity: activity) {
+                dedicatedVirtualAppPayload = payload
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            onDidBecomeActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            onWillEnterForeground()
+        }
+    }
+}
 
 @main
 struct Scrcpy_RemoteApp: App {
@@ -34,61 +141,39 @@ struct Scrcpy_RemoteApp: App {
 
     var body: some Scene {
         WindowGroup {
-            MainContentView()
-                .environmentObject(appSettings)
-                .environmentObject(schemeManager)
-                .onAppear {
-                    // 确保在视图显示时应用主题
+            SceneRootRouterView(
+                onInitializeAppServices: {
                     appSettings.applyTheme()
-                    
-                    // 初始化日志管理器
                     initializeLogManager()
-                    
-                    // 初始化 Live Activity 支持
                     initializeLiveActivitySupport()
-                }
-                // 注册通知中心观察者，监听前后台切换
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                    // 当应用变为前台激活状态时应用主题
+                },
+                onDidBecomeActive: {
                     appSettings.applyTheme()
-                    
-                    // 恢复日志记录（如果设置为启用）
                     if appSettings.loggingEnabled {
                         logManager.startLogging()
                     }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-                    // 当应用将要进入前台时应用主题
+                },
+                onWillEnterForeground: {
                     appSettings.applyTheme()
                 }
-                // 处理 URL scheme
-                .onOpenURL { url in
-                    print("📱 [App] Received URL: \(url)")
-                    _ = schemeManager.handleURL(url)
-                }
-                // 显示 scheme 连接提示
-                .alert("URL Scheme Connection", 
-                       isPresented: $schemeManager.shouldShowConnectionAlert) {
-                    Button("OK") {
-                        schemeManager.shouldShowConnectionAlert = false
-                    }
-                } message: {
-                    Text(schemeManager.connectionMessage)
-                }
+            )
+            .environmentObject(appSettings)
+            .environmentObject(schemeManager)
         }
+        .handlesExternalEvents(matching: Set(arrayLiteral: "*", VirtualAppWindowPayload.activityType))
     }
-    
+
     private func initializeLogManager() {
         // 同步日志管理器和设置的状态
         logManager.toggleLogging(appSettings.loggingEnabled)
     }
-    
+
     private func initializeLiveActivitySupport() {
         // 检查 Live Activity 支持
         if #available(iOS 16.1, *) {
             let authInfo = ActivityAuthorizationInfo()
             print("🎭 [App] Live Activity authorization status: \(authInfo.areActivitiesEnabled)")
-            
+
             // 清理任何遗留的 Live Activities
             Task {
                 for activity in Activity<ScrcpyLiveActivityAttributes>.activities {

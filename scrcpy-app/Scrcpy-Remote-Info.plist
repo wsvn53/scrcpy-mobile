@@ -46,6 +46,10 @@
 	</array>
 	<key>UIRequiresFullScreen</key>
 	<false/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.scrcpy.remote.virtual-app-window</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
