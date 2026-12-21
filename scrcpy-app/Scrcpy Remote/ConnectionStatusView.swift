@@ -444,229 +444,186 @@ struct ConnectionStatusView: View {
     // MARK: - Background Gradient
     private var backgroundGradient: some View {
         ZStack {
-            // 主背景渐变
+            // Deep atmospheric ambient gradient matching device brand color
             LinearGradient(
                 gradient: Gradient(colors: [
-                    Color.black,
-                    Color(red: 0.1, green: 0.1, blue: 0.2),
-                    Color(red: 0.05, green: 0.05, blue: 0.15),
+                    Color(red: 0.04, green: 0.05, blue: 0.10),
+                    displaySession.brandProfile.accentColor.opacity(0.22),
+                    Color(red: 0.04, green: 0.04, blue: 0.09),
                     Color.black
                 ]),
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            
-            // 简化的动态光效 - 只在动画激活时显示
+
+            // Soft radial ambient glow while connecting
             if isTimerActive && shouldContinueAnimating {
                 RadialGradient(
                     gradient: Gradient(colors: [
-                        Color.blue.opacity(0.05),
+                        displaySession.brandProfile.accentColor.opacity(0.22),
                         Color.clear
                     ]),
-                    center: .topLeading,
-                    startRadius: 0,
-                    endRadius: 300
+                    center: .center,
+                    startRadius: 10,
+                    endRadius: 340
                 )
                 .scaleEffect(pulseScale)
                 .opacity(glowOpacity)
-                .animation(.easeInOut(duration: 3).repeatForever(autoreverses: true), value: pulseScale)
+                .animation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true), value: pulseScale)
             }
         }
     }
-    
+
     // MARK: - Device Info Section
     private var deviceInfoSection: some View {
-        VStack(spacing: 15) {
+        VStack(spacing: 12) {
             // 设备图标
             deviceTypeIcon
-            
+
             // 设备名称
             Text(displaySession.title)
-                .font(.system(size: 20, weight: .bold, design: .rounded))
+                .font(.title3.weight(.bold))
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
-            
-            // Tailscale 连接指示器
-            if displaySession.sessionModel.useTailscale {
-                tailscaleIndicator
+
+            // 识别到的厂商 / 机型信息或地址副标题
+            if let subtitle = displaySession.identitySubtitle {
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+            }
+
+            HStack(spacing: 8) {
+                Text(displaySession.addressDisplay)
+                    .font(.caption.monospaced())
+                    .foregroundColor(.white.opacity(0.7))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .adaptiveGlassCapsule(tint: .white.opacity(0.08))
+
+                if displaySession.sessionModel.useTailscale {
+                    tailscaleIndicator
+                }
             }
         }
     }
-    
+
     // MARK: - Device Type Icon
     private var deviceTypeIcon: some View {
-        let iconName: String
-        let iconColor: Color
-        
-        switch displaySession.deviceType {
-        case "adb":
-            iconName = "android-large"
-            iconColor = .green
-        case "vnc":
-            iconName = "vnc-large"
-            iconColor = .blue
-        default:
-            iconName = "questionmark.circle"
-            iconColor = .gray
+        let accentColor = displaySession.brandProfile.accentColor
+        let symbolName = displaySession.brandProfile.symbolName
+
+        return ZStack {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(accentColor.opacity(0.24))
+                .frame(width: 68, height: 68)
+                .adaptiveGlassRounded(cornerRadius: 20, tint: accentColor.opacity(0.25))
+
+            Image(systemName: symbolName)
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundColor(.white)
         }
-        
-        return Image(iconName)
-            .resizable()
-            .scaledToFit()
-            .frame(width: 40, height: 40)
-            .foregroundColor(.white)
-            .colorMultiply(.white)
-            .background(
-                Circle()
-                    .fill(iconColor.opacity(0.2))
-                    .frame(width: 60, height: 60)
-            )
-            .overlay(
-                Circle()
-                    .stroke(iconColor.opacity(0.4), lineWidth: 1)
-                    .frame(width: 60, height: 60)
-            )
     }
-    
+
     // MARK: - Tailscale Indicator
     private var tailscaleIndicator: some View {
-        HStack(spacing: 6) {
-            // Tailscale 图标
+        HStack(spacing: 5) {
             Image(systemName: "network")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.blue)
-            
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.cyan)
+
             Text("Tailscale")
-                .font(.system(size: 12, weight: .medium, design: .rounded))
-                .foregroundColor(.blue)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.cyan)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color.blue.opacity(0.15))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.blue.opacity(0.3), lineWidth: 1)
-                )
-        )
+        .adaptiveGlassCapsule(tint: .cyan.opacity(0.20))
     }
-    
+
     // MARK: - Connection Animation Section
     private var connectionAnimationSection: some View {
-        VStack(spacing: 10) {
-            // 主连接动画 - 固定高度区域
+        VStack(spacing: 12) {
             ZStack {
-                // 外层圆环 - 只在连接中时显示
                 if isTimerActive && shouldContinueAnimating && connectionStatus.isConnecting {
                     Circle()
-                        .stroke(Color.blue.opacity(0.2), lineWidth: 3)
-                        .frame(width: 100, height: 100)
+                        .stroke(displaySession.brandProfile.accentColor.opacity(0.28), lineWidth: 2.5)
+                        .frame(width: 98, height: 98)
                         .scaleEffect(pulseScale)
                         .animation(.easeInOut(duration: 2).repeatForever(autoreverses: true), value: pulseScale)
-                }
-                
-                // 内层光晕圆 - 连接中时显示
-                if isTimerActive && shouldContinueAnimating && connectionStatus.isConnecting {
+
                     Circle()
-                        .fill(Color.blue.opacity(0.1))
+                        .fill(displaySession.brandProfile.accentColor.opacity(0.14))
                         .frame(width: 60, height: 60)
                         .scaleEffect(breathingScale)
                         .animation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true), value: breathingScale)
                 }
-                
-                // 中心图标 - 连接中显示圆点，连接成功显示对勾
+
                 if connectionStatus.isConnecting {
-                    // 连接中显示柔和的圆点
-                    Circle()
-                        .fill(Color.blue)
-                        .frame(width: 20, height: 20)
-                        .scaleEffect(breathingScale)
-                        .opacity(glowOpacity)
-                        .animation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true), value: breathingScale)
-                        .animation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true), value: glowOpacity)
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        .scaleEffect(1.35)
                 } else {
-                    // 连接成功或失败显示对应图标
                     Image(systemName: currentIconName)
-                        .font(.system(size: 40, weight: .medium))
+                        .font(.system(size: 42, weight: .medium))
                         .foregroundColor(currentIconColor)
-                        .scaleEffect(connectionStatus.isFullyConnected ? 1.2 : 1.0)
-                        .animation(.spring(response: 0.5, dampingFraction: 0.6), value: connectionStatus.isFullyConnected)
+                        .scaleEffect(connectionStatus.isFullyConnected ? 1.15 : 1.0)
+                        .animation(.spring(response: 0.45, dampingFraction: 0.65), value: connectionStatus.isFullyConnected)
                 }
             }
-            .frame(height: 100) // 固定动画区域高度
+            .frame(height: 104)
+
+            Text(connectionStatusText)
+                .font(.headline)
+                .foregroundColor(.white)
         }
     }
-    
+
     // MARK: - Connection Progress Section
     private var connectionProgressSection: some View {
-        VStack(spacing: 10) {
-            // 当前状态消息 - 固定高度区域
+        let messageText: String = {
             if let message = statusMessage, !message.isEmpty {
-                let displayMessage = ScrcpyErrorLocalizer.localizedMessage(for: message)
-                Text(displayMessage)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    .background(Color.white.opacity(0.1))
-                    .cornerRadius(12)
-                    .frame(minHeight: 60) // 设置最小高度
-                    .frame(maxWidth: .infinity) // 确保宽度一致
-                    .onAppear {
-                        print("🔍 [ConnectionStatusView] Displaying specific status message: \(displayMessage)")
-                    }
+                return ScrcpyErrorLocalizer.localizedMessage(for: message)
             } else if connectionStatus == ScrcpyStatusConnectingFailed {
-                // 连接失败时，即使没有具体错误消息，也显示连接失败的提示
-                Text("Connection failed. Please check your network settings and try again.")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    .background(Color.white.opacity(0.1))
-                    .cornerRadius(12)
-                    .frame(minHeight: 60) // 设置最小高度
-                    .frame(maxWidth: .infinity) // 确保宽度一致
-                    .onAppear {
-                        print("🔍 [ConnectionStatusView] Displaying fallback error message (statusMessage is nil or empty)")
-                    }
+                return NSLocalizedString("Connection failed. Please check your network settings and try again.", comment: "Connection failed fallback")
             } else {
-                // 其他状态的默认状态消息 - 固定高度区域
-                Text(defaultStatusMessage)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    .background(Color.white.opacity(0.1))
-                    .cornerRadius(12)
-                    .frame(minHeight: 60) // 设置最小高度
-                    .frame(maxWidth: .infinity) // 确保宽度一致
-                    .onAppear {
-                        print("🔍 [ConnectionStatusView] Displaying default status message: \(defaultStatusMessage)")
-                    }
+                return defaultStatusMessage
             }
+        }()
+
+        return VStack(spacing: 10) {
+            Text(messageText)
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(.white.opacity(0.88))
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+                .frame(minHeight: 64)
+                .frame(maxWidth: 380)
+                .adaptiveGlassRounded(
+                    cornerRadius: 18,
+                    tint: connectionStatus == ScrcpyStatusConnectingFailed ? .red.opacity(0.22) : .white.opacity(0.06)
+                )
         }
     }
-    
+
     // MARK: - Cancel Button
     private var cancelButton: some View {
         Button(action: onCancel) {
             HStack(spacing: 8) {
-                Image(systemName: connectionStatus == ScrcpyStatusConnectingFailed ? "xmark.circle" : "xmark.circle.fill")
-                    .font(.system(size: 16))
+                Image(systemName: connectionStatus == ScrcpyStatusConnectingFailed ? "xmark" : "xmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
                 Text(connectionStatus == ScrcpyStatusConnectingFailed ? LocalizedStringKey("Dismiss") : LocalizedStringKey("Cancel Connection"))
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.body.weight(.semibold))
             }
             .foregroundColor(.white)
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
-            .background(Color.red.opacity(0.3))
-            .cornerRadius(25)
+            .adaptiveGlassCapsule(tint: .red.opacity(0.45), interactive: true)
         }
-        .buttonStyle(PlainButtonStyle())
+        .buttonStyle(.plain)
     }
     
     // MARK: - Computed Properties

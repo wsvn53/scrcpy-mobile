@@ -655,6 +655,23 @@ static NSUInteger sSuppressedIncrementalUpdateLogs = 0;
     
         // 标记为已连接
         weakSelf.connected = YES;
+
+        // 上报 VNC 服务器桌面名，用于自动识别设备名称与平台
+        if (weakSelf.rfbClient && weakSelf.rfbClient->desktopName != NULL) {
+            NSString *desktopName = [NSString stringWithUTF8String:weakSelf.rfbClient->desktopName];
+            if (desktopName.length > 0) {
+                NSDictionary *info = @{
+                    @"desktopName": desktopName,
+                    @"host": host ?: @"",
+                    @"port": port ?: @""
+                };
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSNotificationCenter defaultCenter] postNotificationName:@"ScrcpyVNCDesktopNameReceived"
+                                                                        object:nil
+                                                                      userInfo:info];
+                });
+            }
+        }
     
         // 更新状态为已连接
         weakSelf.scrcpyStatus = ScrcpyStatusConnected;

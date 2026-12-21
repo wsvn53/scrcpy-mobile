@@ -7,70 +7,103 @@
 
 import SwiftUI
 
+// MARK: - Session Display Wrapper
+
 struct ScrcpySession: Codable, Identifiable {
     var id: UUID {
         sessionModel.id
     }
+
     var title: String {
-        if !sessionModel.sessionName.isEmpty {
-            return sessionModel.sessionName
-        } else {
-            return "\(sessionModel.hostReal):\(sessionModel.port)"
-        }
+        sessionModel.displayTitle
     }
+
     var imageName: String = ""
+
     var deviceType: String {
         sessionModel.deviceType.rawValue
     }
-    
-    // 根据设备类型获取背景图片名称
-    var deviceBackgroundImageName: String {
-        return "\(deviceType)-background"
+
+    var deviceIdentity: DeviceIdentity? {
+        sessionModel.effectiveIdentity
     }
-    
-    var backgroundColor: LinearGradient {
-        // Background color based on UUID to randomize colors
-        let colors: [Color] = [.blue, .cyan, .orange, .pink, .purple, .red, .yellow]
-        // Convert title to fixed int
-        let titleNumber = title.unicodeScalars.map { code in
-            Int(code.value)
-        }.reduce(0, +)
-        let index = titleNumber % colors.count
-        let color = colors[abs(index)]
-        // Gradient for background
-        return LinearGradient(gradient: Gradient(colors: [color.opacity(0.9), color.opacity(0.7)]), startPoint: .top, endPoint: .bottom)
+
+    var brandProfile: DeviceBrandProfile {
+        sessionModel.brandProfile
     }
-    
-    // 根据背景颜色计算 Y 轴偏移
-    var backgroundImageOffset: CGFloat {
-        let colors: [Color] = [.blue, .green, .orange, .pink, .purple, .red, .yellow]
-        let titleNumber = title.unicodeScalars.map { code in
-            Int(code.value)
-        }.reduce(0, +)
-        let index = titleNumber % colors.count
-        let colorIndex = abs(index)
-        
-        // 根据颜色索引返回不同的 Y 轴偏移值
-        switch colorIndex {
-        case 0: return -30  // blue
-        case 1: return -50  // cyan
-        case 2: return -40    // orange
-        case 3: return 10   // pink
-        case 4: return 20   // purple
-        case 5: return -15  // red
-        case 6: return 40   // yellow
-        default: return 0
+
+    /// Clean metadata subtitle showing manufacturer, market/model name, or device name.
+    var identitySubtitle: String? {
+        deviceIdentity?.summarySubtitle(excludingTitle: title)
+    }
+
+    /// Secondary device name when the user gave this session a custom alias that differs
+    /// from the device's own configured name.
+    var originalDeviceNameIfDifferent: String? {
+        guard sessionModel.isCustomNamed,
+              let devName = deviceIdentity?.resolvedDeviceName,
+              devName.caseInsensitiveCompare(title) != .orderedSame else {
+            return nil
         }
+        return devName
     }
-    
+
+    var addressDisplay: String {
+        "\(sessionModel.hostReal):\(sessionModel.port)"
+    }
+
+    var protocolDisplayName: String {
+        sessionModel.deviceType == .adb ? "ADB" : "VNC"
+    }
+
     var sessionModel: ScrcpySessionModel = ScrcpySessionModel()
-    
+
     init() {}
-    
+
     init(sessionModel: ScrcpySessionModel) {
         self.sessionModel = sessionModel
     }
 }
+
+// MARK: - Protocol Filter
+
+private enum SessionFilterOption: String, CaseIterable, Identifiable {
+    case all
+    case adb
+    case vnc
+    case tailscale
+
+    var id: String { rawValue }
+
+    var titleKey: LocalizedStringKey {
+        switch self {
+        case .all: return "All"
+        case .adb: return "ADB"
+        case .vnc: return "VNC"
+        case .tailscale: return "Tailscale"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .adb: return "smartphone"
+        case .vnc: return "desktopcomputer"
+        case .tailscale: return "network"
+        }
+    }
+
+    func matches(_ session: ScrcpySession) -> Bool {
+        switch self {
+        case .all: return true
+        case .adb: return session.sessionModel.deviceType == .adb
+        case .vnc: return session.sessionModel.deviceType == .vnc
+        case .tailscale: return session.sessionModel.useTailscale
+        }
+    }
+}
+
+// MARK: - SessionsView
 
 struct SessionsView: View {
     @Binding var savedSessions: [ScrcpySession]
@@ -78,262 +111,375 @@ struct SessionsView: View {
     var onConnectSession: ((ScrcpySession) -> Void)?
     var onEditSession: ((ScrcpySession) -> Void)?
     var onDuplicateSession: ((ScrcpySession) -> Void)?
-    
+    var onCreateSession: (() -> Void)? = nil
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @State private var searchText: String = ""
+    @State private var selectedFilter: SessionFilterOption = .all
+
     @State private var testingLatencySessionId: UUID? = nil
+    @State private var probingIdentitySessionIds: Set<UUID> = []
     @State private var latencyResults: [UUID: Double] = [:]
     @State private var latencyErrors: [UUID: String] = [:]
     @State private var isRefreshing: Bool = false
     @State private var showingDeleteAlert = false
     @State private var sessionToDelete: ScrcpySession? = nil
     @State private var showingCopyConfirmation = false
-    @State private var copiedURLScheme = ""
-    
-    // 新增状态管理变量
+    @State private var copyConfirmationTitle = ""
+    @State private var copyConfirmationMessage = ""
+
+    // Auto latency test state
     @State private var hasInitialized: Bool = false
     @State private var lastSessionsHash: Int = 0
     @State private var autoTestEnabled: Bool = true
 
-    var body: some View {
-        Group {
-            if savedSessions.isEmpty {
-                VStack {
-                    Image(systemName: "inset.filled.rectangle.badge.record")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 60, height: 60)
-                        .foregroundColor(.gray)
-                    Text("No Scrcpy Sessions")
-                        .font(.title2)
-                        .bold()
-                        .padding(2)
-                    Text("Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.init(top: 1, leading: 20, bottom: 1, trailing: 20))
-                        .multilineTextAlignment(.center)
-                }
-            } else {
-                List(savedSessions) { session in
-                    ZStack {
-                        // 背景图片和渐变色的组合
-                        ZStack {
-                            // 渐变背景色覆盖
-                            session.backgroundColor
-                                .frame(height: 110)
-                            
-                            // 设备背景图片
-                            Image(session.deviceBackgroundImageName)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(height: 110)
-                                .offset(y: session.backgroundImageOffset)
-                                .opacity(0.08)
-                                .clipped()
-                                .foregroundStyle(.clear)
-                        }
-                        .background(Color.clear)
-                        .cornerRadius(10)
-                        .overlay(
-                            // Left top corner: device type icon + title
-                            HStack(spacing: 4) {
-                                deviceTypeIcon(for: session)
-                                Text(session.title)
-                                    .font(.headline)
-                                    .bold()
-                                    .foregroundColor(.white)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(),
-                            alignment: .topLeading
-                        )
-                        .overlay(
-                            // Right bottom corner: device type text + latency test  
-                            HStack(spacing: 2) {
-                                latencyTestView(for: session)
-                            }
-                            .padding(),
-                            alignment: .topTrailing
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(Color.white.opacity(0.3), lineWidth: 0)
-                        )
-                    }
-                    .listRowInsets(EdgeInsets())
-                    .padding(8)
-                    .listRowSeparator(.hidden)
-                    .contextMenu {
-                        Button(action: {
-                            onConnectSession?(session)
-                        }) {
-                            Label("Connect Session", systemImage: "play")
-                        }
-                        Button(action: {
-                            onEditSession?(session)
-                        }) {
-                            Label("Edit Session", systemImage: "pencil")
-                        }
-                        Button(action: {
-                            onDuplicateSession?(createDuplicateSession(from: session))
-                        }) {
-                            Label("Duplicate Session", systemImage: "doc.on.doc.fill")
-                        }
-                        Button(action: {
-                            // Copy URL scheme to clipboard
-                            let urlScheme = "scrcpy2://\(session.sessionModel.id.uuidString)"
-                            UIPasteboard.general.string = urlScheme
-                            
-                            // Show confirmation feedback
-                            copiedURLScheme = urlScheme
-                            showingCopyConfirmation = true
-                        }) {
-                            Label("Copy URL Scheme", systemImage: "doc.on.doc")
-                        }
-                        Button(role: .destructive, action: {
-                            sessionToDelete = session
-                            showingDeleteAlert = true
-                        }) {
-                            Label("Delete Session", systemImage: "trash")
-                        }
-                    }
-                    .onTapGesture {
-                        onConnectSession?(session)
-                    }
-                }
-                .listStyle(.plain)
-                .padding(.horizontal, 8)
-                .safeAreaInset(edge: .top) {
-                    Color.clear.frame(height: 2)
-                }
-                .safeAreaInset(edge: .bottom) {
-                    Color.clear.frame(height: 2)
-                }
-                .ignoresSafeArea(.container, edges: [.leading, .trailing])
-                .refreshable {
-                    // 手动刷新：重置状态并重新测试所有会话
-                    await performManualRefresh()
-                }
-                .onAppear {
-                    // 智能延迟测试：只在首次加载或会话列表发生变化时进行测试
-                    let currentSessionsHash = savedSessions.map { $0.id }.hashValue
-                    
-                    // 检查是否需要触发自动测试
-                    let shouldTest = shouldTriggerAutoTest(
-                        currentHash: currentSessionsHash,
-                        hasInitialized: hasInitialized,
-                        autoTestEnabled: autoTestEnabled
-                    )
-                    
-                    if shouldTest {
-                        // 执行延迟测试
-                        performAutoLatencyTest()
-                        
-                        // 更新状态
-                        hasInitialized = true
-                        lastSessionsHash = currentSessionsHash
-                    }
-                }
-            }
-        }
-        .alert(isPresented: $showingDeleteAlert) {
-            Alert(
-                title: Text("Delete Session"),
-                message: Text(String(
-                    format: NSLocalizedString("Are you sure you want to delete '%@'?\n\nThis action cannot be undone.", comment: "Delete session confirmation"),
-                    sessionToDelete?.title ?? ""
-                )),
-                primaryButton: .destructive(Text("Delete")) {
-                    if let session = sessionToDelete {
-                        // Remove from UI immediately for responsive feedback
-                        savedSessions.removeAll { $0.id == session.id }
-                        
-                        // Then perform the backend deletion
-                        onDeleteSession?(session.id)
-                        sessionToDelete = nil
-                    }
-                },
-                secondaryButton: .cancel {
-                    sessionToDelete = nil
-                }
-            )
-        }
-        .alert("URL Scheme Copied", isPresented: $showingCopyConfirmation) {
-            Button("OK") { }
-        } message: {
-            Text(String(
-                format: NSLocalizedString("URL scheme has been copied to clipboard:\n\n%@", comment: "URL scheme copied message"),
-                copiedURLScheme
-            ))
+    private var filteredSessions: [ScrcpySession] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return savedSessions.filter { session in
+            guard selectedFilter.matches(session) else { return false }
+            guard !query.isEmpty else { return true }
+
+            let haystackParts: [String?] = [
+                session.title,
+                session.sessionModel.sessionName,
+                session.sessionModel.hostReal,
+                session.sessionModel.port,
+                session.protocolDisplayName,
+                session.deviceIdentity?.resolvedManufacturer,
+                session.deviceIdentity?.localizedManufacturerName,
+                session.deviceIdentity?.resolvedModelDisplay,
+                session.deviceIdentity?.model,
+                session.deviceIdentity?.resolvedDeviceName
+            ]
+            return haystackParts.compactMap { $0?.lowercased() }.contains { $0.contains(query) }
         }
     }
-    
-    // Create a duplicate session with a new UUID and numbered suffix
-    private func createDuplicateSession(from originalSession: ScrcpySession) -> ScrcpySession {
-        // Create a new session model based on the original
-        var newSessionModel = originalSession.sessionModel
-        newSessionModel.id = UUID() // Generate new UUID
-        
-        // Determine the base name for duplicate detection
-        let baseName: String
-        if !originalSession.sessionModel.sessionName.isEmpty {
-            // Use existing sessionName as base
-            baseName = originalSession.sessionModel.sessionName
-        } else {
-            // Use host:port combination as base name
-            baseName = "\(originalSession.sessionModel.hostReal):\(originalSession.sessionModel.port)"
+
+    private var availableFilters: [SessionFilterOption] {
+        var filters: [SessionFilterOption] = [.all]
+        if savedSessions.contains(where: { $0.sessionModel.deviceType == .adb }) {
+            filters.append(.adb)
         }
-        
-        // Find the next available number suffix
-        var nextNumber = 2
-        
-        // Check existing sessions to find the highest number suffix for this base name
-        let existingSessions = savedSessions
-        
-        for session in existingSessions {
-            let sessionName = session.sessionModel.sessionName
-            let compareBaseName: String
-            
-            if !sessionName.isEmpty {
-                compareBaseName = sessionName
+        if savedSessions.contains(where: { $0.sessionModel.deviceType == .vnc }) {
+            filters.append(.vnc)
+        }
+        if savedSessions.contains(where: { $0.sessionModel.useTailscale }) {
+            filters.append(.tailscale)
+        }
+        return filters
+    }
+
+    private var gridColumns: [GridItem] {
+        if horizontalSizeClass == .regular {
+            return [GridItem(.adaptive(minimum: 340, maximum: 520), spacing: 16, alignment: .top)]
+        }
+        return [GridItem(.flexible(), spacing: ScrcpyDesign.gridSpacing, alignment: .top)]
+    }
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.systemGroupedBackground)
+                .ignoresSafeArea()
+
+            if savedSessions.isEmpty {
+                emptyStateView
             } else {
-                compareBaseName = "\(session.sessionModel.hostReal):\(session.sessionModel.port)"
+                sessionsScrollContent
             }
-            
-            // Check if this session name starts with our base name
-            if compareBaseName.hasPrefix(baseName) {
-                // Extract potential number suffix
-                if let numberSuffix = extractNumberSuffix(from: compareBaseName, withBase: baseName) {
-                    nextNumber = max(nextNumber, numberSuffix + 1)
+        }
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: Text("Search devices, models, or hosts")
+        )
+        .onAppear {
+            triggerAutoLatencyTestIfNeeded()
+        }
+        .onChange(of: savedSessions.map(\.id)) { _ in
+            if !availableFilters.contains(selectedFilter) {
+                selectedFilter = .all
+            }
+            triggerAutoLatencyTestIfNeeded()
+        }
+        .alert("Delete Session", isPresented: $showingDeleteAlert) {
+            Button("Delete", role: .destructive) {
+                if let session = sessionToDelete {
+                    savedSessions.removeAll { $0.id == session.id }
+                    onDeleteSession?(session.id)
+                    sessionToDelete = nil
                 }
             }
+            Button("Cancel", role: .cancel) {
+                sessionToDelete = nil
+            }
+        } message: {
+            Text(String(
+                format: NSLocalizedString("Are you sure you want to delete '%@'?\n\nThis action cannot be undone.", comment: "Delete session confirmation"),
+                sessionToDelete?.title ?? ""
+            ))
         }
-        
-        // Set the new sessionName with number suffix
+        .alert(copyConfirmationTitle, isPresented: $showingCopyConfirmation) {
+            Button("OK") { }
+        } message: {
+            Text(copyConfirmationMessage)
+        }
+    }
+
+    // MARK: - Main Scroll Content
+
+    private var sessionsScrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if availableFilters.count > 2 {
+                    filterStrip
+                }
+
+                if filteredSessions.isEmpty {
+                    filteredEmptyView
+                } else {
+                    LazyVGrid(columns: gridColumns, spacing: ScrcpyDesign.gridSpacing) {
+                        ForEach(filteredSessions) { session in
+                            SessionHomeCardView(
+                                session: session,
+                                latencyMs: latencyResults[session.id],
+                                hasLatencyError: latencyErrors[session.id] != nil,
+                                isTestingLatency: testingLatencySessionId == session.id,
+                                isProbingIdentity: probingIdentitySessionIds.contains(session.id),
+                                onConnect: {
+                                    onConnectSession?(session)
+                                },
+                                onTapLatency: {
+                                    guard testingLatencySessionId == nil else { return }
+                                    ScrcpyHaptics.lightImpact()
+                                    testLatency(for: session)
+                                },
+                                onEdit: {
+                                    ScrcpyHaptics.lightImpact()
+                                    onEditSession?(session)
+                                },
+                                onRefreshIdentity: {
+                                    ScrcpyHaptics.lightImpact()
+                                    refreshDeviceIdentity(for: session)
+                                },
+                                onCopyAddress: {
+                                    copyAddress(for: session)
+                                },
+                                onDuplicate: {
+                                    ScrcpyHaptics.lightImpact()
+                                    onDuplicateSession?(createDuplicateSession(from: session))
+                                },
+                                onCopyURLScheme: {
+                                    copyURLScheme(for: session)
+                                },
+                                onDelete: {
+                                    sessionToDelete = session
+                                    showingDeleteAlert = true
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, ScrcpyDesign.pageHorizontalPadding)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .refreshable {
+            await performManualRefresh()
+        }
+    }
+
+    // MARK: - Filter Strip
+
+    private var filterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(availableFilters) { option in
+                        let isSelected = selectedFilter == option
+                        Button {
+                            ScrcpyHaptics.selectionChanged()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                selectedFilter = option
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: option.symbolName)
+                                    .font(.caption.weight(.semibold))
+                                Text(option.titleKey)
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundColor(isSelected ? .white : .primary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                            .adaptiveGlassCapsule(
+                                tint: isSelected ? .accentColor : nil,
+                                interactive: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    // MARK: - Empty States
+
+    private var emptyStateView: some View {
+        VStack(spacing: 20) {
+            ZStack {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.22), Color.cyan.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 92, height: 92)
+                Image(systemName: "rectangle.on.rectangle.angled")
+                    .font(.system(size: 38, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            VStack(spacing: 8) {
+                Text("No Scrcpy Sessions")
+                    .font(.title2.weight(.bold))
+                    .foregroundColor(.primary)
+                Text("Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+            }
+            .padding(.horizontal, 24)
+
+            if let onCreateSession = onCreateSession {
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    onCreateSession()
+                } label: {
+                    Label("Add Device", systemImage: "plus")
+                        .font(.headline)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                }
+                .adaptiveProminentCapsuleButton()
+                .controlSize(.large)
+                .padding(.top, 4)
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: 420)
+    }
+
+    private var filteredEmptyView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 32, weight: .medium))
+                .foregroundColor(.secondary)
+            Text("No Matching Devices")
+                .font(.headline)
+            Text("Try adjusting your search or protocol filter.")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            Button("Reset Filters") {
+                ScrcpyHaptics.lightImpact()
+                withAnimation {
+                    searchText = ""
+                    selectedFilter = .all
+                }
+            }
+            .adaptiveGlassCapsuleButton()
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 52)
+    }
+
+    // MARK: - Actions & Clipboard Helpers
+
+    private func refreshDeviceIdentity(for session: ScrcpySession) {
+        probingIdentitySessionIds.insert(session.id)
+        DeviceIdentityProbeService.shared.refreshIdentity(for: session.sessionModel) { _ in
+            probingIdentitySessionIds.remove(session.id)
+        }
+    }
+
+    private func copyAddress(for session: ScrcpySession) {
+        ScrcpyHaptics.lightImpact()
+        UIPasteboard.general.string = session.addressDisplay
+        copyConfirmationTitle = NSLocalizedString("Address Copied", comment: "Address copied alert title")
+        copyConfirmationMessage = String(
+            format: NSLocalizedString("Device address copied to clipboard:\n\n%@", comment: "Address copied alert body"),
+            session.addressDisplay
+        )
+        showingCopyConfirmation = true
+    }
+
+    private func copyURLScheme(for session: ScrcpySession) {
+        ScrcpyHaptics.lightImpact()
+        let urlScheme = "scrcpy2://\(session.sessionModel.id.uuidString)"
+        UIPasteboard.general.string = urlScheme
+        copyConfirmationTitle = NSLocalizedString("URL Scheme Copied", comment: "URL scheme copied alert title")
+        copyConfirmationMessage = String(
+            format: NSLocalizedString("URL scheme has been copied to clipboard:\n\n%@", comment: "URL scheme copied message"),
+            urlScheme
+        )
+        showingCopyConfirmation = true
+    }
+
+    // MARK: - Duplicate Session
+
+    private func createDuplicateSession(from originalSession: ScrcpySession) -> ScrcpySession {
+        let source = originalSession.sessionModel
+        let newSessionModel = ScrcpySessionModel(host: source.host, port: source.port, sessionName: source.sessionName)
+        newSessionModel.id = UUID()
+        newSessionModel.deviceId = UUID()
+        newSessionModel.useTailscale = source.useTailscale
+        newSessionModel.vncOptions = source.vncOptions
+        newSessionModel.adbOptions = source.adbOptions
+        newSessionModel.deviceIdentity = source.deviceIdentity
+        newSessionModel.hasCustomSessionName = true
+
+        let baseName: String
+        if !source.sessionName.isEmpty {
+            baseName = source.sessionName
+        } else {
+            baseName = originalSession.title
+        }
+
+        var nextNumber = 2
+        for session in savedSessions {
+            let compareBaseName = !session.sessionModel.sessionName.isEmpty
+                ? session.sessionModel.sessionName
+                : session.title
+            if compareBaseName.hasPrefix(baseName),
+               let numberSuffix = extractNumberSuffix(from: compareBaseName, withBase: baseName) {
+                nextNumber = max(nextNumber, numberSuffix + 1)
+            }
+        }
+
         if extractNumberSuffix(from: baseName, withBase: baseName) != nil {
-            // If the base name already has a number, replace it
             let nameWithoutSuffix = removeNumberSuffix(from: baseName)
             newSessionModel.sessionName = "\(nameWithoutSuffix) \(nextNumber)"
         } else {
-            // Add new number suffix to the base name
             newSessionModel.sessionName = "\(baseName) \(nextNumber)"
         }
-        
+
         return ScrcpySession(sessionModel: newSessionModel)
     }
-    
-    // Extract number suffix from name string, considering the base name
+
     private func extractNumberSuffix(from name: String, withBase baseName: String) -> Int? {
-        // Remove the base name and check what's left
         if name.hasPrefix(baseName) {
             let remainder = String(name.dropFirst(baseName.count)).trimmingCharacters(in: .whitespaces)
             if let number = Int(remainder) {
                 return number
             }
         }
-        
-        // Fallback to the original logic
         let components = name.trimmingCharacters(in: .whitespaces).components(separatedBy: " ")
         if let lastComponent = components.last,
            let number = Int(lastComponent),
@@ -342,8 +488,7 @@ struct SessionsView: View {
         }
         return nil
     }
-    
-    // Remove number suffix from name string (e.g., "host 2" returns "host")
+
     private func removeNumberSuffix(from name: String) -> String {
         let components = name.trimmingCharacters(in: .whitespaces).components(separatedBy: " ")
         if components.count > 1,
@@ -353,100 +498,58 @@ struct SessionsView: View {
         }
         return name
     }
-    
-    // Test sessions one by one with a delay between each test
+
+    // MARK: - Latency Testing
+
+    private func triggerAutoLatencyTestIfNeeded() {
+        let currentSessionsHash = savedSessions.map { $0.id }.hashValue
+        let shouldTest = shouldTriggerAutoTest(
+            currentHash: currentSessionsHash,
+            hasInitialized: hasInitialized,
+            autoTestEnabled: autoTestEnabled
+        )
+        if shouldTest {
+            performAutoLatencyTest()
+            hasInitialized = true
+            lastSessionsHash = currentSessionsHash
+        }
+    }
+
     private func testSessionsSequentially(sessions: [ScrcpySession], index: Int = 0) {
         guard index < sessions.count else { return }
-        
-        // Check if any latency test is already in progress
+
         if testingLatencySessionId != nil {
-            // Try again after a delay
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 testSessionsSequentially(sessions: sessions, index: index)
             }
             return
         }
-        
+
         let session = sessions[index]
-        
-        // Skip auto-testing for Tailscale sessions
         if !session.sessionModel.useTailscale {
             testLatency(for: session)
         }
-        
-        // Schedule next test with delay
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             testSessionsSequentially(sessions: sessions, index: index + 1)
         }
     }
-    
-    @ViewBuilder
-    private func latencyTestView(for session: ScrcpySession) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: "wifi")
-                .foregroundColor(.white)
-                .font(.system(size: 12))
-            if testingLatencySessionId == session.id {
-                // Replace spinner with dots animation
-                DotLoadingView()
-                    .frame(width: 24, height: 12)
-            } else if let latency = latencyResults[session.id] {
-                // Show latency result with color and icon based on value
-                HStack(spacing: 2) {
-                    Text("\(Int(latency))ms")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(latencyColor(for: latency))
 
-                    Image(systemName: latencyIcon(for: latency))
-                        .font(.system(size: 8))
-                        .foregroundColor(latencyColor(for: latency))
-                }
-            } else if latencyErrors[session.id] != nil {
-                // Show error icon
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundColor(.yellow)
-                    .font(.system(size: 12))
-            } else if session.sessionModel.useTailscale {
-                // Show "~" for Tailscale sessions that haven't been tested
-                Text("Tailscale")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.white.opacity(0.8))
-            }
-        }
-        .padding(5)
-        .padding(.horizontal, 8)
-        .background(Color.black.opacity(0.6))
-        .cornerRadius(15)
-        .padding(.horizontal, 0)
-        .frame(height: 30)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard testingLatencySessionId == nil else { return }
-            testLatency(for: session)
-        }
-    }
-    
     private func testLatency(for session: ScrcpySession) {
-        // Clear previous results for this session
         latencyResults[session.id] = nil
         latencyErrors[session.id] = nil
-        
-        // Set testing state
         testingLatencySessionId = session.id
-        
-        // For Tailscale sessions, get connection info first
+
         if session.sessionModel.useTailscale {
-            // Check if Tailscale configuration is valid
             guard TailscaleManager.shared.isConfigurationValid() else {
                 latencyErrors[session.id] = NSLocalizedString("Tailscale not configured. Please set Auth Key in Settings.", comment: "Latency test error")
                 testingLatencySessionId = nil
                 return
             }
-            
+
             Task {
                 guard let connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session.sessionModel) else {
                     await MainActor.run {
-                        // Provide more specific error message based on Tailscale status
                         let manager = TailscaleManager.shared
                         if !manager.isConfigurationValid() {
                             latencyErrors[session.id] = NSLocalizedString("Tailscale configuration invalid", comment: "Latency test error")
@@ -459,66 +562,34 @@ struct SessionsView: View {
                     }
                     return
                 }
-                
-                // Test latency using the proxied connection
                 await testLatencyWithConnectionInfo(for: session, connectionInfo: connectionInfo)
             }
         } else {
-            // Direct connection - use original logic
-            testLatencyDirect(for: session)
+            performLatencyTest(for: session, host: session.sessionModel.hostReal, port: session.sessionModel.port)
         }
     }
-    
-    private func testLatencyDirect(for session: ScrcpySession) {
-        // Get host and port for direct connection
-        let host = session.sessionModel.hostReal
-        let port = session.sessionModel.port
-        
-        // Use the common latency test logic
-        performLatencyTest(for: session, host: host, port: port)
-    }
-    
+
     @MainActor
     private func testLatencyWithConnectionInfo(for session: ScrcpySession, connectionInfo: NetworkConnectionInfo) async {
-        // Use the proxied host and port from connection info
-        let host = connectionInfo.host
-        let port = connectionInfo.port
-        
-        // Always use TCP latency tester for proxied connections (force VNC type for consistency)
         await withCheckedContinuation { continuation in
-            performLatencyTest(for: session, host: host, port: port) {
+            performLatencyTest(for: session, host: connectionInfo.host, port: connectionInfo.port) {
                 continuation.resume()
             }
         }
     }
-    
-    /// Common latency test logic that can be used for both direct and proxied connections
-    /// - Parameters:
-    ///   - session: The session to test
-    ///   - host: The host to connect to
-    ///   - port: The port to connect to
-    ///   - deviceType: The device type to determine which tester to use
-    ///   - completion: Optional completion handler
+
     private func performLatencyTest(for session: ScrcpySession, host: String, port: String, completion: (() -> Void)? = nil) {
-        // Choose the appropriate latency tester based on device type
         switch session.sessionModel.deviceType {
         case .adb:
-            // Use ADBLatencyTester for ADB devices
             let tester = ADBLatencyTester(session: session.sessionModel.toDict())
-            
-            // Run latency test with 1 iteration for a quick result
             tester.testAverageLatency(withCount: 1) { latency, error in
                 DispatchQueue.main.async {
                     self.handleLatencyTestResult(for: session, latency: latency, error: error)
                     completion?()
                 }
             }
-            
         case .vnc:
-            // Use TCPLatencyTester for VNC devices or proxied connections
             let tester = TCPLatencyTester(host: host, port: port)
-            
-            // Run latency test with 1 iteration for a quick result
             tester.testAverageLatency(withCount: 1) { latency, error in
                 DispatchQueue.main.async {
                     self.handleLatencyTestResult(for: session, latency: latency, error: error)
@@ -527,170 +598,60 @@ struct SessionsView: View {
             }
         }
     }
-    
-    /// Handle the result of latency test (success or error)
-    /// - Parameters:
-    ///   - session: The session that was tested
-    ///   - latency: The latency result (if successful)
-    ///   - error: The error (if failed)
+
     private func handleLatencyTestResult(for session: ScrcpySession, latency: NSNumber?, error: Error?) {
         if let latency = latency?.doubleValue {
             latencyResults[session.id] = latency
         } else if let error = error {
             latencyErrors[session.id] = error.localizedDescription
         }
-        
-        // Reset testing state
         testingLatencySessionId = nil
     }
-    
-    // Helper function to determine color based on latency value
-    private func latencyColor(for latency: Double) -> Color {
-        switch latency {
-        case ..<60:
-            return .green       // Excellent latency
-        case 60..<150:
-            return .yellow      // Good latency
-        default:
-            return .red         // Poor latency
-        }
-    }
-    
-    // Helper function to determine icon based on latency value
-    private func latencyIcon(for latency: Double) -> String {
-        switch latency {
-        case ..<60:
-            return "bolt.fill"        // Fast/lightning icon for excellent latency
-        case 60..<150:
-            return "checkmark.circle"  // Checkmark for good latency
-        default:
-            return "exclamationmark.triangle"  // Warning for poor latency
-        }
-    }
-    
-    // Add merged icon and text in one elliptical background
-    private func deviceTypeIcon(for session: ScrcpySession) -> some View {
-        let deviceType = session.deviceType
-        let iconName: String
-        
-        switch deviceType {
-        case "adb":
-            iconName = "android"  // Use android icon from Assets
-        case "vnc":
-            iconName = "vnc"      // Use vnc icon from Assets
-        default:
-            iconName = "questionmark.circle"
-        }
-        
-        return Image(iconName)
-            .resizable()
-            .scaledToFit()
-            .frame(width: 16, height: 16)
-            .padding(4)
-            .foregroundColor(.white)
-            .colorMultiply(.white)
-            .background(Color.black.opacity(0.6))
-            .clipShape(Circle())
-    }
-    
-    // Device type text only with matching style
-    private func deviceTypeTextOnly(for session: ScrcpySession) -> some View {
-        let deviceType = session.deviceType
-        
-        return Text(deviceType)
-            .frame(width: 50, height: 24)
-            .font(.system(size: 12, weight: .bold))
-            .foregroundColor(.white)
-            .background(Color.black.opacity(0.6))
-            .cornerRadius(20)
-    }
-    
-    // MARK: - 优化的刷新逻辑辅助方法
-    
-    /// 判断是否应该触发自动延迟测试
-    /// - Parameters:
-    ///   - currentHash: 当前会话列表的哈希值
-    ///   - hasInitialized: 是否已经初始化过
-    ///   - autoTestEnabled: 是否启用自动测试
-    /// - Returns: 是否应该触发测试
+
     private func shouldTriggerAutoTest(
         currentHash: Int,
         hasInitialized: Bool,
         autoTestEnabled: Bool
     ) -> Bool {
-        // 如果自动测试被禁用，不触发
-        guard autoTestEnabled else { return false }
-        
-        // 如果会话列表为空，不触发
-        guard !savedSessions.isEmpty else { return false }
-        
-        // 如果正在测试中，不触发
-        guard testingLatencySessionId == nil else { return false }
-        
-        // 首次加载时触发
-        if !hasInitialized {
-            return true
+        guard autoTestEnabled, !savedSessions.isEmpty, testingLatencySessionId == nil else {
+            return false
         }
-        
-        // 会话列表发生变化时触发
-        if currentHash != lastSessionsHash {
-            return true
-        }
-        
-        // 其他情况不触发
-        return false
+        return !hasInitialized || currentHash != lastSessionsHash
     }
-    
-    /// 执行自动延迟测试
+
     private func performAutoLatencyTest() {
-        // 重置测试状态
         latencyResults = [:]
         latencyErrors = [:]
-        
-        // 开始顺序测试
         testSessionsSequentially(sessions: savedSessions)
     }
-    
-    /// 执行手动刷新
+
     @MainActor
     private func performManualRefresh() async {
-        // 设置刷新状态
         isRefreshing = true
-        
-        // 重置所有延迟测试结果
         latencyResults = [:]
         latencyErrors = [:]
-        
-        // 等待当前测试完成（如果有的话）
+
         while testingLatencySessionId != nil {
-            try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        
-        // 开始测试所有会话
+
         testSessionsSequentially(sessions: savedSessions)
-        
-        // 等待测试完成
+
         while testingLatencySessionId != nil {
-            try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        
-        // 标记刷新完成
         isRefreshing = false
     }
-    
-    /// 启用或禁用自动延迟测试
-    /// - Parameter enabled: 是否启用
+
     func setAutoTestEnabled(_ enabled: Bool) {
         autoTestEnabled = enabled
     }
-    
-    /// 手动触发延迟测试（用于外部调用）
+
     func triggerLatencyTest() {
         guard autoTestEnabled && !savedSessions.isEmpty else { return }
         performAutoLatencyTest()
     }
-    
-    /// 清除所有延迟测试结果
+
     func clearLatencyResults() {
         latencyResults = [:]
         latencyErrors = [:]
@@ -698,19 +659,370 @@ struct SessionsView: View {
     }
 }
 
-// Add a dot loading animation view
-struct DotLoadingView: View {
-    @State private var animationStep = 0
-    
-    let timer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
-    
+// MARK: - Modern Home Session Card
+
+private struct SessionHomeCardView: View {
+    let session: ScrcpySession
+    let latencyMs: Double?
+    let hasLatencyError: Bool
+    let isTestingLatency: Bool
+    let isProbingIdentity: Bool
+
+    let onConnect: () -> Void
+    let onTapLatency: () -> Void
+    let onEdit: () -> Void
+    let onRefreshIdentity: () -> Void
+    let onCopyAddress: () -> Void
+    let onDuplicate: () -> Void
+    let onCopyURLScheme: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var brand: DeviceBrandProfile {
+        session.brandProfile
+    }
+
+    private var relativeLastConnectedText: String? {
+        guard let date = session.sessionModel.lastConnectedAt else { return nil }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(0..<3) { index in
+        VStack(alignment: .leading, spacing: 14) {
+            // Top Row: Brand Badge + Device Title & Identity Subtitle + Latency Pill
+            HStack(alignment: .top, spacing: 12) {
+                deviceBrandBadge
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.title)
+                        .font(.headline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let subtitle = session.identitySubtitle {
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else if isProbingIdentity {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Identifying device...")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    } else {
+                        Text(brand.localizedDisplayName)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if let originalName = session.originalDeviceNameIfDifferent {
+                        HStack(spacing: 4) {
+                            Image(systemName: "tag")
+                                .font(.system(size: 10))
+                            Text(originalName)
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                latencyStatusBadge
+            }
+
+            // Middle Metadata Tags: Manufacturer / Model / Protocol / Tailscale
+            metadataPillsRow
+
+            // Address & Last Connected Info Row
+            HStack(spacing: 6) {
+                Image(systemName: session.sessionModel.useTailscale ? "network" : "dot.radiowaves.left.and.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+
+                Text(session.addressDisplay)
+                    .font(.caption.monospaced())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 6)
+
+                if let lastConnected = relativeLastConnectedText {
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10))
+                        Text(lastConnected)
+                            .font(.caption2)
+                    }
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color(UIColor.tertiarySystemFill).opacity(colorScheme == .dark ? 0.55 : 0.7))
+            )
+
+            // Bottom Action Bar: Secondary Actions + Primary One-Tap Connect Button
+            HStack(spacing: 10) {
+                AdaptiveGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button(action: onEdit) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 34, height: 34)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Edit Session"))
+
+                        Menu {
+                            Button(action: onRefreshIdentity) {
+                                Label("Identify Device", systemImage: "sparkles")
+                            }
+                            Button(action: onEdit) {
+                                Label("Edit Session", systemImage: "pencil")
+                            }
+                            Button(action: onCopyAddress) {
+                                Label("Copy Address", systemImage: "doc.on.clipboard")
+                            }
+                            Button(action: onDuplicate) {
+                                Label("Duplicate Session", systemImage: "doc.on.doc.fill")
+                            }
+                            Button(action: onCopyURLScheme) {
+                                Label("Copy URL Scheme", systemImage: "link")
+                            }
+                            Divider()
+                            Button(role: .destructive, action: onDelete) {
+                                Label("Delete Session", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 34, height: 34)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .accessibilityLabel(Text("More Actions"))
+                    }
+                }
+
+                Spacer()
+
+                Button(action: onConnect) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("Connect")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                }
+                .adaptiveProminentCapsuleButton(tint: brand.accentColor)
+                .controlSize(.regular)
+            }
+        }
+        .padding(16)
+        .elevatedCardSurface(
+            cornerRadius: ScrcpyDesign.cardCornerRadius,
+            accentColor: brand.accentColor
+        )
+        .contentShape(RoundedRectangle(cornerRadius: ScrcpyDesign.cardCornerRadius, style: .continuous))
+        .onTapGesture {
+            onConnect()
+        }
+        .contextMenu {
+            Button(action: onConnect) {
+                Label("Connect Session", systemImage: "play.fill")
+            }
+            Button(action: onRefreshIdentity) {
+                Label("Identify Device", systemImage: "sparkles")
+            }
+            Button(action: onEdit) {
+                Label("Edit Session", systemImage: "pencil")
+            }
+            Button(action: onCopyAddress) {
+                Label("Copy Address", systemImage: "doc.on.clipboard")
+            }
+            Button(action: onDuplicate) {
+                Label("Duplicate Session", systemImage: "doc.on.doc.fill")
+            }
+            Button(action: onCopyURLScheme) {
+                Label("Copy URL Scheme", systemImage: "link")
+            }
+            Divider()
+            Button(role: .destructive, action: onDelete) {
+                Label("Delete Session", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - Subcomponents
+
+    private var deviceBrandBadge: some View {
+        ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: ScrcpyDesign.badgeCornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            brand.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.18),
+                            brand.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.08)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ScrcpyDesign.badgeCornerRadius, style: .continuous)
+                        .strokeBorder(brand.accentColor.opacity(0.28), lineWidth: 0.75)
+                )
+                .frame(width: 48, height: 48)
+                .overlay(
+                    Image(systemName: brand.symbolName)
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundStyle(brand.accentColor)
+                )
+
+            // Subtle protocol badge dot in bottom-right corner
+            Circle()
+                .fill(session.sessionModel.deviceType == .adb ? Color.green : Color.blue)
+                .frame(width: 11, height: 11)
+                .overlay(
+                    Circle()
+                        .stroke(Color(UIColor.secondarySystemGroupedBackground), lineWidth: 2)
+                )
+                .offset(x: 2, y: 2)
+        }
+    }
+
+    @ViewBuilder
+    private var metadataPillsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                // Protocol tag
+                MetadataCapsuleTag(
+                    session.protocolDisplayName,
+                    systemImage: session.sessionModel.deviceType == .adb ? "cable.connector.horizontal" : "display",
+                    tint: session.sessionModel.deviceType == .adb ? .green : .blue
+                )
+
+                // Recognized manufacturer tag
+                if let mfr = session.deviceIdentity?.localizedManufacturerName {
+                    MetadataCapsuleTag(
+                        mfr,
+                        systemImage: "building.2",
+                        tint: brand.accentColor
+                    )
+                }
+
+                // Recognized model / market name tag
+                if let modelText = session.deviceIdentity?.resolvedModelDisplay {
+                    MetadataCapsuleTag(
+                        modelText,
+                        systemImage: "cpu",
+                        tint: .secondary
+                    )
+                }
+
+                // Android OS version tag when available
+                if let osVer = session.deviceIdentity?.osVersion {
+                    MetadataCapsuleTag(
+                        "Android \(osVer)",
+                        systemImage: nil,
+                        tint: .secondary
+                    )
+                }
+
+                // Tailscale tag
+                if session.sessionModel.useTailscale {
+                    MetadataCapsuleTag(
+                        "Tailscale",
+                        systemImage: "network",
+                        tint: .indigo
+                    )
+                }
+            }
+        }
+    }
+
+    private var latencyStatusBadge: some View {
+        Button(action: onTapLatency) {
+            HStack(spacing: 4) {
+                if isTestingLatency {
+                    DotLoadingView(color: .secondary)
+                        .frame(width: 22, height: 12)
+                } else if let latency = latencyMs {
+                    Circle()
+                        .fill(latencyColor(for: latency))
+                        .frame(width: 6, height: 6)
+                    Text("\(Int(latency))ms")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(latencyColor(for: latency))
+                } else if hasLatencyError {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.orange)
+                    Text("Offline")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.orange)
+                } else if session.sessionModel.useTailscale {
+                    Image(systemName: "network")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.indigo)
+                    Text("Tailscale")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.indigo)
+                } else {
+                    Image(systemName: "wifi")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .adaptiveGlassCapsule(interactive: true)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func latencyColor(for latency: Double) -> Color {
+        switch latency {
+        case ..<60: return .green
+        case 60..<150: return .orange
+        default: return .red
+        }
+    }
+}
+
+// MARK: - Dot Loading Animation View
+
+struct DotLoadingView: View {
+    var color: Color = .white
+    @State private var animationStep = 0
+
+    let timer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        HStack(spacing: 2.5) {
+            ForEach(0..<3, id: \.self) { index in
                 Circle()
-                    .fill(Color.white)
+                    .fill(color)
                     .frame(width: 4, height: 4)
-                    .opacity(self.animationStep == index ? 1 : 0.3)
+                    .opacity(self.animationStep == index ? 1 : 0.25)
             }
         }
         .onReceive(timer) { _ in
@@ -720,16 +1032,36 @@ struct DotLoadingView: View {
 }
 
 struct SessionsView_Previews: PreviewProvider {
-    @State static private var previewSessions = [
-        ScrcpySession(sessionModel: ScrcpySessionModel(host: "test.example.com", port: "5091", sessionName: "My Test Device")),
-        ScrcpySession(sessionModel: ScrcpySessionModel(host: "scrcpy.link", port: "5555")),
-        ScrcpySession(sessionModel: ScrcpySessionModel(host: "adb://myphone.link", port: "15680", sessionName: "My Phone"))
-    ]
-    
-    static var previews: some View {
-        SessionsView(
-            savedSessions: $previewSessions,
-            onDuplicateSession: { _ in }
+    static var previewModels: [ScrcpySession] {
+        let onePlus = ScrcpySessionModel(host: "192.168.1.50", port: "5555", sessionName: "")
+        onePlus.deviceIdentity = DeviceIdentity(
+            manufacturer: "OnePlus",
+            model: "PJZ110",
+            marketName: "OnePlus 13",
+            deviceName: "Ethan's OnePlus 13",
+            osVersion: "15"
         )
+        onePlus.lastConnectedAt = Date().addingTimeInterval(-320)
+
+        let mac = ScrcpySessionModel(host: "vnc://macbook-pro.local", port: "5900", sessionName: "Studio Desk")
+        mac.deviceIdentity = DeviceIdentity(
+            manufacturer: "Apple",
+            deviceName: "MacBook Pro"
+        )
+
+        return [ScrcpySession(sessionModel: onePlus), ScrcpySession(sessionModel: mac)]
+    }
+
+    @State static private var previewSessions = previewModels
+
+    static var previews: some View {
+        NavigationView {
+            SessionsView(
+                savedSessions: $previewSessions,
+                onDuplicateSession: { _ in },
+                onCreateSession: { }
+            )
+            .navigationTitle("Scrcpy Sessions")
+        }
     }
 }

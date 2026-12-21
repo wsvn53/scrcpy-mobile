@@ -410,104 +410,141 @@ struct SettingsView: View {
         return sessions.contains { $0.deviceType == .adb }
     }
     
-    var body: some View {
-        NavigationView {
-            List {
-                Section(header: Text("General")) {
-                    NavigationLink(destination: AppearanceSettingsView()) {
+    private var settingsListContent: some View {
+        List {
+            Section(header: Text("General")) {
+                NavigationLink(destination: AppearanceSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "circle.lefthalf.filled", color: .indigo)
                         Text("Appearance")
                     }
+                }
 
-                    Picker("Navigation Bar Icon Style", selection: $appSettings.navBarIconStyle) {
-                        ForEach(NavBarIconStyle.allCases) { style in
-                            Text(style.displayName).tag(style)
-                        }
+                Picker(selection: $appSettings.navBarIconStyle) {
+                    ForEach(NavBarIconStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
                     }
-
-                    Picker("3-Button Navigation Order", selection: $appSettings.navBarButtonOrder) {
-                        ForEach(NavBarButtonOrder.allCases) { order in
-                            Text(order.displayName).tag(order)
-                        }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "dock.rectangle", color: .blue)
+                        Text("Navigation Bar Icon Style")
                     }
+                }
 
-                    NavBarPreviewRow(
-                        iconStyle: appSettings.navBarIconStyle,
-                        buttonOrder: appSettings.navBarButtonOrder
+                Picker(selection: $appSettings.navBarButtonOrder) {
+                    ForEach(NavBarButtonOrder.allCases) { order in
+                        Text(order.displayName).tag(order)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "arrow.left.arrow.right", color: .teal)
+                        Text("3-Button Navigation Order")
+                    }
+                }
+
+                NavBarPreviewRow(
+                    iconStyle: appSettings.navBarIconStyle,
+                    buttonOrder: appSettings.navBarButtonOrder
+                )
+
+                Picker(selection: $appSettings.audioMixMode) {
+                    ForEach(AudioMixMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "speaker.wave.2.fill", color: .pink)
+                        Text("Audio & Background Music")
+                    }
+                }
+
+                Toggle(isOn: $appSettings.deferEdgeGestures) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "hand.draw.fill", color: .orange)
+                        Text("Prevent Accidental Edge Gestures (Swipe Twice to Exit)")
+                    }
+                }
+
+                Toggle(isOn: $appSettings.syncAndroidHaptics) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "iphone.radiowaves.left.and.right", color: .purple)
+                        Text("Sync Android Haptics")
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Haptic Intensity")
+                        Spacer()
+                        Text("\(Int((RemoteHapticMath.clampScale(appSettings.hapticIntensityScale) * 100).rounded()))%")
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: $appSettings.hapticIntensityScale,
+                        in: RemoteHapticMath.minScale...RemoteHapticMath.maxScale,
+                        step: 0.1
                     )
+                }
+                .padding(.vertical, 2)
+                .disabled(!appSettings.syncAndroidHaptics)
+                .opacity(appSettings.syncAndroidHaptics ? 1.0 : 0.5)
 
-                    Picker("Audio & Background Music", selection: $appSettings.audioMixMode) {
-                        ForEach(AudioMixMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
+                Picker(selection: $appSettings.backgroundActiveDuration) {
+                    ForEach(BackgroundActiveDuration.allCases) {
+                        Text(LocalizedStringKey($0.rawValue)).tag($0)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "clock.fill", color: .cyan)
+                        Text("Background Active")
+                    }
+                }
+
+                Toggle(isOn: $appSettings.autoReconnectEnabled) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "arrow.triangle.2.circlepath", color: .green)
+                        Text("Auto Reconnect When Foregrounded")
+                    }
+                }
+
+                if #available(iOS 16.1, *) {
+                    Toggle(isOn: $appSettings.liveActivityEnabled) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "sparkles.rectangle.stack.fill", color: .mint)
+                            Text("Live Activity in Dynamic Island")
                         }
                     }
 
-                    Toggle(
-                        NSLocalizedString("Prevent Accidental Edge Gestures (Swipe Twice to Exit)", comment: "Defer screen edge gestures toggle"),
-                        isOn: $appSettings.deferEdgeGestures
-                    )
-
-                    Toggle(
-                        NSLocalizedString("Sync Android Haptics", comment: "Sync Android haptics toggle"),
-                        isOn: $appSettings.syncAndroidHaptics
-                    )
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Haptic Intensity")
-                            Spacer()
-                            Text("\(Int((RemoteHapticMath.clampScale(appSettings.hapticIntensityScale) * 100).rounded()))%")
-                                .foregroundColor(.secondary)
-                                .monospacedDigit()
-                        }
-                        Slider(
-                            value: $appSettings.hapticIntensityScale,
-                            in: RemoteHapticMath.minScale...RemoteHapticMath.maxScale,
-                            step: 0.1
-                        )
-                    }
-                    .padding(.vertical, 2)
-                    .disabled(!appSettings.syncAndroidHaptics)
-                    .opacity(appSettings.syncAndroidHaptics ? 1.0 : 0.5)
-
-                    Picker("Background Active", selection: $appSettings.backgroundActiveDuration) {
-                        ForEach(BackgroundActiveDuration.allCases) {
-                            Text(LocalizedStringKey($0.rawValue)).tag($0)
+                    #if DEBUG
+                    NavigationLink(destination: LiveActivityDebugView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "ladybug.fill", color: .orange)
+                            Text("Debug Live Activity")
                         }
                     }
+                    #endif
+                }
 
-                    Toggle(NSLocalizedString("Auto Reconnect When Foregrounded", comment: "Auto reconnect setting"), isOn: $appSettings.autoReconnectEnabled)
-
-                    if #available(iOS 16.1, *) {
-                        Toggle("Live Activity in Dynamic Island", isOn: $appSettings.liveActivityEnabled)
-                        
-                        #if DEBUG
-                        NavigationLink(destination: LiveActivityDebugView()) {
-                            HStack {
-                                Text("Debug Live Activity")
-                                Spacer()
-                                Image(systemName: "ladybug")
-                                    .foregroundColor(.orange)
-                                    .font(.caption)
-                            }
-                        }
-                        #endif
-                    }
-
-                    NavigationLink(destination: AboutView()) {
+                NavigationLink(destination: AboutView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "info.circle.fill", color: .gray)
                         Text("About Scrcpy Remote")
                     }
                 }
-                Section(header: Text("Networking")) {
-                    // NavigationLink(destination: ProxySettingsView()) {
-                    //    Text("Use Socks Proxy")
-                    // }
-                    NavigationLink(destination: TailscaleAuthSettingsView()) {
+            }
+            Section(header: Text("Networking")) {
+                NavigationLink(destination: TailscaleAuthSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "network", color: .blue)
                         Text("Tailscale Auth Setting")
                     }
-                    NavigationLink(destination: RemoteCameraSettingsView()) {
-                        HStack {
+                }
+                NavigationLink(destination: RemoteCameraSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "video.fill", color: .red)
+                        VStack(alignment: .leading, spacing: 2) {
                             Text("Remote Camera")
-                            Spacer()
                             Text(remoteCameraSummaryText)
                                 .foregroundColor(.secondary)
                                 .font(.caption)
@@ -515,105 +552,145 @@ struct SettingsView: View {
                         }
                     }
                 }
-                // Only show ADB management options when there are ADB type sessions
-                if hasADBSessions {
-                    Section(header: Text("ADB Managements")) {
-                        NavigationLink(destination: ADBKeysManagementView()) {
+            }
+            // Only show ADB management options when there are ADB type sessions
+            if hasADBSessions {
+                Section(header: Text("ADB Managements")) {
+                    NavigationLink(destination: ADBKeysManagementView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "key.fill", color: .yellow)
                             Text("Manage ADB Keys")
                         }
-                        NavigationLink(destination: ADBPairingView()) {
+                    }
+                    NavigationLink(destination: ADBPairingView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "qrcode", color: .green)
                             Text("Pair ADB with Pairing Code")
                         }
-                        NavigationLink(destination: SendFilesSettingsView()) {
-                            HStack {
-                                Text("Send Files Default Path")
-                                Spacer()
-                                Text(appSettings.sendFilesDefaultPath)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
+                    }
+                    NavigationLink(destination: SendFilesSettingsView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "folder.fill", color: .blue)
+                            Text("Send Files Default Path")
+                            Spacer()
+                            Text(appSettings.sendFilesDefaultPath)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
                         }
                     }
                 }
-                Section(header: Text("Application Logs")) {
-                    Toggle("Enable Log Recording", isOn: $appSettings.loggingEnabled)
-                    
-                    NavigationLink(destination: LogsManagementView()) {
-                        HStack {
-                            Text("Logs Management")
-                            Spacer()
-                            if logManager.logFilesCount > 0 {
-                                Text(String(
-                                    format: NSLocalizedString("(%d files)", comment: "Number of log files"),
-                                    logManager.logFilesCount
-                                ))
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
+            }
+            Section(header: Text("Application Logs")) {
+                Toggle(isOn: $appSettings.loggingEnabled) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "doc.text.fill", color: .brown)
+                        Text("Enable Log Recording")
+                    }
+                }
+
+                NavigationLink(destination: LogsManagementView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "tray.full.fill", color: .secondary)
+                        Text("Logs Management")
+                        Spacer()
+                        if logManager.logFilesCount > 0 {
+                            Text(String(
+                                format: NSLocalizedString("(%d files)", comment: "Number of log files"),
+                                logManager.logFilesCount
+                            ))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
                     }
-                    
-                    Button(action: {
-                        showingClearAllLogsAlert = true
-                    }) {
+                }
+
+                Button(action: {
+                    showingClearAllLogsAlert = true
+                }) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "trash.fill", color: .red)
                         Text("Clear All Logs")
                             .foregroundColor(.red)
                     }
-                    .alert(isPresented: $showingClearAllLogsAlert) {
-                        Alert(
-                            title: Text("Clear All Logs"),
-                            message: Text("This will permanently delete all log files. This action cannot be undone!"),
-                            primaryButton: .destructive(Text("Clear All")) {
-                                logManager.clearAllLogs()
-                            },
-                            secondaryButton: .cancel()
-                        )
-                    }
-                    
-                    if logManager.totalLogFilesSize > 0 {
-                        HStack {
-                            Text("Total logs size:")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Text(ByteCountFormatter.string(fromByteCount: logManager.totalLogFilesSize, countStyle: .file))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
                 }
-                Section(header: Text("Request & Support")) {
-                    Button(action: {
-                        currentSafariURL = URL(string: "https://github.com/wsvn53/scrcpy-mobile/issues")
-                        showingSafariController = true
-                    }) {
-                        HStack {
-                            Text("Submit an Issue")
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.caption)
-                        }
-                    }
-                    .foregroundColor(.blue)
+                .alert(isPresented: $showingClearAllLogsAlert) {
+                    Alert(
+                        title: Text("Clear All Logs"),
+                        message: Text("This will permanently delete all log files. This action cannot be undone!"),
+                        primaryButton: .destructive(Text("Clear All")) {
+                            logManager.clearAllLogs()
+                        },
+                        secondaryButton: .cancel()
+                    )
+                }
 
-                    Button(action: {
-                        currentSafariURL = URL(string: "https://scrcpy-remote.github.io/")
-                        showingSafariController = true
-                    }) {
-                        HStack {
-                            Text("Usage Guide")
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.caption)
-                        }
+                if logManager.totalLogFilesSize > 0 {
+                    HStack {
+                        Text("Total logs size:")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text(ByteCountFormatter.string(fromByteCount: logManager.totalLogFilesSize, countStyle: .file))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
-                    .foregroundColor(.blue)
                 }
             }
-            .navigationBarTitle("Settings", displayMode: .inline)
-            .navigationBarItems(trailing: Button("Done") {
-                presentationMode.wrappedValue.dismiss()
-            })
+            Section(header: Text("Request & Support")) {
+                Button(action: {
+                    currentSafariURL = URL(string: "https://github.com/wsvn53/scrcpy-mobile/issues")
+                    showingSafariController = true
+                }) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "exclamationmark.bubble.fill", color: .blue)
+                        Text("Submit an Issue")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Button(action: {
+                    currentSafariURL = URL(string: "https://scrcpy-remote.github.io/")
+                    showingSafariController = true
+                }) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "book.fill", color: .teal)
+                        Text("Usage Guide")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationBarTitle("Settings", displayMode: .inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Done") {
+                    presentationMode.wrappedValue.dismiss()
+                }
+                .font(.body.weight(.semibold))
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if #available(iOS 16.0, *) {
+                NavigationStack {
+                    settingsListContent
+                }
+            } else {
+                NavigationView {
+                    settingsListContent
+                }
+            }
         }
         .sheet(isPresented: $showingSafariController) {
             if let url = currentSafariURL {

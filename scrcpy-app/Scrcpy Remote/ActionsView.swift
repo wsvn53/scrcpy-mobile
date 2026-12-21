@@ -1115,7 +1115,10 @@ enum KeyCategory: String, CaseIterable {
 // MARK: - ActionsView
 
 struct ActionsView: View {
+    var onCreateAction: (() -> Void)? = nil
+
     @StateObject private var actionManager = ActionManager.shared
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showingNewAction = false
     @State private var editingAction: ScrcpyAction? = nil
     @State private var showingDeleteAlert = false
@@ -1128,61 +1131,108 @@ struct ActionsView: View {
 
     // State for "any device" action device selection
     @State private var deviceSelectorData: DeviceSelectorData? = nil
-    
+
+    private var gridColumns: [GridItem] {
+        if horizontalSizeClass == .regular {
+            return [GridItem(.adaptive(minimum: 340, maximum: 520), spacing: 16, alignment: .top)]
+        }
+        return [GridItem(.flexible(), spacing: ScrcpyDesign.gridSpacing, alignment: .top)]
+    }
+
     var body: some View {
-        Group {
+        ZStack {
+            Color(UIColor.systemGroupedBackground)
+                .ignoresSafeArea()
+
             if actionManager.actions.isEmpty {
-                VStack {
-                    Image(systemName: "inset.filled.rectangle.and.cursorarrow")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 60, height: 60)
-                        .foregroundColor(.gray)
-                    Text("No Scrcpy Actions")
-                        .font(.title2)
-                        .bold()
-                        .padding(2)
-                    Text("Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.init(top: 1, leading: 20, bottom: 1, trailing: 20))
-                        .multilineTextAlignment(.center)
+                VStack(spacing: 20) {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.orange.opacity(0.22), Color.accentColor.opacity(0.08)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 92, height: 92)
+                        Image(systemName: "bolt.square.fill")
+                            .font(.system(size: 38, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+
+                    VStack(spacing: 8) {
+                        Text("No Scrcpy Actions")
+                            .font(.title2.weight(.bold))
+                        Text("Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                    }
+                    .padding(.horizontal, 24)
+
+                    if let onCreateAction = onCreateAction {
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            onCreateAction()
+                        } label: {
+                            Label("New Action", systemImage: "plus")
+                                .font(.headline)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                        }
+                        .adaptiveProminentCapsuleButton()
+                        .controlSize(.large)
+                        .padding(.top, 4)
+                    }
                 }
+                .padding(32)
+                .frame(maxWidth: 420)
             } else {
-                List(actionManager.actions) { action in
-                    ActionRowView(action: action, onExecute: { executeAction(action) })
-                        .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
-                        .id("\(action.id)-\(action.deviceId?.uuidString ?? "none")-\(action.name)")
-                        .contextMenu {
-                            Button(action: {
+                ScrollView {
+                    LazyVGrid(columns: gridColumns, spacing: ScrcpyDesign.gridSpacing) {
+                        ForEach(actionManager.actions) { action in
+                            ActionRowView(action: action, onExecute: {
+                                ScrcpyHaptics.mediumImpact()
                                 executeAction(action)
-                            }) {
-                                Label("Execute Action", systemImage: "play")
-                            }
-                            Button(action: {
-                                editingAction = action
-                            }) {
-                                Label("Edit Action", systemImage: "pencil")
-                            }
-                            Button(action: {
-                                actionManager.duplicateAction(action)
-                            }) {
-                                Label("Duplicate Action", systemImage: "plus.square.on.square")
-                            }
-                            Button(action: {
-                                copyURLScheme(for: action)
-                            }) {
-                                Label("Copy URL Scheme", systemImage: "link")
-                            }
-                            Button(role: .destructive, action: {
-                                actionToDelete = action
-                                showingDeleteAlert = true
-                            }) {
-                                Label("Delete Action", systemImage: "trash")
+                            })
+                            .id("\(action.id)-\(action.deviceId?.uuidString ?? "none")-\(action.name)")
+                            .contextMenu {
+                                Button(action: {
+                                    executeAction(action)
+                                }) {
+                                    Label("Execute Action", systemImage: "play.fill")
+                                }
+                                Button(action: {
+                                    editingAction = action
+                                }) {
+                                    Label("Edit Action", systemImage: "pencil")
+                                }
+                                Button(action: {
+                                    actionManager.duplicateAction(action)
+                                }) {
+                                    Label("Duplicate Action", systemImage: "plus.square.on.square")
+                                }
+                                Button(action: {
+                                    copyURLScheme(for: action)
+                                }) {
+                                    Label("Copy URL Scheme", systemImage: "link")
+                                }
+                                Divider()
+                                Button(role: .destructive, action: {
+                                    actionToDelete = action
+                                    showingDeleteAlert = true
+                                }) {
+                                    Label("Delete Action", systemImage: "trash")
+                                }
                             }
                         }
+                    }
+                    .padding(.horizontal, ScrcpyDesign.pageHorizontalPadding)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
                 }
-                .listStyle(PlainListStyle())
             }
         }
         .navigationTitle("Scrcpy Actions")
@@ -1478,60 +1528,62 @@ struct ActionRowView: View {
     let onExecute: () -> Void
 
     @State private var deviceName: String = NSLocalizedString("Unknown Device", comment: "Fallback device name")
+    @State private var accentColor: Color = .accentColor
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 6) {
-                // Action name
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(accentColor.opacity(0.15))
+                    .frame(width: 44, height: 44)
+                Image(systemName: action.isAnyDeviceAction ? "rectangle.stack.fill" : (action.deviceType == .vnc ? "desktopcomputer" : "smartphone"))
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(accentColor)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
                 Text(action.name)
-                    .font(.headline)
+                    .font(.headline.weight(.semibold))
                     .foregroundColor(.primary)
-                    .lineLimit(2)
+                    .lineLimit(1)
 
-                // Device info
                 HStack(spacing: 6) {
-                    // Device type icon - use different icon for "any device" actions
-                    if action.isAnyDeviceAction {
-                        Image(systemName: "rectangle.stack.fill")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                    } else {
-                        Image(systemName: action.deviceType == .vnc ? "desktopcomputer" : "iphone")
-                            .font(.caption)
-                            .foregroundColor(action.deviceType == .vnc ? .blue : .green)
-                    }
-
-                    // Device name
                     Text(deviceName)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
-            }
 
-            Spacer()
-
-            VStack(alignment: .trailing, spacing: 6) {
-                // Execute button
-                Button(action: onExecute) {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title2)
-                        .foregroundColor(.blue)
-                }
-
-                // Execution timing
-                HStack(spacing: 4) {
-                    Image(systemName: action.executionTiming.icon)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-
-                    Text(executionTimingText)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    MetadataCapsuleTag(
+                        action.deviceType == .vnc ? "VNC" : "ADB",
+                        tint: action.deviceType == .vnc ? .blue : .green
+                    )
+                    MetadataCapsuleTag(
+                        executionTimingText,
+                        systemImage: action.executionTiming.icon,
+                        tint: .secondary
+                    )
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button(action: onExecute) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+            }
+            .adaptiveProminentCapsuleButton(tint: accentColor)
+            .controlSize(.small)
+            .accessibilityLabel(Text("Execute Action"))
         }
-        .padding(.vertical, 9)
+        .padding(14)
+        .elevatedCardSurface(cornerRadius: 20, accentColor: accentColor)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onTapGesture {
+            onExecute()
+        }
         .onAppear {
             loadDeviceName()
         }
@@ -1555,23 +1607,26 @@ struct ActionRowView: View {
     }
 
     private func loadDeviceName() {
-        // Check if this is an "any device" action
         if action.isAnyDeviceAction {
             let deviceTypeName = action.deviceType == .vnc ? "VNC" : "ADB"
             deviceName = String(format: NSLocalizedString("Any %@ Device", comment: "Any device label"), deviceTypeName)
+            accentColor = .orange
             return
         }
 
         guard let deviceId = action.deviceId else {
             deviceName = NSLocalizedString("No Device", comment: "No device label")
+            accentColor = .secondary
             return
         }
 
         let sessions = SessionManager.shared.loadSessions()
         if let session = sessions.first(where: { $0.deviceId == deviceId }) {
-            deviceName = session.sessionName.isEmpty ? "\(session.hostReal):\(session.port)" : session.sessionName
+            deviceName = session.displayTitle
+            accentColor = session.brandProfile.accentColor
         } else {
             deviceName = NSLocalizedString("Device Not Found", comment: "Device not found label")
+            accentColor = .secondary
         }
     }
 }
@@ -1634,7 +1689,7 @@ struct DeviceSelectorSheet: View {
                                 .frame(width: 40)
 
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(session.sessionName.isEmpty ? "\(session.hostReal):\(session.port)" : session.sessionName)
+                                Text(session.displayTitle)
                                     .font(.headline)
                                     .foregroundColor(.primary)
 

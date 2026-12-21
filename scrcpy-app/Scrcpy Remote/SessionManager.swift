@@ -381,12 +381,67 @@ enum SessionDeviceType: String, Codable, CaseIterable {
     @objc var port: String
     @objc var sessionName: String = ""
     @objc var useTailscale: Bool = false
+    /// Automatically discovered device metadata (manufacturer, model, market name, device name).
+    var deviceIdentity: DeviceIdentity? = nil
+    /// Timestamp of the most recent successful connection.
+    var lastConnectedAt: Date? = nil
+    /// Explicit flag recording whether the user manually customized `sessionName`.
+    /// `nil` for legacy sessions decoded before this field existed.
+    var hasCustomSessionName: Bool? = nil
     
     var hostReal: String {
         get {
             // Strip vnc:// and adb://
             return host.replacingOccurrences(of: "vnc://", with: "").replacingOccurrences(of: "adb://", with: "")
         }
+    }
+
+    /// Effective device identity combining persisted probe data with conservative offline hostname inference.
+    var effectiveIdentity: DeviceIdentity? {
+        if let identity = deviceIdentity, !identity.isEmpty {
+            return identity
+        }
+        return DeviceIdentityResolver.inferFromHost(host, deviceType: deviceType)
+    }
+
+    /// True if the user explicitly set a custom session title that should never be overwritten.
+    var isCustomNamed: Bool {
+        let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let explicit = hasCustomSessionName {
+            return explicit
+        }
+        let defaultHostPort = "\(hostReal):\(port)"
+        if trimmed == defaultHostPort || trimmed == hostReal || trimmed == host {
+            return false
+        }
+        return true
+    }
+
+    /// Primary display title for UI:
+    /// 1. User's custom session name (always respected)
+    /// 2. Auto-discovered device name / market model name
+    /// 3. Fallback `host:port`
+    var displayTitle: String {
+        let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isCustomNamed {
+            return trimmed
+        }
+        if let autoTitle = effectiveIdentity?.preferredAutoTitle, !autoTitle.isEmpty {
+            return autoTitle
+        }
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return "\(hostReal):\(port)"
+    }
+
+    /// Brand visual profile (accent color, icon, localized brand display name).
+    var brandProfile: DeviceBrandProfile {
+        DeviceIdentityResolver.brandProfile(
+            for: effectiveIdentity?.resolvedManufacturer,
+            deviceType: deviceType
+        )
     }
 
     // Objective-C compatible accessor for hostReal
@@ -474,6 +529,9 @@ enum SessionDeviceType: String, Codable, CaseIterable {
         self.deviceId = try container.decodeIfPresent(UUID.self, forKey: .deviceId) ?? self.id
         self.sessionName = try container.decodeIfPresent(String.self, forKey: .sessionName) ?? ""
         self.useTailscale = try container.decodeIfPresent(Bool.self, forKey: .useTailscale) ?? false
+        self.deviceIdentity = try container.decodeIfPresent(DeviceIdentity.self, forKey: .deviceIdentity)
+        self.lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+        self.hasCustomSessionName = try container.decodeIfPresent(Bool.self, forKey: .hasCustomSessionName)
         
         // Decode nested objects with error handling
         do {
@@ -607,6 +665,49 @@ class SessionManager {
     func clearSessions() {
         // Clear all saved sessions
         keychain.delete(sessionKey)
+    }
+
+    /// Merges newly discovered device metadata into an existing saved session without overwriting
+    /// user-customized session names, persists to Keychain, and notifies UI views to refresh.
+    @discardableResult
+    func updateDeviceIdentity(for sessionId: UUID, identity: DeviceIdentity) -> ScrcpySessionModel? {
+        guard !identity.isEmpty else { return nil }
+        var sessions = loadSessions()
+        guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else {
+            return nil
+        }
+
+        let session = sessions[index]
+        if let existing = session.deviceIdentity {
+            session.deviceIdentity = existing.merged(with: identity)
+        } else {
+            session.deviceIdentity = identity
+        }
+
+        sessions[index] = session
+        if let data = try? JSONEncoder().encode(sessions) {
+            keychain.set(data, forKey: sessionKey)
+        }
+
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+        }
+        return session
+    }
+
+    /// Records the most recent successful connection timestamp for a saved session.
+    func recordConnectionTimestamp(for sessionId: UUID, date: Date = Date()) {
+        var sessions = loadSessions()
+        guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else {
+            return
+        }
+        sessions[index].lastConnectedAt = date
+        if let data = try? JSONEncoder().encode(sessions) {
+            keychain.set(data, forKey: sessionKey)
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+        }
     }
     
     // MARK: - Migration Logic

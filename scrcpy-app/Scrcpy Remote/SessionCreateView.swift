@@ -33,6 +33,7 @@ struct SessionCreateView: View {
     @State private var enableVNCaudio: Bool = false
     @State private var enableADBaudio: Bool = false
     @State private var startNewDisplay: Bool = false
+    @State private var isProbingIdentity: Bool = false
     private let isEditMode: Bool
     
     // Check if ADB is auto-selected based on input (not forced by user)
@@ -86,19 +87,92 @@ struct SessionCreateView: View {
         isEditMode = true
     }
     
-    var body: some View {
-        NavigationView {
-            Form {
-                Section(header: Text("Remote Device")) {
-                    TextField("Session Name (Optional)", text: $sessionModel.sessionName)
-                        .autocorrectionDisabled()
-                    TextField("Host or vnc://host or adb://host", text: $hostInput)
-                        .textContentType(.URL)
-                        .autocorrectionDisabled()
-                        .autocapitalization(.none)
-                    TextField("Port", text: $portInput)
-                        .keyboardType(.numberPad)
+    private var formContent: some View {
+        Form {
+            if let identity = sessionModel.effectiveIdentity, !identity.isEmpty {
+                Section(header: Text("Recognized Device")) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            let profile = sessionModel.brandProfile
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(profile.accentColor.opacity(0.16))
+                                    .frame(width: 42, height: 42)
+                                Image(systemName: profile.symbolName)
+                                    .font(.system(size: 19, weight: .semibold))
+                                    .foregroundColor(profile.accentColor)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(identity.resolvedDeviceName ?? identity.resolvedModelDisplay ?? profile.localizedDisplayName)
+                                    .font(.headline)
+                                    .foregroundColor(.primary)
+                                if let summary = identity.summarySubtitle(excludingTitle: identity.resolvedDeviceName) {
+                                    Text(summary)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if isEditMode {
+                                Button {
+                                    ScrcpyHaptics.lightImpact()
+                                    probeCurrentDeviceIdentity()
+                                } label: {
+                                    if isProbingIdentity {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(isProbingIdentity)
+                                .accessibilityLabel(Text("Identify Device"))
+                            }
+                        }
+
+                        Divider()
+
+                        if let mfr = identity.localizedManufacturerName {
+                            deviceMetadataRow(label: LocalizedStringKey("Manufacturer"), value: mfr)
+                        }
+                        if let market = identity.marketName {
+                            deviceMetadataRow(label: LocalizedStringKey("Device Model"), value: market)
+                        }
+                        if let modelCode = identity.model,
+                           modelCode.caseInsensitiveCompare(identity.marketName ?? "") != .orderedSame {
+                            deviceMetadataRow(label: LocalizedStringKey("Model Code"), value: modelCode)
+                        }
+                        if let devName = identity.resolvedDeviceName {
+                            deviceMetadataRow(label: LocalizedStringKey("Device Name"), value: devName)
+                        }
+                        if let osVer = identity.osVersion {
+                            deviceMetadataRow(label: LocalizedStringKey("Android Version"), value: "Android \(osVer)")
+                        }
+                    }
+                    .padding(.vertical, 4)
                 }
+            }
+
+            Section(header: HStack {
+                Text("Remote Device")
+                Spacer()
+                MetadataCapsuleTag(
+                    effectiveDeviceType == .adb ? "ADB" : "VNC",
+                    systemImage: effectiveDeviceType == .adb ? "smartphone" : "desktopcomputer",
+                    tint: effectiveDeviceType == .adb ? .green : .blue
+                )
+            }) {
+                TextField("Session Name (Optional)", text: $sessionModel.sessionName)
+                    .autocorrectionDisabled()
+                TextField("Host or vnc://host or adb://host", text: $hostInput)
+                    .textContentType(.URL)
+                    .autocorrectionDisabled()
+                    .autocapitalization(.none)
+                TextField("Port", text: $portInput)
+                    .keyboardType(.numberPad)
+            }
                 
                 // Show force VNC mode option when ADB is auto-selected
                 if isADBAutoSelected {
@@ -378,24 +452,16 @@ struct SessionCreateView: View {
                 
                 Section {
                     Button(action: {
-                        // Validate session before saving (using current input values)
-                        if validateSession() {
-                            // Sync inputs to model for saving
-                            syncInputsToSessionModel()
-                            // Apply force VNC mode to session if needed
-                            applyForceVNCMode()
-                            // Save session
-                            SessionManager.shared.saveSession(sessionModel)
-                            // Pop back
-                            dismiss()
-                        } else {
-                            showingValidationError = true
-                        }
+                        saveAndDismissIfValid()
                     }) {
                         Text("Save Session")
-                            .bold()
+                            .font(.headline)
                             .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 4)
                     }
+                    .adaptiveProminentCapsuleButton()
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                 }
             }
             .navigationBarTitle(isEditMode ? LocalizedStringKey("Edit Session") : LocalizedStringKey("Create Session"), displayMode: .inline)
@@ -435,23 +501,22 @@ struct SessionCreateView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Save") {
-                        // Validate session before saving
-                        if validateSession() {
-                            // Sync inputs to model for saving
-                            syncInputsToSessionModel()
-                            // Apply force VNC mode to session if needed
-                            applyForceVNCMode()
-                            
-                            // Save session
-                            SessionManager.shared.saveSession(sessionModel)
-                            
-                            // Pop back
-                            dismiss()
-                        } else {
-                            showingValidationError = true
-                        }
+                        saveAndDismissIfValid()
                     }
                     .font(.headline)
+                }
+            }
+    }
+
+    var body: some View {
+        Group {
+            if #available(iOS 16.0, *) {
+                NavigationStack {
+                    formContent
+                }
+            } else {
+                NavigationView {
+                    formContent
                 }
             }
         }
@@ -638,9 +703,51 @@ struct SessionCreateView: View {
         return .vnc
     }
     
+    private func deviceMetadataRow(label: LocalizedStringKey, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundColor(.primary)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func probeCurrentDeviceIdentity() {
+        isProbingIdentity = true
+        DeviceIdentityProbeService.shared.refreshIdentity(for: sessionModel) { identity in
+            isProbingIdentity = false
+            if let identity = identity, !identity.isEmpty {
+                sessionModel.deviceIdentity = sessionModel.deviceIdentity?.merged(with: identity) ?? identity
+            }
+        }
+    }
+
+    private func saveAndDismissIfValid() {
+        if validateSession() {
+            ScrcpyHaptics.lightImpact()
+            syncInputsToSessionModel()
+            applyForceVNCMode()
+            SessionManager.shared.saveSession(sessionModel)
+            dismiss()
+        } else {
+            showingValidationError = true
+        }
+    }
+
     private func syncInputsToSessionModel() {
         sessionModel.host = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         sessionModel.port = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = sessionModel.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessionModel.sessionName = trimmedName
+        sessionModel.hasCustomSessionName = !trimmedName.isEmpty
+        if sessionModel.deviceIdentity == nil,
+           let inferred = DeviceIdentityResolver.inferFromHost(sessionModel.host, deviceType: effectiveDeviceType) {
+            sessionModel.deviceIdentity = inferred
+        }
     }
     
     private func applyForceVNCMode() {

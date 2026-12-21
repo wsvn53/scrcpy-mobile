@@ -728,6 +728,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
 
     // Container layers
     private let cardView = UIView()
+    private var cardGlassView: UIVisualEffectView?
     private let headerBar = UIView()
     private let statusDot = UIView()
     private let statusLabel = UILabel()
@@ -770,6 +771,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         cardView.frame = bounds
+        cardGlassView?.frame = cardView.bounds
         layoutCardContents()
     }
 
@@ -778,19 +780,36 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
     private func setupUI() {
         backgroundColor = .clear
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.45
-        layer.shadowOffset = CGSize(width: 0, height: 4)
-        layer.shadowRadius = 10
+        layer.shadowOpacity = 0.38
+        layer.shadowOffset = CGSize(width: 0, height: 6)
+        layer.shadowRadius = 14
 
-        cardView.backgroundColor = UIColor(white: 0.10, alpha: 0.92)
-        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 14
-        cardView.layer.borderWidth = 0.8
-        cardView.layer.borderColor = UIColor(white: 1.0, alpha: 0.20).cgColor
+        cardView.backgroundColor = .clear
+        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 18
+        cardView.layer.cornerCurve = .continuous
         cardView.clipsToBounds = true
         addSubview(cardView)
 
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            glass.tintColor = UIColor(white: 0.08, alpha: 0.45)
+            effect = glass
+        } else {
+            effect = UIBlurEffect(style: .systemChromeMaterialDark)
+            cardView.layer.borderWidth = 0.75
+            cardView.layer.borderColor = UIColor(white: 1.0, alpha: 0.22).cgColor
+        }
+        let glassView = UIVisualEffectView(effect: effect)
+        glassView.frame = cardView.bounds
+        glassView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        glassView.isUserInteractionEnabled = false
+        cardView.addSubview(glassView)
+        cardGlassView = glassView
+
         // Header bar (serves as Mini Pill when collapsed, title bar when expanded)
-        headerBar.backgroundColor = UIColor(white: 0.15, alpha: 0.88)
+        headerBar.backgroundColor = UIColor(white: 0.10, alpha: 0.45)
         cardView.addSubview(headerBar)
 
         statusDot.layer.cornerRadius = 4
@@ -842,7 +861,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
         previewContainer.addSubview(errorBannerLabel)
 
         // Controls container
-        controlsContainer.backgroundColor = UIColor(white: 0.12, alpha: 0.94)
+        controlsContainer.backgroundColor = UIColor(white: 0.08, alpha: 0.52)
         cardView.addSubview(controlsContainer)
 
         // Mode/Bitrate selector button: explicit touchUpInside -> UIAlertController ActionSheet
@@ -924,7 +943,7 @@ private final class RemoteCameraPiPView: UIView, UIGestureRecognizerDelegate {
         let iconName = isCollapsed ? "chevron.down.circle.fill" : "chevron.up.circle.fill"
         let cfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         collapseButton.setImage(UIImage(systemName: iconName, withConfiguration: cfg), for: .normal)
-        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 14
+        cardView.layer.cornerRadius = isCollapsed ? (Self.collapsedSize.height / 2) : 18
         renderCurrentStatus()
     }
 

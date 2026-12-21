@@ -304,21 +304,16 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     self.capsuleView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kCapsuleWidth, kCapsuleHeight)];
     self.capsuleView.clipsToBounds = YES;
 
-    // Capsule background view
+    // Capsule background view (Liquid Glass on iOS 26+, dark frosted material fallback on earlier iOS)
     self.capsuleBackgroundView = [[UIView alloc] initWithFrame:self.capsuleView.bounds];
     self.capsuleBackgroundView.layer.cornerRadius = kCapsuleCornerRadius;
+    self.capsuleBackgroundView.layer.cornerCurve = kCACornerCurveContinuous;
     self.capsuleBackgroundView.clipsToBounds = YES;
 
-    // Gradient layer for capsule background
-    CAGradientLayer *gradientLayer = [CAGradientLayer layer];
-    gradientLayer.frame = self.capsuleBackgroundView.bounds;
-    gradientLayer.colors = @[
-        (id)[UIColor colorWithRed:0.2 green:0.2 blue:0.2 alpha:0.85].CGColor,
-        (id)[UIColor colorWithRed:0.1 green:0.1 blue:0.1 alpha:0.9].CGColor
-    ];
-    gradientLayer.startPoint = CGPointMake(0, 0);
-    gradientLayer.endPoint = CGPointMake(1, 1);
-    [self.capsuleBackgroundView.layer insertSublayer:gradientLayer atIndex:0];
+    UIVisualEffectView *capsuleEffectView = [self createAdaptiveGlassBackgroundViewWithFrame:self.capsuleBackgroundView.bounds
+                                                                               cornerRadius:kCapsuleCornerRadius
+                                                                                interactive:YES];
+    [self.capsuleBackgroundView addSubview:capsuleEffectView];
 
     // Add handle icon to the capsule
     self.capsuleHandleIcon = [[UIImageView alloc] initWithFrame:CGRectMake(kCapsuleHandleIconX, kCapsuleHandleIconY, kCapsuleHandleIconWidth, kCapsuleHandleIconHeight)];
@@ -341,20 +336,15 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 
     self.menuView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, initialMenuWidth, kMenuHeight)];
     self.menuView.layer.cornerRadius = kMenuCornerRadius;
+    self.menuView.layer.cornerCurve = kCACornerCurveContinuous;
     self.menuView.clipsToBounds = YES;
     self.menuView.alpha = 0;
     self.menuView.hidden = YES;
 
-    // Gradient layer for menu
-    CAGradientLayer *menuGradientLayer = [CAGradientLayer layer];
-    menuGradientLayer.frame = CGRectMake(0, 0, initialMenuWidth, kMenuHeight);
-    menuGradientLayer.colors = @[
-        (id)[UIColor colorWithRed:0.2 green:0.2 blue:0.2 alpha:0.85].CGColor,
-        (id)[UIColor colorWithRed:0.1 green:0.1 blue:0.1 alpha:0.9].CGColor
-    ];
-    menuGradientLayer.startPoint = CGPointMake(0, 0);
-    menuGradientLayer.endPoint = CGPointMake(1, 0);
-    [self.menuView.layer insertSublayer:menuGradientLayer atIndex:0];
+    UIVisualEffectView *menuEffectView = [self createAdaptiveGlassBackgroundViewWithFrame:self.menuView.bounds
+                                                                            cornerRadius:kMenuCornerRadius
+                                                                             interactive:YES];
+    [self.menuView insertSubview:menuEffectView atIndex:0];
     self.menuView.layer.masksToBounds = YES;
 
     // Create buttons with temporary positions and fixed logical identifiers
@@ -415,6 +405,35 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     // Disconnect button
     self.disconnectButton = [self createButtonWithIcon:kIconDisconnectButton actionIdentifier:kButtonTypeDisconnect position:tempButtonFrame];
     [self.menuView addSubview:self.disconnectButton];
+}
+
+- (UIVisualEffectView *)createAdaptiveGlassBackgroundViewWithFrame:(CGRect)frame
+                                                      cornerRadius:(CGFloat)cornerRadius
+                                                       interactive:(BOOL)interactive {
+    UIVisualEffect *effect = nil;
+    if (@available(iOS 26.0, *)) {
+        UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+        glass.interactive = interactive;
+        glass.tintColor = [UIColor colorWithWhite:0.08 alpha:0.42];
+        effect = glass;
+    } else {
+        effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    }
+
+    UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
+    effectView.frame = frame;
+    effectView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    effectView.userInteractionEnabled = NO;
+    effectView.layer.cornerRadius = cornerRadius;
+    effectView.layer.cornerCurve = kCACornerCurveContinuous;
+    effectView.clipsToBounds = YES;
+    if (@available(iOS 26.0, *)) {
+        // Liquid Glass renders its own specular edge rim
+    } else {
+        effectView.layer.borderWidth = 0.6;
+        effectView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    }
+    return effectView;
 }
 
 - (UIButton *)createButtonWithIcon:(NSString *)iconName actionIdentifier:(NSString *)actionIdentifier position:(CGRect)frame {
