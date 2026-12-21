@@ -10,7 +10,10 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
+#import <QuartzCore/QuartzCore.h>
+#import <SDL3/SDL.h>
 #import <os/lock.h>
+#import <stdatomic.h>
 #import <math.h>
 #import <libavutil/frame.h>
 #import "ScrcpyRuntime.h"
@@ -45,6 +48,119 @@ NSString * const ScrcpyRemoteOrientationChangedNotification = @"ScrcpyRemoteOrie
 // Latest hardware-decoded video frame retained for instant, overlay-free remote screenshots.
 static os_unfair_lock g_latestFrameLock = OS_UNFAIR_LOCK_INIT;
 static CVPixelBufferRef g_latestPixelBuffer = NULL;
+
+// Preferred target UIWindowScene for multi-window iPadOS sessions
+static __weak UIWindowScene *g_preferredWindowScene = nil;
+static AVSampleBufferDisplayLayer *g_sharedDisplayLayer = nil;
+static _Atomic(BOOL) g_hasNotifiedFirstFrameAppeared = NO;
+
+void ScrcpySetPreferredWindowScene(UIWindowScene * _Nullable scene) {
+    if ([NSThread isMainThread]) {
+        g_preferredWindowScene = scene;
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            g_preferredWindowScene = scene;
+        });
+    }
+}
+
+UIWindowScene * _Nullable ScrcpyGetPreferredWindowScene(void) {
+    UIWindowScene *scene = g_preferredWindowScene;
+    if (scene && scene.activationState != UISceneActivationStateUnattached) {
+        return scene;
+    }
+    return GetCurrentWindowScene();
+}
+
+UIWindow * _Nullable ScrcpyResolveSDLUIWindow(void) {
+    // 1. Authoritative pointer directly from scrcpy's live sc_screen->window
+    void *coreWindowPtr = ScrcpyCoreGetSDLUIWindow();
+    if (coreWindowPtr != NULL) {
+        UIWindow *win = (__bridge UIWindow *)coreWindowPtr;
+        if ([win isKindOfClass:[UIWindow class]]) {
+            return win;
+        }
+    }
+
+    // 2. Fallback to SDL focused window properties
+    SDL_Window *sdlWin = SDL_GetMouseFocus();
+    if (!sdlWin) {
+        sdlWin = SDL_GetKeyboardFocus();
+    }
+    if (sdlWin) {
+        SDL_PropertiesID props = SDL_GetWindowProperties(sdlWin);
+        if (props) {
+            void *ptr = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL);
+            if (ptr != NULL) {
+                UIWindow *win = (__bridge UIWindow *)ptr;
+                if ([win isKindOfClass:[UIWindow class]]) {
+                    return win;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: find a window whose rootViewController is SDL_uikitviewcontroller
+    Class sdlVCClass = NSClassFromString(@"SDL_uikitviewcontroller");
+    if (sdlVCClass) {
+        UIWindowScene *preferred = ScrcpyGetPreferredWindowScene();
+        if (preferred) {
+            for (UIWindow *win in preferred.windows) {
+                if ([win.rootViewController isKindOfClass:sdlVCClass]) {
+                    return win;
+                }
+            }
+        }
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+                if ([win.rootViewController isKindOfClass:sdlVCClass]) {
+                    return win;
+                }
+            }
+        }
+    }
+
+    return nil;
+}
+
+void ScrcpyResetDisplayLayer(void) {
+    g_hasNotifiedFirstFrameAppeared = NO;
+    dispatch_block_t cleanup = ^{
+        if (g_sharedDisplayLayer) {
+            [g_sharedDisplayLayer flushAndRemoveImage];
+            [g_sharedDisplayLayer removeFromSuperlayer];
+            g_sharedDisplayLayer = nil;
+        }
+    };
+    if ([NSThread isMainThread]) {
+        cleanup();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), cleanup);
+    }
+}
+
+void ScrcpySyncDisplayLayerFrame(CGRect targetBounds) {
+    if (targetBounds.size.width <= 0 || targetBounds.size.height <= 0) {
+        return;
+    }
+    dispatch_block_t applyBlock = ^{
+        if (!g_sharedDisplayLayer) {
+            return;
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        g_sharedDisplayLayer.frame = targetBounds;
+        g_sharedDisplayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        g_sharedDisplayLayer.backgroundColor = UIColor.blackColor.CGColor;
+        [CATransaction commit];
+    };
+    if ([NSThread isMainThread]) {
+        applyBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), applyBlock);
+    }
+}
 
 void ScrcpyClearLatestVideoFrame(void) {
     CVPixelBufferRef oldBuffer = NULL;
@@ -241,6 +357,7 @@ void ResetScrcpyOrientationTracking(void) {
     lastFrameHeight = 0;
     lastWasLandscape = NO;
     ScrcpyClearLatestVideoFrame();
+    ScrcpyResetDisplayLayer();
     NSLog(@"📱 [ScrcpyRuntime] Orientation tracking state reset");
 }
 
@@ -322,33 +439,61 @@ float ScrcpyAudioVolumeScale(float update_scale)
 AVSampleBufferDisplayLayer *GetSampleBufferDisplayLayer(void)
 {
     @autoreleasepool {
-        static AVSampleBufferDisplayLayer *displayLayer = nil;
-        if (displayLayer != nil && displayLayer.superlayer != nil) {
-            return displayLayer;
+        if (g_sharedDisplayLayer != nil && g_sharedDisplayLayer.superlayer != nil) {
+            return g_sharedDisplayLayer;
         }
-        
-        dispatch_sync(dispatch_get_main_queue(), ^{
+
+        dispatch_block_t setupBlock = ^{
             @autoreleasepool {
-                [displayLayer removeFromSuperlayer];
-                displayLayer = [AVSampleBufferDisplayLayer layer];
-                displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
-                
-                UIWindow *sdlWindow = GetCurrentWindowScene().keyWindow;
-                
-                // Skip when no SDL window found
-                if (sdlWindow == nil) {
+                UIWindow *sdlWindow = ScrcpyResolveSDLUIWindow();
+                if (sdlWindow == nil || sdlWindow.rootViewController.view == nil) {
                     return;
                 }
-                
-                displayLayer.frame = sdlWindow.rootViewController.view.bounds;
-                [sdlWindow.rootViewController.view.layer addSublayer:displayLayer];
-                sdlWindow.rootViewController.view.backgroundColor = UIColor.blackColor;
-                // sometimes failed to set background color, so we append to next runloop
-                displayLayer.backgroundColor = UIColor.blackColor.CGColor;
-            }
-        });
 
-        return displayLayer;
+                // Enforce full-scene opaque black bounds on the SDL UIWindow & root view
+                // so iPadOS windowed mode never reveals underlying SwiftUI views.
+                UIWindowScene *scene = sdlWindow.windowScene ?: ScrcpyGetPreferredWindowScene();
+                if (scene) {
+                    CGRect sceneBounds = scene.coordinateSpace.bounds;
+                    if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+                        !CGRectEqualToRect(sdlWindow.frame, sceneBounds)) {
+                        sdlWindow.frame = sceneBounds;
+                    }
+                }
+                sdlWindow.backgroundColor = UIColor.blackColor;
+                sdlWindow.opaque = YES;
+                sdlWindow.clipsToBounds = YES;
+
+                UIView *rootView = sdlWindow.rootViewController.view;
+                rootView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                if (!CGRectEqualToRect(rootView.frame, sdlWindow.bounds)) {
+                    rootView.frame = sdlWindow.bounds;
+                }
+                rootView.backgroundColor = UIColor.blackColor;
+                rootView.opaque = YES;
+                rootView.clipsToBounds = YES;
+
+                [g_sharedDisplayLayer removeFromSuperlayer];
+                g_sharedDisplayLayer = [AVSampleBufferDisplayLayer layer];
+
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                g_sharedDisplayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+                g_sharedDisplayLayer.backgroundColor = UIColor.blackColor.CGColor;
+                g_sharedDisplayLayer.frame = rootView.bounds;
+                // Insert at index 0 so floating menus / overlays stay above the video layer
+                [rootView.layer insertSublayer:g_sharedDisplayLayer atIndex:0];
+                [CATransaction commit];
+            }
+        };
+
+        if ([NSThread isMainThread]) {
+            setupBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), setupBlock);
+        }
+
+        return g_sharedDisplayLayer;
     }
 }
 
@@ -544,6 +689,10 @@ void RenderPixelBufferFrame(CVPixelBufferRef pixelBuffer) {
         if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
             NSLog(@"⚠️ [Render] Render failed after enqueue, flushing");
             [displayLayer flush];
+        } else if (!atomic_exchange(&g_hasNotifiedFirstFrameAppeared, YES)) {
+            // Notify the SwiftUI host as soon as the first real remote video frame is rendered
+            // so the underlying ConnectionStatusView dismisses immediately.
+            ScrcpyUpdateStatus(ScrcpyStatusSDLWindowAppeared, "First frame rendered");
         }
 
         CFRelease(videoInfo);

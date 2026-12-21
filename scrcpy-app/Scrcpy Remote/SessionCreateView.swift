@@ -33,6 +33,9 @@ struct SessionCreateView: View {
     @State private var enableVNCaudio: Bool = false
     @State private var enableADBaudio: Bool = false
     @State private var startNewDisplay: Bool = false
+    @State private var virtualDisplayAutoFit: Bool = true
+    @State private var virtualDisplayDPIMode: VirtualDisplayDPIMode = .autoTablet
+    @State private var showingStartAppPicker: Bool = false
     @State private var isProbingIdentity: Bool = false
     @State private var recognizedIdentity: DeviceIdentity? = nil
     @State private var identityProbeStatusMessage: String? = nil
@@ -89,6 +92,8 @@ struct SessionCreateView: View {
         _enableVNCaudio = State(initialValue: sessionModel.vncOptions.enableAudio)
         _enableADBaudio = State(initialValue: sessionModel.adbOptions.enableAudio)
         _startNewDisplay = State(initialValue: sessionModel.adbOptions.startNewDisplay)
+        _virtualDisplayAutoFit = State(initialValue: sessionModel.adbOptions.virtualDisplayAutoFitWindow)
+        _virtualDisplayDPIMode = State(initialValue: VirtualDisplayDPIMode(rawValue: sessionModel.adbOptions.virtualDisplayDPIPreset) ?? .autoTablet)
         _recognizedIdentity = State(initialValue: sessionModel.effectiveIdentity)
         isEditMode = true
     }
@@ -584,32 +589,89 @@ struct SessionCreateView: View {
                             }
                         }
 
-                        Toggle("Start New Display", isOn: $startNewDisplay.animation())
-                            .onChange(of: startNewDisplay) { newValue in
-                                sessionModel.adbOptions.startNewDisplay = newValue
-                            }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Virtual Desktop Mode (DeX / Independent Display)", isOn: $startNewDisplay.animation())
+                                .onChange(of: startNewDisplay) { newValue in
+                                    sessionModel.adbOptions.startNewDisplay = newValue
+                                }
+                            Text("Runs Android apps on an independent virtual display without showing them on the phone's main screen, and adapts cleanly to iPad Split View and Stage Manager windows.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         if startNewDisplay {
-                            HStack {
-                                Text("Size:")
-                                TextField("Width", text: $sessionModel.adbOptions.displayWidth)
-                                    .keyboardType(.numberPad)
-                                    .multilineTextAlignment(.center)
-                                Text("x")
-                                    .foregroundColor(.secondary)
-                                TextField("Height", text: $sessionModel.adbOptions.displayHeight)
-                                    .keyboardType(.numberPad)
-                                    .multilineTextAlignment(.center)
-                                Button("Sync iPhone Size") {
-                                    setLocalScreenSize()
+                            Toggle("Auto-Adapt to Window Size", isOn: $virtualDisplayAutoFit.animation())
+                                .onChange(of: virtualDisplayAutoFit) { newValue in
+                                    sessionModel.adbOptions.virtualDisplayAutoFitWindow = newValue
                                 }
-                                .buttonStyle(.plain)
-                                .foregroundColor(.blue)
-                                .frame(minWidth: 140)
-                                .multilineTextAlignment(.center)
+
+                            if !virtualDisplayAutoFit {
+                                HStack {
+                                    Text("Size:")
+                                    TextField("Width", text: $sessionModel.adbOptions.displayWidth)
+                                        .keyboardType(.numberPad)
+                                        .multilineTextAlignment(.center)
+                                    Text("x")
+                                        .foregroundColor(.secondary)
+                                    TextField("Height", text: $sessionModel.adbOptions.displayHeight)
+                                        .keyboardType(.numberPad)
+                                        .multilineTextAlignment(.center)
+                                    Button("Sync Window Size") {
+                                        setLocalScreenSize()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundColor(.blue)
+                                    .frame(minWidth: 130)
+                                    .multilineTextAlignment(.center)
+                                }
                             }
-                            TextField("Display DPI", text: $sessionModel.adbOptions.displayDPI)
-                                .keyboardType(.numberPad)
+
+                            Picker("Display Density (DPI)", selection: $virtualDisplayDPIMode) {
+                                ForEach(VirtualDisplayDPIMode.allCases) { mode in
+                                    Text(mode.localizedTitle).tag(mode)
+                                }
+                            }
+                            .onChange(of: virtualDisplayDPIMode) { newMode in
+                                sessionModel.adbOptions.virtualDisplayDPIPreset = newMode.rawValue
+                                if let fixed = newMode.fixedDPI {
+                                    sessionModel.adbOptions.displayDPI = String(fixed)
+                                }
+                            }
+
+                            if virtualDisplayDPIMode == .custom {
+                                HStack {
+                                    Text("Custom DPI")
+                                    Spacer()
+                                    TextField("220", text: $sessionModel.adbOptions.displayDPI)
+                                        .keyboardType(.numberPad)
+                                        .multilineTextAlignment(.trailing)
+                                        .frame(maxWidth: 120)
+                                }
+                            }
+
+                            Toggle("Keep App State on Resize / Disconnect", isOn: $sessionModel.adbOptions.virtualDisplayKeepContent)
+
+                            Toggle("Show Soft Keyboard Inside Virtual Display", isOn: $sessionModel.adbOptions.virtualDisplayLocalIME)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Startup App (Optional)")
+                                    Spacer()
+                                    if canProbeIdentity {
+                                        Button("Browse Apps") {
+                                            showingStartAppPicker = true
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .buttonStyle(.plain)
+                                        .foregroundColor(.accentColor)
+                                    }
+                                }
+                                TextField("e.g. com.android.chrome or +com.tencent.mm", text: $sessionModel.adbOptions.virtualDisplayStartApp)
+                                    .textInputAutocapitalization(.never)
+                                    .disableAutocorrection(true)
+                                    .font(.callout.monospaced())
+                            }
                         }
                     }
                 }
@@ -649,6 +711,8 @@ struct SessionCreateView: View {
                 enableVNCaudio = sessionModel.vncOptions.enableAudio
                 enableADBaudio = sessionModel.adbOptions.enableAudio
                 startNewDisplay = sessionModel.adbOptions.startNewDisplay
+                virtualDisplayAutoFit = sessionModel.adbOptions.virtualDisplayAutoFitWindow
+                virtualDisplayDPIMode = VirtualDisplayDPIMode(rawValue: sessionModel.adbOptions.virtualDisplayDPIPreset) ?? .autoTablet
                 recognizedIdentity = sessionModel.effectiveIdentity
             }
             .onChange(of: hostInput) { newValue in
@@ -685,6 +749,25 @@ struct SessionCreateView: View {
                 }
                 .navigationViewStyle(StackNavigationViewStyle())
             }
+        }
+        .sheet(isPresented: $showingStartAppPicker) {
+            let cleanHost = hostInput
+                .replacingOccurrences(of: "adb://", with: "")
+                .replacingOccurrences(of: "vnc://", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanPort = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            RemoteAppLauncherSheet(
+                deviceSerial: "\(cleanHost):\(cleanPort)",
+                isSelectionOnlyMode: true,
+                targetWindow: nil,
+                onSelectPackage: { selectedApp in
+                    sessionModel.adbOptions.virtualDisplayStartApp = "+\(selectedApp.packageName)"
+                },
+                onDismiss: {
+                    showingStartAppPicker = false
+                }
+            )
+            .adaptiveIPadSheetSizing()
         }
         .sheet(isPresented: $showingQRPairing) {
             ADBQRPairingView(
@@ -762,18 +845,17 @@ struct SessionCreateView: View {
     }
     
     private func setLocalScreenSize() {
-        // Set display dimensions based on current device screen
-        let screen = UIScreen.main
-        let bounds = screen.bounds
-        let scale = screen.scale
-        
-        // Calculate pixel dimensions (points * scale = pixels)
-        let pixelWidth = bounds.width * scale
-        let pixelHeight = bounds.height * scale
-        
-        // Set the display dimensions to match local screen
-        sessionModel.adbOptions.displayWidth = String(Int(pixelWidth))
-        sessionModel.adbOptions.displayHeight = String(Int(pixelHeight))
+        // Compute aligned dimensions from the active window scene bounds (never UIScreen.main.bounds)
+        let (winSize, scale) = MultiWindowSceneCoordinator.shared.windowBounds(for: nil)
+        let spec = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: winSize,
+            scale: scale,
+            dpiMode: virtualDisplayDPIMode,
+            customDPI: Int(sessionModel.adbOptions.displayDPI)
+        )
+        sessionModel.adbOptions.displayWidth = String(spec.width)
+        sessionModel.adbOptions.displayHeight = String(spec.height)
+        sessionModel.adbOptions.displayDPI = String(spec.dpi)
     }
     
     private func setDefaultDisplayDimensions() {
@@ -826,19 +908,22 @@ struct SessionCreateView: View {
         if effectiveDeviceType == .adb {
             // Validate new display settings if enabled
             if sessionModel.adbOptions.startNewDisplay {
-                if sessionModel.adbOptions.displayWidth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                   !isValidPositiveInteger(sessionModel.adbOptions.displayWidth) {
-                    validationErrorMessage = NSLocalizedString("Please enter a valid display width.", comment: "Validation: invalid width")
-                    return false
+                if !sessionModel.adbOptions.virtualDisplayAutoFitWindow {
+                    if sessionModel.adbOptions.displayWidth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                       !isValidPositiveInteger(sessionModel.adbOptions.displayWidth) {
+                        validationErrorMessage = NSLocalizedString("Please enter a valid display width.", comment: "Validation: invalid width")
+                        return false
+                    }
+                    
+                    if sessionModel.adbOptions.displayHeight.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                       !isValidPositiveInteger(sessionModel.adbOptions.displayHeight) {
+                        validationErrorMessage = NSLocalizedString("Please enter a valid display height.", comment: "Validation: invalid height")
+                        return false
+                    }
                 }
                 
-                if sessionModel.adbOptions.displayHeight.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                   !isValidPositiveInteger(sessionModel.adbOptions.displayHeight) {
-                    validationErrorMessage = NSLocalizedString("Please enter a valid display height.", comment: "Validation: invalid height")
-                    return false
-                }
-                
-                if !sessionModel.adbOptions.displayDPI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                if virtualDisplayDPIMode == .custom &&
+                   !sessionModel.adbOptions.displayDPI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                    !isValidPositiveInteger(sessionModel.adbOptions.displayDPI) {
                     validationErrorMessage = NSLocalizedString("Please enter a valid display DPI.", comment: "Validation: invalid DPI")
                     return false

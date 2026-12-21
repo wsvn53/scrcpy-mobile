@@ -1,0 +1,650 @@
+//
+//  RemoteAppLauncher.swift
+//  Scrcpy Remote
+//
+//  Remote Android app picker & launcher for Virtual Desktop (DeX / --new-display)
+//  and standard ADB mirroring sessions:
+//  - Queries launchable Android apps via ADBClient (`cmd package query-activities` + `pm list packages`).
+//  - Launches selected apps directly inside the active virtual display via scrcpy v4.0's
+//    native `SC_CONTROL_MSG_TYPE_START_APP` (so the Android main screen never displays them).
+//  - Provides live Virtual Desktop controls (auto-fit window toggle, quick rotate, recents).
+//
+
+import Foundation
+import SwiftUI
+import UIKit
+
+// MARK: - App Model & Parser (Pure & Testable)
+
+public struct RemoteAndroidApp: Identifiable, Codable, Equatable, Hashable {
+    public var id: String { packageName }
+    public let packageName: String
+    public let displayName: String
+    public let isSystemApp: Bool
+
+    public init(packageName: String, displayName: String, isSystemApp: Bool) {
+        self.packageName = packageName
+        self.displayName = displayName
+        self.isSystemApp = isSystemApp
+    }
+}
+
+public enum RemoteAppListParser {
+    /// Friendly built-in labels for popular Android apps (Chinese & international)
+    /// so users immediately recognize apps without waiting for slow APK label extraction.
+    private static let knownAppNames: [String: String] = [
+        "com.tencent.mm": "WeChat · 微信",
+        "com.tencent.mobileqq": "QQ",
+        "tv.danmaku.bili": "Bilibili · 哔哩哔哩",
+        "com.bilibili.app.in": "Bilibili",
+        "com.ss.android.ugc.aweme": "Douyin · 抖音",
+        "com.xingin.xhs": "Xiaohongshu · 小红书",
+        "com.zhihu.android": "Zhihu · 知乎",
+        "com.taobao.taobao": "Taobao · 淘宝",
+        "com.jingdong.app.mall": "JD · 京东",
+        "com.eg.android.AlipayGphone": "Alipay · 支付宝",
+        "com.netease.cloudmusic": "NetEase Music · 网易云音乐",
+        "com.tencent.qqmusic": "QQ Music · QQ音乐",
+        "com.sina.weibo": "Weibo · 微博",
+        "com.autonavi.minimap": "Amap · 高德地图",
+        "com.baidu.BaiduMap": "Baidu Map · 百度地图",
+        "com.sankuai.meituan": "Meituan · 美团",
+        "com.xunmeng.pinduoduo": "Pinduoduo · 拼多多",
+        "com.tencent.wework": "WeCom · 企业微信",
+        "com.alibaba.android.rimet": "DingTalk · 钉钉",
+        "com.ss.android.lark": "Feishu · 飞书",
+        "com.android.chrome": "Chrome",
+        "org.mozilla.firefox": "Firefox",
+        "com.microsoft.emmx": "Edge",
+        "com.google.android.youtube": "YouTube",
+        "org.telegram.messenger": "Telegram",
+        "com.whatsapp": "WhatsApp",
+        "com.twitter.android": "X (Twitter)",
+        "com.instagram.android": "Instagram",
+        "com.spotify.music": "Spotify",
+        "com.netflix.mediaclient": "Netflix",
+        "com.google.android.apps.docs": "Google Drive",
+        "com.google.android.gm": "Gmail",
+        "com.google.android.apps.maps": "Google Maps",
+        "com.android.settings": "Settings · 设置",
+        "com.android.vending": "Google Play",
+        "com.coolapk.market": "CoolApk · 酷安",
+        "com.termux": "Termux",
+        "com.tencent.docs": "Tencent Docs · 腾讯文档",
+        "cn.wps.moffice_eng": "WPS Office",
+        "com.microsoft.office.officehubrow": "Microsoft 365",
+        "com.quark.browser": "Quark · 夸克",
+        "com.UCMobile": "UC Browser",
+        "com.baidu.searchbox": "Baidu · 百度",
+        "com.douban.frodo": "Douban · 豆瓣",
+        "com.dragon.read": "Fanqie Novel · 番茄小说",
+        "com.qidian.QDReader": "Qidian · 起点读书",
+        "com.tencent.qqlive": "Tencent Video · 腾讯视频",
+        "com.qiyi.video": "iQIYI · 爱奇艺",
+        "com.youku.phone": "Youku · 优酷",
+        "com.mihoyo.yuanshen": "Genshin Impact · 原神",
+        "com.tencent.tmgp.sgame": "Honor of Kings · 王者荣耀",
+        "com.tencent.tmgp.pubgmhd": "Peacekeeper Elite · 和平精英",
+    ]
+
+    /// Parses package names from `cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER`
+    /// and merges third-party (`pm list packages -3`) membership to produce a sorted, deduplicated app list.
+    public static func parse(
+        launcherActivitiesOutput: String,
+        thirdPartyPackagesOutput: String
+    ) -> [RemoteAndroidApp] {
+        let thirdPartySet = parsePackageList(thirdPartyPackagesOutput)
+        var discoveredPackages = Set<String>()
+
+        for rawLine in launcherActivitiesOutput.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            // Typical brief format: "  com.tencent.mm/.ui.LauncherUI"
+            if let slashIdx = line.firstIndex(of: "/") {
+                let pkg = String(line[..<slashIdx]).trimmingCharacters(in: .whitespaces)
+                if isValidAndroidPackageName(pkg) {
+                    discoveredPackages.insert(pkg)
+                }
+            } else if line.hasPrefix("package:") {
+                let pkg = String(line.dropFirst("package:".count)).trimmingCharacters(in: .whitespaces)
+                if isValidAndroidPackageName(pkg) {
+                    discoveredPackages.insert(pkg)
+                }
+            }
+        }
+
+        // Fallback if query-activities returned nothing (e.g. older Android ROMs)
+        if discoveredPackages.isEmpty {
+            discoveredPackages = thirdPartySet
+        } else {
+            // Ensure all third-party packages are at least considered if launcher query succeeded partially
+            // (keep only launcher-capable ones when query-activities returned rich results)
+        }
+
+        return discoveredPackages.map { pkg in
+            let isSystem = !thirdPartySet.isEmpty ? !thirdPartySet.contains(pkg) : isLikelySystemPackage(pkg)
+            return RemoteAndroidApp(
+                packageName: pkg,
+                displayName: friendlyDisplayName(for: pkg),
+                isSystemApp: isSystem
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.isSystemApp != rhs.isSystemApp {
+                return !lhs.isSystemApp
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    public static func parsePackageList(_ output: String) -> Set<String> {
+        var result = Set<String>()
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let pkg = line.hasPrefix("package:")
+                ? String(line.dropFirst("package:".count)).trimmingCharacters(in: .whitespaces)
+                : line
+            if isValidAndroidPackageName(pkg) {
+                result.insert(pkg)
+            }
+        }
+        return result
+    }
+
+    public static func isValidAndroidPackageName(_ candidate: String) -> Bool {
+        guard candidate.contains("."), !candidate.contains(" "), candidate.count >= 3 else {
+            return false
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._"))
+        return candidate.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    public static func friendlyDisplayName(for packageName: String) -> String {
+        if let mapped = knownAppNames[packageName] {
+            return mapped
+        }
+        let ignoredTokens: Set<String> = [
+            "com", "org", "net", "cn", "io", "tv", "me", "co", "app", "android", "mobile", "client", "main", "release"
+        ]
+        let segments = packageName.split(separator: ".").map(String.init)
+        let meaningful = segments.reversed().first { !ignoredTokens.contains($0.lowercased()) }
+            ?? segments.last
+            ?? packageName
+        let spaced = meaningful
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+        return spaced.prefix(1).uppercased() + spaced.dropFirst()
+    }
+
+    public static func filter(
+        apps: [RemoteAndroidApp],
+        query: String,
+        includeSystemApps: Bool,
+        recentPackageNames: [String]
+    ) -> [RemoteAndroidApp] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let recentRank: [String: Int] = Dictionary(
+            uniqueKeysWithValues: recentPackageNames.enumerated().map { ($0.element, $0.offset) }
+        )
+
+        return apps.filter { app in
+            if !includeSystemApps && app.isSystemApp {
+                return false
+            }
+            guard !trimmed.isEmpty else { return true }
+            return app.displayName.lowercased().contains(trimmed)
+                || app.packageName.lowercased().contains(trimmed)
+        }
+        .sorted { lhs, rhs in
+            let lr = recentRank[lhs.packageName]
+            let rr = recentRank[rhs.packageName]
+            switch (lr, rr) {
+            case let (a?, b?): return a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil):
+                if lhs.isSystemApp != rhs.isSystemApp {
+                    return !lhs.isSystemApp
+                }
+                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+            }
+        }
+    }
+
+    private static func isLikelySystemPackage(_ pkg: String) -> Bool {
+        pkg.hasPrefix("com.android.") || pkg.hasPrefix("android.") || pkg.hasPrefix("com.google.android.")
+    }
+}
+
+// MARK: - Live Service (ADB Query & Native Scrcpy App Launch)
+
+public final class RemoteAppLaunchService: ObservableObject {
+    public static let shared = RemoteAppLaunchService()
+
+    @Published public private(set) var apps: [RemoteAndroidApp] = []
+    @Published public private(set) var isLoading: Bool = false
+    @Published public private(set) var lastError: String?
+    @Published public private(set) var recentPackages: [String] = []
+
+    private let recentDefaultsKey = "remote_app_launcher.recent_packages"
+    private let maxRecentCount = 12
+    private var lastLoadedSerial: String?
+
+    private init() {
+        recentPackages = UserDefaults.standard.stringArray(forKey: recentDefaultsKey) ?? []
+    }
+
+    public func loadInstalledApps(forSerial serial: String, forceRefresh: Bool = false) {
+        let trimmedSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSerial.isEmpty else {
+            lastError = NSLocalizedString("No connected ADB device", comment: "Remote app list error")
+            return
+        }
+        if !forceRefresh && lastLoadedSerial == trimmedSerial && !apps.isEmpty {
+            return
+        }
+
+        isLoading = true
+        lastError = nil
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let adb = ADBClient.shared()
+            var rcLauncher: Int32 = -1
+            let launcherOut = adb.executeADBCommand(
+                ["-s", trimmedSerial, "shell", "cmd", "package", "query-activities", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"],
+                returnCode: &rcLauncher
+            )
+
+            var rcThirdParty: Int32 = -1
+            let thirdPartyOut = adb.executeADBCommand(
+                ["-s", trimmedSerial, "shell", "pm", "list", "packages", "-3"],
+                returnCode: &rcThirdParty
+            )
+
+            let parsed = RemoteAppListParser.parse(
+                launcherActivitiesOutput: launcherOut,
+                thirdPartyPackagesOutput: thirdPartyOut
+            )
+
+            DispatchQueue.main.async {
+                self.isLoading = false
+                if parsed.isEmpty {
+                    self.lastError = NSLocalizedString("Unable to retrieve installed apps from the device.", comment: "Remote app list empty error")
+                } else {
+                    self.apps = parsed
+                    self.lastLoadedSerial = trimmedSerial
+                    self.lastError = nil
+                }
+            }
+        }
+    }
+
+    public func recordRecent(packageName: String) {
+        var updated = recentPackages.filter { $0 != packageName }
+        updated.insert(packageName, at: 0)
+        if updated.count > maxRecentCount {
+            updated = Array(updated.prefix(maxRecentCount))
+        }
+        recentPackages = updated
+        UserDefaults.standard.set(updated, forKey: recentDefaultsKey)
+    }
+
+    /// Launches an Android app directly on the active display (main or virtual display)
+    /// using scrcpy v4.0's native `SC_CONTROL_MSG_TYPE_START_APP`.
+    /// When `forceStopBeforeStart` is true, prefixes '+' so apps already open on the phone's
+    /// main screen cleanly reopen inside the virtual desktop without showing on the main screen.
+    public func launchApp(
+        _ app: RemoteAndroidApp,
+        forceStopBeforeStart: Bool,
+        serial: String?,
+        inWindow window: UIWindow?,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        recordRecent(packageName: app.packageName)
+        let startArg = forceStopBeforeStart ? "+\(app.packageName)" : app.packageName
+
+        if ScrcpyCoreIsHardwareKeyInjectionReady() && ScrcpyCoreStartApp(startArg) {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            let toast = String(
+                format: NSLocalizedString("Opening %@...", comment: "Remote app launch toast"),
+                app.displayName
+            )
+            RemoteScreenshotController.showToast(
+                message: toast,
+                systemImage: "app.badge.checkmark.fill",
+                tint: .systemGreen,
+                in: window
+            )
+            completion?(true)
+            return
+        }
+
+        // Fallback via ADB shell monkey if control channel is momentarily unavailable
+        guard let serial = serial, !serial.isEmpty else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            completion?(false)
+            return
+        }
+
+        ADBClient.shared().executeADBCommandAsync(
+            ["-s", serial, "shell", "monkey", "-p", app.packageName, "-c", "android.intent.category.LAUNCHER", "1"]
+        ) { _, returnCode in
+            DispatchQueue.main.async {
+                let ok = (returnCode == 0)
+                if ok {
+                    let toast = String(
+                        format: NSLocalizedString("Opening %@...", comment: "Remote app launch toast"),
+                        app.displayName
+                    )
+                    RemoteScreenshotController.showToast(
+                        message: toast,
+                        systemImage: "app.badge.checkmark.fill",
+                        tint: .systemGreen,
+                        in: window
+                    )
+                }
+                completion?(ok)
+            }
+        }
+    }
+}
+
+// MARK: - SwiftUI Remote App Launcher Sheet
+
+struct RemoteAppLauncherSheet: View {
+    let deviceSerial: String
+    let isSelectionOnlyMode: Bool
+    let targetWindow: UIWindow?
+    let onSelectPackage: ((RemoteAndroidApp) -> Void)?
+    let onDismiss: () -> Void
+
+    @ObservedObject private var service = RemoteAppLaunchService.shared
+    @ObservedObject private var vdAdapter = VirtualDisplayWindowAdapter.shared
+
+    @State private var searchText: String = ""
+    @State private var showSystemApps: Bool = false
+    @State private var forceMoveToVirtualDisplay: Bool = true
+
+    private var filteredApps: [RemoteAndroidApp] {
+        RemoteAppListParser.filter(
+            apps: service.apps,
+            query: searchText,
+            includeSystemApps: showSystemApps,
+            recentPackageNames: service.recentPackages
+        )
+    }
+
+    private var recentApps: [RemoteAndroidApp] {
+        let lookup = Dictionary(uniqueKeysWithValues: service.apps.map { ($0.packageName, $0) })
+        return service.recentPackages.compactMap { lookup[$0] }
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if !isSelectionOnlyMode && vdAdapter.isVirtualDisplaySession {
+                    virtualDesktopControlSection
+                }
+
+                if !isSelectionOnlyMode && !recentApps.isEmpty && searchText.isEmpty {
+                    Section(header: Text("Recently Opened")) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(recentApps.prefix(8)) { app in
+                                    Button {
+                                        handleAppTap(app)
+                                    } label: {
+                                        VStack(spacing: 6) {
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .fill(Color.accentColor.opacity(0.15))
+                                                    .frame(width: 44, height: 44)
+                                                Text(String(app.displayName.prefix(1)).uppercased())
+                                                    .font(.headline.weight(.bold))
+                                                    .foregroundColor(.accentColor)
+                                            }
+                                            Text(app.displayName)
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+                                                .frame(width: 68)
+                                        }
+                                        .padding(.vertical, 4)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                if !isSelectionOnlyMode && vdAdapter.isVirtualDisplaySession {
+                    Section {
+                        Toggle(isOn: $forceMoveToVirtualDisplay) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Reopen in Virtual Display")
+                                    .font(.subheadline.weight(.medium))
+                                Text("Restart apps already open on the phone's main screen so they move into this virtual desktop.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Toggle("Show System Apps", isOn: $showSystemApps)
+                }
+
+                Section(header: Text(String(format: NSLocalizedString("Android Apps (%d)", comment: "App count header"), filteredApps.count))) {
+                    if service.isLoading && service.apps.isEmpty {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text("Loading installed apps...")
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    } else if let error = service.lastError, service.apps.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(error)
+                                .font(.subheadline)
+                                .foregroundColor(.orange)
+                            Button("Retry") {
+                                service.loadInstalledApps(forSerial: deviceSerial, forceRefresh: true)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    } else if filteredApps.isEmpty {
+                        Text("No matching apps found")
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(filteredApps) { app in
+                            Button {
+                                handleAppTap(app)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill((app.isSystemApp ? Color.secondary : Color.accentColor).opacity(0.14))
+                                            .frame(width: 36, height: 36)
+                                        Image(systemName: app.isSystemApp ? "gearshape.fill" : "app.fill")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundColor(app.isSystemApp ? .secondary : .accentColor)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(app.displayName)
+                                            .font(.body.weight(.medium))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Text(app.packageName)
+                                            .font(.caption.monospaced())
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    Image(systemName: isSelectionOnlyMode ? "checkmark.circle" : "arrow.up.forward.app")
+                                        .font(.subheadline)
+                                        .foregroundColor(.accentColor)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: Text("Search app name or package"))
+            .navigationTitle(isSelectionOnlyMode ? Text("Choose Startup App") : Text("Remote Apps"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        service.loadInstalledApps(forSerial: deviceSerial, forceRefresh: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(service.isLoading)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") {
+                        onDismiss()
+                    }
+                    .font(.headline)
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear {
+            service.loadInstalledApps(forSerial: deviceSerial, forceRefresh: false)
+        }
+    }
+
+    private var virtualDesktopControlSection: some View {
+        Section(header: Text("Virtual Desktop Controls")) {
+            HStack {
+                Label("Current Resolution", systemImage: "display")
+                Spacer()
+                let w = Int(vdAdapter.activeDisplayPixelSize.width)
+                let h = Int(vdAdapter.activeDisplayPixelSize.height)
+                Text(w > 0 && h > 0 ? "\(w) × \(h) · \(vdAdapter.activeDPI) DPI" : NSLocalizedString("Active", comment: "Active status"))
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+            }
+
+            Toggle(isOn: Binding(
+                get: { vdAdapter.isAutoAdaptEnabled },
+                set: { vdAdapter.setAutoAdaptEnabled($0, immediateWindow: targetWindow) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Adapt to Window Size")
+                    Text("Automatically resize the virtual display when resizing Split View or Stage Manager windows.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    ScreenRotationController.shared.rotateRemoteScreen(forDeviceType: .ADB, inWindow: targetWindow)
+                } label: {
+                    Label("Rotate Display", systemImage: "rotate.right")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    onDismiss()
+                    ScrcpySendKeycodeEvent(SDL_SCANCODE_S, SDLK_S, SDL_Keymod(SDL_KMOD_LCTRL))
+                } label: {
+                    Label("App Switcher", systemImage: "square.on.square")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func handleAppTap(_ app: RemoteAndroidApp) {
+        if isSelectionOnlyMode {
+            onSelectPackage?(app)
+            onDismiss()
+            return
+        }
+        onDismiss()
+        RemoteAppLaunchService.shared.launchApp(
+            app,
+            forceStopBeforeStart: vdAdapter.isVirtualDisplaySession && forceMoveToVirtualDisplay,
+            serial: deviceSerial,
+            inWindow: targetWindow
+        )
+    }
+}
+
+// MARK: - Objective-C Presenter Bridge (for ScrcpyMenuView)
+
+@objc public final class RemoteAppLauncherPresenter: NSObject {
+    @objc public static let shared = RemoteAppLauncherPresenter()
+
+    private override init() {
+        super.init()
+    }
+
+    @objc public func presentRemoteAppLauncher(
+        forDeviceType deviceType: ScrcpyDeviceType,
+        inWindow window: UIWindow?
+    ) {
+        guard deviceType == .ADB else {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            RemoteScreenshotController.showToast(
+                message: NSLocalizedString("Remote App Launcher is only supported for ADB devices", comment: "App launcher VNC warning"),
+                systemImage: "info.circle.fill",
+                tint: .systemOrange,
+                in: window
+            )
+            return
+        }
+
+        let manager = SessionConnectionManager.shared
+        let host = manager.actualHost ?? manager.currentSession?.hostReal ?? ""
+        let port = manager.actualPort ?? manager.currentSession?.port ?? ""
+        let serial = (!host.isEmpty && !port.isEmpty) ? "\(host):\(port)" : ""
+
+        guard !serial.isEmpty else {
+            RemoteScreenshotController.showToast(
+                message: NSLocalizedString("No connected ADB device", comment: "No ADB device toast"),
+                systemImage: "exclamationmark.triangle.fill",
+                tint: .systemOrange,
+                in: window
+            )
+            return
+        }
+
+        let targetWindow = window ?? ScrcpyResolveSDLUIWindow() ?? WindowUtil.getFrontmostWindow()
+        guard let rootVC = targetWindow?.rootViewController else { return }
+        var topVC = rootVC
+        while let presented = topVC.presentedViewController, !presented.isBeingDismissed {
+            topVC = presented
+        }
+
+        var hostingRef: UIHostingController<RemoteAppLauncherSheet>?
+        let sheet = RemoteAppLauncherSheet(
+            deviceSerial: serial,
+            isSelectionOnlyMode: false,
+            targetWindow: targetWindow,
+            onSelectPackage: nil,
+            onDismiss: {
+                hostingRef?.dismiss(animated: true)
+            }
+        )
+        let hosting = UIHostingController(rootView: sheet)
+        hostingRef = hosting
+        hosting.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .pageSheet
+        topVC.present(hosting, animated: true)
+    }
+}

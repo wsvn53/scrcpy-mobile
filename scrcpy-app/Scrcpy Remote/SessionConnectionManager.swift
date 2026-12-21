@@ -501,20 +501,59 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     /// 是否已经执行过 pendingAction（防止重复执行）
     private var hasExecutedPendingAction: Bool = false
     
+    /// 当前关联的 UIWindowScene 标识（用于 iPadOS 多窗口隔离与绑定）
+    var activeSceneID: String?
+
     /// 连接到指定会话
     /// - Parameters:
     ///   - session: 要连接的会话模型
+    ///   - sceneID: 发起连接的 UIWindowScene 持久标识（iPadOS 多窗口）
+    ///   - virtualDesktopOverride: 若为 true，本次临时以虚拟桌面（DeX / 独立副屏）模式启动，不改动保存的会话配置
     ///   - statusCallback: 连接状态回调
     ///   - errorCallback: 错误回调
     func connectToSession(
         _ session: ScrcpySessionModel,
+        sceneID: String? = nil,
+        virtualDesktopOverride: Bool = false,
         statusCallback: @escaping ConnectionStatusCallback,
         errorCallback: @escaping ConnectionErrorCallback
     ) {
-        print("🚀 [SessionConnectionManager] Starting connection to session: \(session.sessionName)")
-        
+        let effectiveSession: ScrcpySessionModel
+        if virtualDesktopOverride && session.deviceType == .adb {
+            let cloned = ScrcpySessionModel(host: session.host, port: session.port, sessionName: session.sessionName)
+            cloned.id = session.id
+            cloned.deviceId = session.deviceId
+            cloned.useTailscale = session.useTailscale
+            cloned.deviceIdentity = session.deviceIdentity
+            cloned.lastConnectedAt = session.lastConnectedAt
+            cloned.hasCustomSessionName = session.hasCustomSessionName
+            cloned.discoverySource = session.discoverySource
+            cloned.discoveryServiceName = session.discoveryServiceName
+            cloned.vncOptions = session.vncOptions
+            cloned.adbOptions = session.adbOptions
+            cloned.adbOptions.startNewDisplay = true
+            cloned.adbOptions.virtualDisplayAutoFitWindow = true
+            cloned.adbOptions.virtualDisplayKeepContent = true
+            cloned.adbOptions.virtualDisplayLocalIME = true
+            effectiveSession = cloned
+        } else {
+            effectiveSession = session
+        }
+
+        print("🚀 [SessionConnectionManager] Starting connection to session: \(effectiveSession.displayTitle) (virtualDesktop=\(effectiveSession.adbOptions.startNewDisplay))")
+
+        if let sceneID = sceneID {
+            activeSceneID = sceneID
+            Task { @MainActor in
+                MultiWindowSceneCoordinator.shared.markStreamingStarted(
+                    inSceneID: sceneID,
+                    sessionTitle: effectiveSession.displayTitle
+                )
+            }
+        }
+
         // 保存将要连接的会话信息
-        connectingSession = session
+        connectingSession = effectiveSession
         
         // 保存回调闭包
         currentConnectionCallback = statusCallback
@@ -527,11 +566,11 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             
             // 等待断开完成后再开始新连接
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.performConnection(to: session, statusCallback: statusCallback, errorCallback: errorCallback)
+                self.performConnection(to: effectiveSession, sceneID: sceneID, statusCallback: statusCallback, errorCallback: errorCallback)
             }
         } else {
             // 直接开始连接
-            performConnection(to: session, statusCallback: statusCallback, errorCallback: errorCallback)
+            performConnection(to: effectiveSession, sceneID: sceneID, statusCallback: statusCallback, errorCallback: errorCallback)
         }
     }
     
@@ -638,6 +677,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     ///   - errorCallback: 错误回调
     private func performConnection(
         to session: ScrcpySessionModel,
+        sceneID: String? = nil,
         statusCallback: @escaping ConnectionStatusCallback,
         errorCallback: @escaping ConnectionErrorCallback
     ) {
@@ -689,10 +729,66 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 
                 await MainActor.run {
                     self.setCurrentSession(session, connectionInfo: finalConnectionInfo)
-                    
+                    let resolvedSceneID = sceneID ?? self.activeSceneID
+                    MultiWindowSceneCoordinator.shared.preparePreferredScene(for: resolvedSceneID)
+
                     var sessionDict = session.toDict()
                     sessionDict["hostReal"] = finalConnectionInfo.host
                     sessionDict["port"] = finalConnectionInfo.port
+
+                    // Configure Virtual Desktop (DeX / --new-display) resolution & live window resize adapter
+                    if session.deviceType == .adb && session.adbOptions.startNewDisplay {
+                        let dpiMode = VirtualDisplayDPIMode(rawValue: session.adbOptions.virtualDisplayDPIPreset) ?? .autoTablet
+                        let customDPI = Int(session.adbOptions.displayDPI.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let (winPoints, winScale) = MultiWindowSceneCoordinator.shared.windowBounds(for: resolvedSceneID)
+                        let computedSpec = VirtualDisplayResolutionCalculator.calculateSpec(
+                            forWindowSize: winPoints,
+                            scale: winScale,
+                            dpiMode: dpiMode,
+                            customDPI: customDPI
+                        )
+
+                        var adbDict = (sessionDict["adbOptions"] as? [String: Any]) ?? [:]
+                        let userW = Int(session.adbOptions.displayWidth.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                        let userH = Int(session.adbOptions.displayHeight.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+
+                        let finalSpec: VirtualDisplaySpec
+                        if session.adbOptions.virtualDisplayAutoFitWindow || userW <= 0 || userH <= 0 {
+                            finalSpec = computedSpec
+                        } else {
+                            let alignedW = VirtualDisplayResolutionCalculator.align(CGFloat(userW))
+                            let alignedH = VirtualDisplayResolutionCalculator.align(CGFloat(userH))
+                            let resolvedDPI = VirtualDisplayResolutionCalculator.resolveDPI(
+                                mode: dpiMode,
+                                customDPI: customDPI,
+                                pixelWidth: alignedW,
+                                pixelHeight: alignedH,
+                                isPad: UIDevice.current.userInterfaceIdiom == .pad
+                            )
+                            finalSpec = VirtualDisplaySpec(width: alignedW, height: alignedH, dpi: resolvedDPI)
+                        }
+
+                        adbDict["displayWidth"] = String(finalSpec.width)
+                        adbDict["displayHeight"] = String(finalSpec.height)
+                        adbDict["displayDPI"] = String(finalSpec.dpi)
+                        sessionDict["adbOptions"] = adbDict
+
+                        let hasCropFlag = session.adbOptions.customFlags.keys.contains { $0 == "crop" || $0 == "--crop" }
+                        let flexDisabled = (session.adbOptions.customFlags["flex-display"] == "false" ||
+                                            session.adbOptions.customFlags["--flex-display"] == "false")
+
+                        VirtualDisplayWindowAdapter.shared.configureForSession(
+                            isVirtualDisplay: true,
+                            flexEnabled: !hasCropFlag && !flexDisabled,
+                            autoAdaptWindow: session.adbOptions.virtualDisplayAutoFitWindow,
+                            initialSpec: finalSpec,
+                            dpiMode: dpiMode,
+                            customDPI: customDPI
+                        )
+                        print("🖥️ [SessionConnectionManager] Virtual Desktop spec: \(finalSpec.scrcpyFlagValue) (autoFit=\(session.adbOptions.virtualDisplayAutoFitWindow))")
+                    } else {
+                        VirtualDisplayWindowAdapter.shared.resetSession()
+                    }
                     
                     if finalConnectionInfo.isUsingTailscale {
                         // Carry the real remote target through so a failed local
@@ -857,6 +953,14 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
 
         // Stop remote camera streaming, SCMC control link, and dismiss PiP overlay cleanly when session disconnects.
         RemoteCameraOverlayController.shared.handleScrcpySessionDisconnected()
+
+        // Reset Virtual Desktop adapter, cached display layer, and multi-window scene lock
+        VirtualDisplayWindowAdapter.shared.resetSession()
+        ScrcpyResetDisplayLayer()
+        activeSceneID = nil
+        Task { @MainActor in
+            MultiWindowSceneCoordinator.shared.markStreamingStopped()
+        }
 
         // Stop the silent-audio keep-alive engine if it was running —
         // there is nothing left to keep alive once the session is gone.

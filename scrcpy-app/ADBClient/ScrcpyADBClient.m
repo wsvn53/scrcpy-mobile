@@ -18,6 +18,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import "ScrcpyCommon.h"
 #import "ScrcpyRuntime.h"
+#import "ScrcpyCoreBridge.h"
 
 // C function implementation
 // SDL3: SDL_KeyboardEvent.keysym was flattened into the event (key /
@@ -233,6 +234,10 @@ void ScrcpyTryResetVideo(void) {
 }
 
 - (UIWindowScene *)currentScene {
+    UIWindowScene *preferred = ScrcpyGetPreferredWindowScene();
+    if (preferred != nil && preferred.activationState != UISceneActivationStateUnattached) {
+        return preferred;
+    }
     return GetCurrentWindowScene();
 }
 
@@ -389,7 +394,7 @@ void ScrcpyTryResetVideo(void) {
         @"noCleanup": @"--no-cleanup",
         @"forceAdbForward": @"--force-adb-forward",
         @"displayId": @"--display-id",
-        // v4.0 new flags
+        // v4.0 new flags & virtual desktop options
         @"keepActive": @"--keep-active",
         @"backgroundColor": @"--background-color",
         @"flexDisplay": @"--flex-display",
@@ -398,6 +403,9 @@ void ScrcpyTryResetVideo(void) {
         @"minSizeAlignment": @"--min-size-alignment",
         @"cameraTorch": @"--camera-torch",
         @"cameraZoom": @"--camera-zoom",
+        @"displayImePolicy": @"--display-ime-policy",
+        @"startApp": @"--start-app",
+        @"noVdDestroyContent": @"--no-vd-destroy-content",
     };
     return supportedOptions[key] ?: nil;
 }
@@ -432,27 +440,25 @@ void ScrcpyTryResetVideo(void) {
         adbOptions = @{};
     }
 
-    // Check if new display is enabled and add --new-display argument
-    if (adbOptions[@"startNewDisplay"] && [adbOptions[@"startNewDisplay"] boolValue]) {
+    BOOL isNewDisplayEnabled = (adbOptions[@"startNewDisplay"] && [adbOptions[@"startNewDisplay"] boolValue]);
+
+    // Check if new display (Virtual Desktop / DeX mode) is enabled and add --new-display argument
+    if (isNewDisplayEnabled) {
         // Build new display string based on user configuration
-        NSString *displayWidth = adbOptions[@"displayWidth"];
-        NSString *displayHeight = adbOptions[@"displayHeight"];
-        NSString *displayDPI = adbOptions[@"displayDPI"];
+        NSString *displayWidth = [adbOptions[@"displayWidth"] isKindOfClass:[NSString class]] ? adbOptions[@"displayWidth"] : @"";
+        NSString *displayHeight = [adbOptions[@"displayHeight"] isKindOfClass:[NSString class]] ? adbOptions[@"displayHeight"] : @"";
+        NSString *displayDPI = [adbOptions[@"displayDPI"] isKindOfClass:[NSString class]] ? adbOptions[@"displayDPI"] : @"";
 
         NSMutableString *newDisplayValue = [NSMutableString string];
 
         // Add width and height if provided
-        if (displayWidth && displayWidth.length > 0 && displayHeight && displayHeight.length > 0) {
+        if (displayWidth.length > 0 && displayHeight.length > 0) {
             [newDisplayValue appendFormat:@"%@x%@", displayWidth, displayHeight];
         }
 
         // Add DPI if provided
-        if (displayDPI && displayDPI.length > 0) {
-            if (newDisplayValue.length > 0) {
-                [newDisplayValue appendFormat:@"/%@", displayDPI];
-            } else {
-                [newDisplayValue appendFormat:@"/%@", displayDPI];
-            }
+        if (displayDPI.length > 0) {
+            [newDisplayValue appendFormat:@"/%@", displayDPI];
         }
 
         // Use the new display value or default if empty
@@ -460,6 +466,41 @@ void ScrcpyTryResetVideo(void) {
             [args setObject:newDisplayValue forKey:@"--new-display"];
         } else {
             [args setObject:@(YES) forKey:@"--new-display"];
+        }
+
+        // Keep virtual display app content alive across resizes/disconnects unless explicitly disabled
+        BOOL keepContent = ([adbOptions[@"virtualDisplayKeepContent"] isKindOfClass:[NSNumber class]])
+            ? [adbOptions[@"virtualDisplayKeepContent"] boolValue]
+            : YES;
+        if (keepContent) {
+            [args setObject:@(YES) forKey:@"--no-vd-destroy-content"];
+        }
+
+        // Show Android soft keyboard inside the virtual display by default
+        BOOL localIME = ([adbOptions[@"virtualDisplayLocalIME"] isKindOfClass:[NSNumber class]])
+            ? [adbOptions[@"virtualDisplayLocalIME"] boolValue]
+            : YES;
+        if (localIME) {
+            [args setObject:@"local" forKey:@"--display-ime-policy"];
+        }
+
+        // Enable server-side dynamic virtual display resizing (scrcpy v4.0 --flex-display)
+        // while keeping letterbox aspect-fit rendering on iOS/iPadOS.
+        NSDictionary *customFlagsCheck = [adbOptions[@"customFlags"] isKindOfClass:[NSDictionary class]] ? adbOptions[@"customFlags"] : nil;
+        BOOL hasCropFlag = (customFlagsCheck[@"crop"] != nil || customFlagsCheck[@"--crop"] != nil);
+        BOOL flexDisabledExplicitly = ([customFlagsCheck[@"flex-display"] isEqualToString:@"false"] ||
+                                       [customFlagsCheck[@"--flex-display"] isEqualToString:@"false"]);
+        if (!hasCropFlag && !flexDisabledExplicitly) {
+            [args setObject:@(YES) forKey:@"--flex-display"];
+            [args setObject:@"letterbox" forKey:@"--render-fit"];
+        }
+
+        // Optional initial app to launch directly inside the virtual display
+        NSString *startApp = [adbOptions[@"virtualDisplayStartApp"] isKindOfClass:[NSString class]]
+            ? [(NSString *)adbOptions[@"virtualDisplayStartApp"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            : @"";
+        if (startApp.length > 0) {
+            [args setObject:startApp forKey:@"--start-app"];
         }
     }
 
@@ -475,12 +516,29 @@ void ScrcpyTryResetVideo(void) {
 
     // Merge with session arguments
     for (NSString *key in adbOptions) {
-        if ([@[@"id", @"startNewDisplay", @"volumeScale", @"enableHardwareDecoding", @"followRemoteOrientation", @"customFlags"] containsObject:key]) {
+        if ([@[
+            @"id",
+            @"startNewDisplay",
+            @"volumeScale",
+            @"enableHardwareDecoding",
+            @"followRemoteOrientation",
+            @"customFlags",
+            @"virtualDisplayAutoFitWindow",
+            @"virtualDisplayDPIPreset",
+            @"virtualDisplayKeepContent",
+            @"virtualDisplayLocalIME",
+            @"virtualDisplayStartApp"
+        ] containsObject:key]) {
             continue;
         }
 
         // Skip display parameters as they are handled by --new-display
         if ([@[@"displayWidth", @"displayHeight", @"displayDPI"] containsObject:key]) {
+            continue;
+        }
+
+        // scrcpy forbids specifying both --display-id and --new-display
+        if (isNewDisplayEnabled && [key isEqualToString:@"displayId"]) {
             continue;
         }
 
@@ -729,12 +787,35 @@ void ScrcpyTryResetVideo(void) {
     if (status != ScrcpyStatusSDLWindowCreated) {
         return;
     }
-    
-    // Set SDL Window to current scene on main thread
-    NSLog(@"SDL Window: %@", self.sdlDelegate.window);
-    self.sdlDelegate.window.windowScene = self.currentScene;
-    NSLog(@"SDL Window Scene: %@", self.sdlDelegate.window.windowScene);
-    [self.sdlDelegate.window makeKeyWindow];
+
+    // Keep server-side flex_display active for dynamic virtual display resizing,
+    // while preventing screen.c from pushing unscaled logical iOS points on resize.
+    ScrcpyCoreSetClientAutoFlexResizeEnabled(false);
+
+    // Resolve the actual SDL-owned UIWindow (never fall back to SwiftUI's window),
+    // bind it to the target scene, and force full-scene opaque black bounds for iPadOS windowing.
+    UIWindowScene *targetScene = self.currentScene;
+    UIWindow *sdlWindow = ScrcpyResolveSDLUIWindow() ?: self.sdlDelegate.window;
+    NSLog(@"SDL Window: %@ (targetScene: %@)", sdlWindow, targetScene);
+    if (sdlWindow) {
+        if (targetScene && sdlWindow.windowScene != targetScene) {
+            sdlWindow.windowScene = targetScene;
+        }
+        sdlWindow.backgroundColor = [UIColor blackColor];
+        sdlWindow.opaque = YES;
+        sdlWindow.clipsToBounds = YES;
+        CGRect sceneBounds = targetScene ? targetScene.coordinateSpace.bounds : sdlWindow.bounds;
+        if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0) {
+            sdlWindow.frame = sceneBounds;
+            if (sdlWindow.rootViewController.view) {
+                sdlWindow.rootViewController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                sdlWindow.rootViewController.view.backgroundColor = [UIColor blackColor];
+                sdlWindow.rootViewController.view.opaque = YES;
+                sdlWindow.rootViewController.view.frame = sdlWindow.bounds;
+            }
+        }
+        [sdlWindow makeKeyAndVisible];
+    }
 }
 
 // Resolve the user's configured background-active duration.

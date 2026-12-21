@@ -6,11 +6,47 @@
 //
 
 import SwiftUI
+import UIKit
+
+/// Invisible helper view that captures the enclosing UIWindowScene identifier so
+/// each iPadOS multi-window instance binds scrcpy sessions strictly to its own scene.
+private struct WindowSceneTrackerView: UIViewRepresentable {
+    let onResolveScene: (UIWindowScene) -> Void
+
+    func makeUIView(context: Context) -> UIView {
+        let view = SceneObservingView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onWindowAttached = onResolveScene
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if let scene = uiView.window?.windowScene {
+            onResolveScene(scene)
+        }
+    }
+
+    private final class SceneObservingView: UIView {
+        var onWindowAttached: ((UIWindowScene) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let scene = window?.windowScene {
+                onWindowAttached?(scene)
+            }
+        }
+    }
+}
 
 struct MainContentView: View {
     @StateObject private var connectionManager = SessionConnectionManager.shared
     @ObservedObject private var discoveryService = ADBDiscoveryService.shared
+    @ObservedObject private var multiWindowCoordinator = MultiWindowSceneCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
+
+    @State private var currentSceneID: String = UUID().uuidString
+    @State private var pendingSceneSwitchRequest: (session: ScrcpySession, virtualDesktop: Bool, activeTitle: String)? = nil
+    @State private var showSceneSwitchConfirmation: Bool = false
 
     @State private var selectedTab = 0
     @State private var isSettingsPresented = false
@@ -61,17 +97,30 @@ struct MainContentView: View {
         print("Reloaded sessions:", savedSessions.count)
     }
 
-    /// 连接到指定会话
-    private func connectToSession(_ session: ScrcpySession) {
-        print("Connecting to session:", session.title)
+    /// 连接到指定会话（带 iPadOS 多窗口安全隔离检查）
+    private func connectToSession(_ session: ScrcpySession, virtualDesktopOverride: Bool = false) {
+        let decision = multiWindowCoordinator.evaluateLaunch(fromSceneID: currentSceneID)
+        if case .confirmSwitchFromAnotherScene(let activeTitle) = decision,
+           connectionManager.connectionStatus.isActive || connectionManager.isConnecting {
+            pendingSceneSwitchRequest = (session, virtualDesktopOverride, activeTitle)
+            showSceneSwitchConfirmation = true
+            return
+        }
+        performConnectToSession(session, virtualDesktopOverride: virtualDesktopOverride)
+    }
+
+    private func performConnectToSession(_ session: ScrcpySession, virtualDesktopOverride: Bool = false) {
+        print("Connecting to session:", session.title, "virtualDesktop:", virtualDesktopOverride)
         ScrcpyHaptics.mediumImpact()
 
         // 重置用户关闭标志，允许显示新的连接状态
         userDismissedConnection = false
 
-        // 使用 SessionConnectionManager 进行连接
+        // 使用 SessionConnectionManager 进行连接，绑定到当前窗口 Scene
         SessionConnectionManager.shared.connectToSession(
             session.sessionModel,
+            sceneID: currentSceneID,
+            virtualDesktopOverride: virtualDesktopOverride,
             statusCallback: { status, message, isConnecting in
                 DispatchQueue.main.async {
                     print("📝 [MainContentView] Status callback received - Status: \(status.description), Message: \(message ?? "nil"), IsConnecting: \(isConnecting)")
@@ -79,7 +128,7 @@ struct MainContentView: View {
                 }
 
                 switch status {
-                case ScrcpyStatusSDLWindowAppeared:
+                case ScrcpyStatusSDLWindowCreated, ScrcpyStatusSDLWindowAppeared:
                     print("✅ Connected to session:", session.title)
                 case ScrcpyStatusConnectingFailed:
                     print("❌ Failed to connect to session:", session.title)
@@ -118,17 +167,39 @@ struct MainContentView: View {
     // MARK: - Computed Properties
 
     /// 判断是否应该显示连接状态视图
+    /// 注意：一旦进入 ScrcpyStatusSDLWindowCreated 或 ScrcpyStatusSDLWindowAppeared，
+    /// 立即收起连接覆盖层，彻底避免 iPadOS 窗口化缩放时底层滞留「正在创建投屏窗口」；
+    /// 且多窗口模式下仅在发起连接的 Scene 内显示遮罩，不干扰其他浏览窗口。
     private var shouldShowConnectionStatusView: Bool {
         guard !userDismissedConnection else {
             return false
         }
 
-        return connectionManager.isConnecting ||
-               (connectionManager.connectionStatus == ScrcpyStatusConnectingFailed && currentStatusMessage != nil) ||
-               (connectionManager.currentSession != nil &&
-                connectionManager.connectionStatus != ScrcpyStatusDisconnected &&
-                connectionManager.connectionStatus != ScrcpyStatusConnectingFailed &&
-                connectionManager.connectionStatus.rawValue < ScrcpyStatusSDLWindowAppeared.rawValue)
+        if let activeScene = connectionManager.activeSceneID, activeScene != currentSceneID {
+            return false
+        }
+
+        let status = connectionManager.connectionStatus
+        if status == ScrcpyStatusSDLWindowCreated || status == ScrcpyStatusSDLWindowAppeared {
+            return false
+        }
+
+        if status == ScrcpyStatusConnectingFailed {
+            return currentStatusMessage != nil
+        }
+
+        if connectionManager.isConnecting {
+            return true
+        }
+
+        if connectionManager.currentSession != nil {
+            return status == ScrcpyStatusConnecting
+                || status == ScrcpyStatusADBConnected
+                || status == ScrcpyStatusSDLInited
+                || status == ScrcpyStatusConnected
+        }
+
+        return false
     }
 
     @ViewBuilder
@@ -146,6 +217,9 @@ struct MainContentView: View {
                 },
                 onConnectSession: { session in
                     connectToSession(session)
+                },
+                onConnectVirtualDesktop: { session in
+                    connectToSession(session, virtualDesktopOverride: true)
                 },
                 onEditSession: { session in
                     print("Editing session:", session.title)
@@ -209,6 +283,15 @@ struct MainContentView: View {
 
     var body: some View {
         ZStack {
+            WindowSceneTrackerView { scene in
+                let registeredID = multiWindowCoordinator.register(scene: scene)
+                if currentSceneID != registeredID {
+                    currentSceneID = registeredID
+                }
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+
             mainNavigationContent
 
             if shouldShowConnectionStatusView {
@@ -225,6 +308,22 @@ struct MainContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.22), value: shouldShowConnectionStatusView)
+        .alert("Active Session in Another Window", isPresented: $showSceneSwitchConfirmation) {
+            Button("Switch to This Window") {
+                if let req = pendingSceneSwitchRequest {
+                    pendingSceneSwitchRequest = nil
+                    performConnectToSession(req.session, virtualDesktopOverride: req.virtualDesktop)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingSceneSwitchRequest = nil
+            }
+        } message: {
+            Text(String(
+                format: NSLocalizedString("Another window is currently streaming \"%@\". Because the scrcpy engine supports one active stream at a time, switching here will cleanly disconnect the other window first.", comment: "Multi-window switch streaming confirmation"),
+                pendingSceneSwitchRequest?.activeTitle ?? ""
+            ))
+        }
     }
 
     @ViewBuilder
@@ -391,12 +490,10 @@ struct MainContentView: View {
                     }
                     .onChange(of: connectionManager.connectionStatus) { newStatus in
                         switch newStatus {
-                        case ScrcpyStatusSDLWindowAppeared:
+                        case ScrcpyStatusSDLWindowCreated, ScrcpyStatusSDLWindowAppeared:
                             isNavigationBarHidden = false
                             userDismissedConnection = false
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                                currentStatusMessage = nil
-                            }
+                            currentStatusMessage = nil
                         case ScrcpyStatusConnected:
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                                 currentStatusMessage = nil

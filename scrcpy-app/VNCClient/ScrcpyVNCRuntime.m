@@ -437,9 +437,32 @@ rfbBool VNCRuntimeMallocFrameBuffer(rfbClient* client, ScrcpyVNCClient *vncClien
     // 保存渲染器
     vncClient.currentRenderer = *sdlRenderer;
     
-    // 设置SDL窗口
-    vncClient.sdlDelegate.window.windowScene = vncClient.currentScene;
-    [vncClient.sdlDelegate.window makeKeyWindow];
+    // 设置SDL窗口并确保 iPadOS 自由窗口模式下全窗不透明纯黑覆盖，不漏出底层页面
+    SDL_PropertiesID vncWinProps = SDL_GetWindowProperties(*sdlWindow);
+    UIWindow *vncUIWindow = vncWinProps
+        ? (__bridge UIWindow *)SDL_GetPointerProperty(vncWinProps, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL)
+        : nil;
+    UIWindow *targetWin = vncUIWindow ?: vncClient.sdlDelegate.window;
+    UIWindowScene *targetScene = vncClient.currentScene;
+    if (targetWin) {
+        if (targetScene && targetWin.windowScene != targetScene) {
+            targetWin.windowScene = targetScene;
+        }
+        targetWin.backgroundColor = [UIColor blackColor];
+        targetWin.opaque = YES;
+        targetWin.clipsToBounds = YES;
+        CGRect sceneBounds = targetScene ? targetScene.coordinateSpace.bounds : targetWin.bounds;
+        if (sceneBounds.size.width > 1.0 && sceneBounds.size.height > 1.0) {
+            targetWin.frame = sceneBounds;
+            if (targetWin.rootViewController.view) {
+                targetWin.rootViewController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                targetWin.rootViewController.view.backgroundColor = [UIColor blackColor];
+                targetWin.rootViewController.view.opaque = YES;
+                targetWin.rootViewController.view.frame = targetWin.bounds;
+            }
+        }
+        [targetWin makeKeyAndVisible];
+    }
 
     // 创建纹理
     *sdlTexture = SDL_CreateTexture(*sdlRenderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);

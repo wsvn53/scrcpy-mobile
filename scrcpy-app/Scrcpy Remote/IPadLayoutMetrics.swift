@@ -195,7 +195,7 @@ public enum IPadLayoutMetrics {
 
     @objc public static func maxMenuWidth(forWindowWidth windowWidth: CGFloat, isPad: Bool) -> CGFloat {
         if isPad {
-            return min(620.0, max(320.0, windowWidth - 32.0))
+            return min(740.0, max(320.0, windowWidth - 24.0))
         }
         return min(460.0, max(280.0, windowWidth - 10.0))
     }

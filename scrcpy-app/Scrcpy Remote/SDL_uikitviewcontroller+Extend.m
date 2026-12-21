@@ -7,6 +7,7 @@
 
 #import "SDL_uikitviewcontroller+Extend.h"
 #import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <SDL3/SDL.h>
 #import <SDL3/SDL_events.h>
@@ -15,6 +16,7 @@
 #import "ADBClient.h"
 #import "ScrcpyADBClient.h"
 #import "ScrcpyRuntime.h"
+#import "ScrcpyCoreBridge.h"
 #import "ScrcpyMenuView.h"
 #import "ScrcpyInputMaskView.h"
 #import "ScrcpyCommon.h"
@@ -39,6 +41,9 @@ static char menuViewKey;
 static char inputMaskViewKey;
 static char lockedOrientationMaskKey;
 static char orientationLockEnabledKey;
+static char isSyncingWindowLayoutKey;
+static char observedWindowKey;
+static void *kSDLWindowBoundsKVOContext = &kSDLWindowBoundsKVOContext;
 
 #pragma mark - Method Swizzling for Orientation Control
 
@@ -127,28 +132,164 @@ static char orientationLockEnabledKey;
     objc_setAssociatedObject(self, &orientationLockEnabledKey, @(enabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+- (BOOL)isSyncingWindowLayout {
+    NSNumber *value = objc_getAssociatedObject(self, &isSyncingWindowLayoutKey);
+    return value ? [value boolValue] : NO;
+}
+
+- (void)setSyncingWindowLayout:(BOOL)syncing {
+    objc_setAssociatedObject(self, &isSyncingWindowLayoutKey, @(syncing), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+- (UIWindow *)observedBoundsWindow {
+    return objc_getAssociatedObject(self, &observedWindowKey);
+}
+
+- (void)attachWindowBoundsObserverIfNeeded {
+    UIWindow *win = self.view.window;
+    UIWindow *currentObserved = [self observedBoundsWindow];
+    if (win == currentObserved) {
+        return;
+    }
+    [self detachWindowBoundsObserver];
+    if (win) {
+        [win addObserver:self
+              forKeyPath:@"bounds"
+                 options:NSKeyValueObservingOptionNew
+                 context:kSDLWindowBoundsKVOContext];
+        [win addObserver:self
+              forKeyPath:@"frame"
+                 options:NSKeyValueObservingOptionNew
+                 context:kSDLWindowBoundsKVOContext];
+        objc_setAssociatedObject(self, &observedWindowKey, win, OBJC_ASSOCIATION_ASSIGN);
+    }
+}
+
+- (void)detachWindowBoundsObserver {
+    UIWindow *currentObserved = [self observedBoundsWindow];
+    if (currentObserved) {
+        @try {
+            [currentObserved removeObserver:self forKeyPath:@"bounds" context:kSDLWindowBoundsKVOContext];
+            [currentObserved removeObserver:self forKeyPath:@"frame" context:kSDLWindowBoundsKVOContext];
+        } @catch (NSException *exception) {
+            NSLog(@"⚠️ [SDL_uikitviewcontroller] Ignored KVO detach exception: %@", exception);
+        }
+        objc_setAssociatedObject(self, &observedWindowKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey,id> *)change
+                       context:(void *)context {
+    if (context == kSDLWindowBoundsKVOContext) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self syncWindowAndVideoLayoutForced:YES];
+        });
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+/// Authoritative iPadOS windowed/Split View/Stage Manager layout synchronization:
+/// 1. Forces the SDL UIWindow to cover 100% of its UIWindowScene coordinateSpace bounds
+///    with an opaque black backing so underlying SwiftUI views can never bleed through.
+/// 2. Forces rootViewController.view, AVSampleBufferDisplayLayer, and SDL Metal/GL subviews
+///    to match window.bounds (origin 0,0) with implicit CoreAnimation disabled.
+/// 3. Pushes updated window-point dimensions to SDL & VirtualDisplayWindowAdapter so touch
+///    mapping stays 1:1 accurate and virtual displays adapt smoothly.
+- (void)syncWindowAndVideoLayoutForced:(BOOL)force {
+    if ([self isSyncingWindowLayout]) {
+        return;
+    }
+    [self setSyncingWindowLayout:YES];
+    @try {
+        UIWindow *win = self.view.window;
+        if (win) {
+            win.backgroundColor = [UIColor blackColor];
+            win.opaque = YES;
+            win.clipsToBounds = YES;
+
+            UIWindowScene *scene = win.windowScene;
+            if (scene) {
+                CGRect sceneBounds = scene.coordinateSpace.bounds;
+                if (sceneBounds.size.width > 1.0 && sceneBounds.size.height > 1.0 &&
+                    !CGRectEqualToRect(win.frame, sceneBounds)) {
+                    win.frame = sceneBounds;
+                }
+            }
+
+            CGRect targetBounds = win.bounds;
+            if (targetBounds.size.width > 1.0 && targetBounds.size.height > 1.0) {
+                self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                self.view.backgroundColor = [UIColor blackColor];
+                self.view.opaque = YES;
+                self.view.clipsToBounds = YES;
+                if (!CGRectEqualToRect(self.view.frame, targetBounds)) {
+                    self.view.frame = targetBounds;
+                }
+            }
+        }
+
+        CGRect viewBounds = self.view.bounds;
+        if (viewBounds.size.width > 1.0 && viewBounds.size.height > 1.0) {
+            // Immediately sync AVSampleBufferDisplayLayer without animation lag
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            for (CALayer *layer in self.view.layer.sublayers) {
+                if ([layer isKindOfClass:AVSampleBufferDisplayLayer.class]) {
+                    AVSampleBufferDisplayLayer *videoLayer = (AVSampleBufferDisplayLayer *)layer;
+                    videoLayer.frame = viewBounds;
+                    videoLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+                    videoLayer.backgroundColor = [UIColor blackColor].CGColor;
+                }
+            }
+            [CATransaction commit];
+            ScrcpySyncDisplayLayerFrame(viewBounds);
+
+            // Also keep SDL's Metal / OpenGL / UIKit rendering subviews flush to viewBounds
+            for (UIView *subview in self.view.subviews) {
+                NSString *className = NSStringFromClass([subview class]);
+                if ([className hasPrefix:@"SDL_uikit"]) {
+                    subview.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                    if (!CGRectEqualToRect(subview.frame, viewBounds)) {
+                        subview.frame = viewBounds;
+                    }
+                    if (subview.layer && !CGRectEqualToRect(subview.layer.frame, subview.bounds)) {
+                        [CATransaction begin];
+                        [CATransaction setDisableActions:YES];
+                        subview.layer.frame = subview.bounds;
+                        [CATransaction commit];
+                    }
+                }
+            }
+        }
+
+        // Update floating menu & Remote Camera PiP clamping
+        if (self.menuView) {
+            [self.menuView updateLayout];
+        }
+        [[RemoteCameraOverlayController shared] handleWindowLayoutChanged];
+
+        // Notify SDL for 1:1 touch mapping and VirtualDisplayWindowAdapter for dynamic virtual display resizing
+        [self notifySDLWindowSizeChangeForced:force];
+
+        if (viewBounds.size.width > 1.0 && viewBounds.size.height > 1.0) {
+            CGFloat scale = win.screen.scale > 0 ? win.screen.scale : UIScreen.mainScreen.scale;
+            [[VirtualDisplayWindowAdapter shared] handleWindowSizeChanged:viewBounds.size
+                                                                    scale:scale
+                                                                 inWindow:win];
+        }
+    } @finally {
+        [self setSyncingWindowLayout:NO];
+    }
+}
+
 - (void)viewWillLayoutSubviews
 {
     [super viewWillLayoutSubviews];
-
-    // Update video layer frame
-    for (CALayer *layer in self.view.layer.sublayers) {
-        if ([layer isKindOfClass:AVSampleBufferDisplayLayer.class]) {
-            layer.frame = self.view.bounds;
-        }
-    }
-
-    // Update menu view layout if it exists
-    if (self.menuView) {
-        [self.menuView updateLayout];
-    }
-
-    // Keep Remote Camera PiP clamped within safe area across iPad Split View / Stage Manager / rotation
-    [[RemoteCameraOverlayController shared] handleWindowLayoutChanged];
-
-    // Stage Manager fix: Notify SDL of window size changes
-    // This is critical for correct touch coordinate mapping in floating windows
-    [self notifySDLWindowSizeChangeIfNeeded];
+    [self attachWindowBoundsObserverIfNeeded];
+    [self syncWindowAndVideoLayoutForced:NO];
 }
 
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
@@ -156,18 +297,9 @@ static char orientationLockEnabledKey;
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
 
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
-        [self updateDisplayLayerFrame];
-        if (self.menuView) {
-            [self.menuView updateLayout];
-        }
-        [[RemoteCameraOverlayController shared] handleWindowLayoutChanged];
+        [self syncWindowAndVideoLayoutForced:NO];
     } completion:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
-        [self notifySDLWindowSizeChangeForced:YES];
-        [self updateDisplayLayerFrame];
-        if (self.menuView) {
-            [self.menuView updateLayout];
-        }
-        [[RemoteCameraOverlayController shared] handleWindowLayoutChanged];
+        [self syncWindowAndVideoLayoutForced:YES];
     }];
 }
 
@@ -226,14 +358,16 @@ static char orientationLockEnabledKey;
     }
 
     if (sdlWindow) {
-        if (sdlWidth != newWidth || sdlHeight != newHeight) {
-            NSLog(@"📐 [StageManager] Window size mismatch detected - SDL: %dx%d, Actual: %dx%d",
-                  sdlWidth, sdlHeight, newWidth, newHeight);
+        if (force || sdlWidth != newWidth || sdlHeight != newHeight) {
+            NSLog(@"📐 [StageManager] Window size sync - SDL: %dx%d, Actual: %dx%d (force=%d)",
+                  sdlWidth, sdlHeight, newWidth, newHeight, force);
 
-            // Push SDL window resize event to trigger scrcpy's coordinate recalculation.
-            // This makes sc_screen_update_content_rect() recalculate the touch mapping rect.
-            // SDL3 flattened window events: the type IS the specific window event
-            // (no more separate event.window.event sub-discriminator).
+            // Sync SDL's logical window dimensions when mismatched so SDL_GetWindowSize()
+            // and sc_screen_update_content_rect() compute exact 1:1 touch mapping coordinates.
+            if (sdlWidth != newWidth || sdlHeight != newHeight) {
+                SDL_SetWindowSize(sdlWindow, newWidth, newHeight);
+            }
+
             SDL_Event event;
             SDL_memset(&event, 0, sizeof(event));
             event.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
@@ -242,12 +376,6 @@ static char orientationLockEnabledKey;
             event.window.windowID = SDL_GetWindowID(sdlWindow);
             SDL_PushEvent(&event);
 
-            // Also push RESIZED. Upstream treats the two differently:
-            // PIXEL_SIZE_CHANGED ignores data1/data2 and just re-renders
-            // (sc_screen_render re-queries the sizes itself), while RESIZED
-            // reads the payload — under --flex-display it forwards it to
-            // sc_screen_request_resize_display(). That consumer wants window
-            // coordinates, which is what we now send.
             event.type = SDL_EVENT_WINDOW_RESIZED;
             SDL_PushEvent(&event);
 
@@ -391,6 +519,13 @@ static char orientationLockEnabledKey;
     // Check if there's already a known remote orientation (frame arrived before viewDidAppear)
     // Apply it now since we missed the notification
     [self applyPendingRemoteOrientation];
+
+    // Attach window bounds observer and enforce full-scene opaque layout immediately
+    [self attachWindowBoundsObserverIfNeeded];
+    [self syncWindowAndVideoLayoutForced:YES];
+
+    // Ensure underlying ConnectionStatusView dismisses once SDL streaming window is visible
+    ScrcpyUpdateStatus(ScrcpyStatusSDLWindowAppeared, "SDL Window Appeared");
 }
 
 #pragma mark - Foreground Re-activation
@@ -412,12 +547,10 @@ static char orientationLockEnabledKey;
 
 - (void)forceResyncSDLWindowSizeAfterForeground {
     // Trigger a layout pass so self.view.bounds reflects any size adjustment
-    // iOS may have applied while backgrounded, then force the SDL resync even
-    // if the cached size compares equal.
+    // iOS may have applied while backgrounded, then force full window + SDL resync.
     [self.view setNeedsLayout];
     [self.view layoutIfNeeded];
-    [self notifySDLWindowSizeChangeForced:YES];
-    [self updateDisplayLayerFrame];
+    [self syncWindowAndVideoLayoutForced:YES];
 }
 
 -(void)applyPendingRemoteOrientation {
@@ -449,6 +582,7 @@ static char orientationLockEnabledKey;
 -(void)viewWillUnload
 {
     [super viewWillUnload];
+    [self detachWindowBoundsObserver];
 
     // Unlock orientation when view is about to be unloaded
     [self unlockOrientation];
@@ -461,6 +595,7 @@ static char orientationLockEnabledKey;
 
 - (void)dealloc
 {
+    [self detachWindowBoundsObserver];
     // 移除通知观察者
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
@@ -510,21 +645,7 @@ static char orientationLockEnabledKey;
 }
 
 -(void)updateDisplayLayerFrame {
-    // Force layout update
-    [self.view setNeedsLayout];
-    [self.view layoutIfNeeded];
-
-    // Explicitly update all AVSampleBufferDisplayLayer frames
-    for (CALayer *layer in self.view.layer.sublayers) {
-        if ([layer isKindOfClass:AVSampleBufferDisplayLayer.class]) {
-            CGRect newFrame = self.view.bounds;
-            if (!CGRectEqualToRect(layer.frame, newFrame)) {
-                NSLog(@"📱 [SDL_uikitviewcontroller] Updating display layer frame: %@ -> %@",
-                      NSStringFromCGRect(layer.frame), NSStringFromCGRect(newFrame));
-                layer.frame = newFrame;
-            }
-        }
-    }
+    [self syncWindowAndVideoLayoutForced:NO];
 }
 
 -(void)forceOrientationToLandscape:(BOOL)landscape {
@@ -767,8 +888,10 @@ static char orientationLockEnabledKey;
 - (void)didTapDisconnectButton {
     // Ensure remote camera stream and overlay are cleanly torn down on disconnect
     [[RemoteCameraOverlayController shared] stopAndDismiss];
-    // Clear cached video frame so a future session never captures a stale frame
+    // Reset virtual display adapter and clear cached video frame & display layer
+    [[VirtualDisplayWindowAdapter shared] resetSession];
     ScrcpyClearLatestVideoFrame();
+    ScrcpyResetDisplayLayer();
     // Post notification to disconnect
     [[NSNotificationCenter defaultCenter] postNotificationName:ScrcpyRequestDisconnectNotification object:nil];
 }

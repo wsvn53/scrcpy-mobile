@@ -47,5 +47,12 @@ bool GetUpdateApplicationBackgroundState(bool update);
 UIImage * _Nullable ScrcpyCaptureLatestADBFrameImage(void);
 void ScrcpyClearLatestVideoFrame(void);
 
+// Multi-window scene & SDL UIWindow resolution helpers
+void ScrcpySetPreferredWindowScene(UIWindowScene * _Nullable scene);
+UIWindowScene * _Nullable ScrcpyGetPreferredWindowScene(void);
+UIWindow * _Nullable ScrcpyResolveSDLUIWindow(void);
+void ScrcpyResetDisplayLayer(void);
+void ScrcpySyncDisplayLayerFrame(CGRect targetBounds);
+
 // Remote screen frame capture (VNC mode, remote framebuffer only — never includes iOS overlays).
 UIImage * _Nullable VNCRuntimeCaptureLatestFrameImage(void);

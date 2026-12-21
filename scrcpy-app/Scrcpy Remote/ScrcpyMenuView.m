@@ -17,6 +17,7 @@
 #import <SDL3/SDL_mouse.h>
 #import "ScrcpyADBClient.h"
 #import "ScrcpyVNCClient.h"
+#import "ScrcpyRuntime.h"
 
 // Capsule View Constants
 static const CGFloat kCapsuleWidth = 55.0f;
@@ -401,11 +402,23 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     self.hardwareKeysButton.accessibilityLabel = NSLocalizedString(@"Hardware Keys", nil);
     [self.menuView addSubview:self.hardwareKeysButton];
 
-    // Screenshot button (ADB & VNC; captures remote frame only without local overlays)
+    // Screenshot button (ADB device-side screenshot saved to Android Photos; VNC shows clear notice)
     UIImage *screenshotIcon = [UIImage systemImageNamed:kIconScreenshotButton] ?: [UIImage systemImageNamed:@"camera.metering.center.weighted"];
     self.screenshotButton = [self createButtonWithImage:screenshotIcon actionIdentifier:kButtonTypeScreenshot position:tempButtonFrame];
-    self.screenshotButton.accessibilityLabel = NSLocalizedString(@"Screenshot", nil);
+    self.screenshotButton.accessibilityLabel = NSLocalizedString(@"Device Screenshot", nil);
     [self.menuView addSubview:self.screenshotButton];
+
+    // Rotate Screen button (ADB only; rotates main display or swaps virtual display orientation)
+    UIImage *rotateIcon = [UIImage systemImageNamed:kIconRotateButton] ?: [UIImage systemImageNamed:@"rectangle.portrait.rotate"];
+    self.rotateButton = [self createButtonWithImage:rotateIcon actionIdentifier:kButtonTypeRotate position:tempButtonFrame];
+    self.rotateButton.accessibilityLabel = NSLocalizedString(@"Rotate Screen", nil);
+    [self.menuView addSubview:self.rotateButton];
+
+    // Remote Apps & Virtual Desktop Controls button (ADB only)
+    UIImage *appsIcon = [UIImage systemImageNamed:kIconAppsButton] ?: [UIImage systemImageNamed:@"square.grid.2x2"];
+    self.appsButton = [self createButtonWithImage:appsIcon actionIdentifier:kButtonTypeApps position:tempButtonFrame];
+    self.appsButton.accessibilityLabel = NSLocalizedString(@"Remote Apps", nil);
+    [self.menuView addSubview:self.appsButton];
 
     // Remote Camera button (ADB only)
     self.cameraButton = [self createButtonWithIcon:kIconCameraButton actionIdentifier:kButtonTypeCamera position:tempButtonFrame];
@@ -1013,6 +1026,28 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     }];
 }
 
+- (void)rotateButtonTapped:(UIButton *)sender {
+    SDL_StopTextInput(SDL_GetKeyboardFocus());
+    [UIView animateWithDuration:0.12 animations:^{
+        self.rotateButton.transform = CGAffineTransformMakeRotation(M_PI_2);
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.16 animations:^{
+            self.rotateButton.transform = CGAffineTransformIdentity;
+        }];
+    }];
+    [[ScreenRotationController shared] rotateRemoteScreenForDeviceType:self.currentDeviceType
+                                                              inWindow:[self activeWindow]];
+}
+
+- (void)appsButtonTapped:(UIButton *)sender {
+    SDL_StopTextInput(SDL_GetKeyboardFocus());
+    if (self.isExpanded) {
+        [self toggleMenuExpansion];
+    }
+    [[RemoteAppLauncherPresenter shared] presentRemoteAppLauncherForDeviceType:self.currentDeviceType
+                                                                      inWindow:[self activeWindow]];
+}
+
 - (void)cameraButtonTapped:(UIButton *)sender {
     SDL_StopTextInput(SDL_GetKeyboardFocus());
     [[RemoteCameraOverlayController shared] toggleOverlayIn:[self activeWindow]];
@@ -1117,6 +1152,13 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 #pragma mark - Window Helper
 
 - (UIWindow *)activeWindow {
+    if (self.window) {
+        return self.window;
+    }
+    UIWindow *sdlWindow = ScrcpyResolveSDLUIWindow();
+    if (sdlWindow) {
+        return sdlWindow;
+    }
     // SDL3 replaced SDL_GetWindowWMInfo with the per-window properties bag.
     SDL_Window *window = SDL_GetMouseFocus();
     if (window) {
@@ -1188,6 +1230,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     if (!self.actionsButton.hidden) count++;
     if (!self.hardwareKeysButton.hidden) count++;
     if (!self.screenshotButton.hidden) count++;
+    if (!self.rotateButton.hidden) count++;
+    if (!self.appsButton.hidden) count++;
     if (!self.cameraButton.hidden) count++;
     if (!self.clipboardSyncButton.hidden) count++;
     if (!self.disconnectButton.hidden) count++;
@@ -1215,6 +1259,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.actionsButton.hidden = NO;
         self.hardwareKeysButton.hidden = NO;
         self.screenshotButton.hidden = NO;
+        self.rotateButton.hidden = NO;
+        self.appsButton.hidden = NO;
         self.cameraButton.hidden = NO;
         self.clipboardSyncButton.hidden = YES;
         self.disconnectButton.hidden = NO;
@@ -1232,6 +1278,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.actionsButton.hidden = NO;
         self.hardwareKeysButton.hidden = YES;
         self.screenshotButton.hidden = NO;
+        self.rotateButton.hidden = YES;
+        self.appsButton.hidden = YES;
         self.cameraButton.hidden = YES;
         self.clipboardSyncButton.hidden = NO;
         self.disconnectButton.hidden = NO;
@@ -1275,6 +1323,8 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     if (!self.actionsButton.hidden) [visibleButtons addObject:self.actionsButton];
     if (!self.hardwareKeysButton.hidden) [visibleButtons addObject:self.hardwareKeysButton];
     if (!self.screenshotButton.hidden) [visibleButtons addObject:self.screenshotButton];
+    if (!self.rotateButton.hidden) [visibleButtons addObject:self.rotateButton];
+    if (!self.appsButton.hidden) [visibleButtons addObject:self.appsButton];
     if (!self.cameraButton.hidden) [visibleButtons addObject:self.cameraButton];
     if (!self.clipboardSyncButton.hidden) [visibleButtons addObject:self.clipboardSyncButton];
     if (!self.disconnectButton.hidden) [visibleButtons addObject:self.disconnectButton];
@@ -1489,6 +1539,10 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         [self hardwareKeysButtonTapped:nil];
     } else if ([buttonType isEqualToString:kButtonTypeScreenshot] || [buttonType isEqualToString:kIconScreenshotButton]) {
         [self screenshotButtonTapped:nil];
+    } else if ([buttonType isEqualToString:kButtonTypeRotate] || [buttonType isEqualToString:kIconRotateButton]) {
+        [self rotateButtonTapped:nil];
+    } else if ([buttonType isEqualToString:kButtonTypeApps] || [buttonType isEqualToString:kIconAppsButton]) {
+        [self appsButtonTapped:nil];
     } else if ([buttonType isEqualToString:kButtonTypeCamera] || [buttonType isEqualToString:kIconCameraButton]) {
         [self cameraButtonTapped:nil];
     } else if ([buttonType isEqualToString:kButtonTypeDisconnect] || [buttonType isEqualToString:kIconDisconnectButton]) {

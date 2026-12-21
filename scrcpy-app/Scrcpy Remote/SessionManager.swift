@@ -259,11 +259,16 @@ struct ADBSessionOptions: Codable, Identifiable {
     var enableClipboardSync: Bool = true
     var volumeScale: Double = 1.0
     
-    // 新虚拟显示器选项
+    // 新虚拟显示器 / 虚拟桌面（DeX 模式）选项
     var startNewDisplay: Bool = false
     var displayWidth: String = ""
     var displayHeight: String = ""
-    var displayDPI: String = "240"
+    var displayDPI: String = "220"
+    var virtualDisplayAutoFitWindow: Bool = true
+    var virtualDisplayDPIPreset: String = VirtualDisplayDPIMode.autoTablet.rawValue
+    var virtualDisplayKeepContent: Bool = true
+    var virtualDisplayLocalIME: Bool = true
+    var virtualDisplayStartApp: String = ""
 
     // Existing display selection (foldable / external secondary screens).
     // Empty = default (display 0). Mapped to scrcpy's --display-id, which
@@ -315,11 +320,16 @@ struct ADBSessionOptions: Codable, Identifiable {
         self.enableClipboardSync = try container.decodeIfPresent(Bool.self, forKey: .enableClipboardSync) ?? true
         self.volumeScale = try container.decodeIfPresent(Double.self, forKey: .volumeScale) ?? 1.0
         
-        // 解码新虚拟显示器选项
+        // 解码新虚拟显示器 / 虚拟桌面（DeX 模式）选项
         self.startNewDisplay = try container.decodeIfPresent(Bool.self, forKey: .startNewDisplay) ?? false
         self.displayWidth = try container.decodeIfPresent(String.self, forKey: .displayWidth) ?? ""
         self.displayHeight = try container.decodeIfPresent(String.self, forKey: .displayHeight) ?? ""
-        self.displayDPI = try container.decodeIfPresent(String.self, forKey: .displayDPI) ?? "240"
+        self.displayDPI = try container.decodeIfPresent(String.self, forKey: .displayDPI) ?? "220"
+        self.virtualDisplayAutoFitWindow = try container.decodeIfPresent(Bool.self, forKey: .virtualDisplayAutoFitWindow) ?? true
+        self.virtualDisplayDPIPreset = try container.decodeIfPresent(String.self, forKey: .virtualDisplayDPIPreset) ?? VirtualDisplayDPIMode.autoTablet.rawValue
+        self.virtualDisplayKeepContent = try container.decodeIfPresent(Bool.self, forKey: .virtualDisplayKeepContent) ?? true
+        self.virtualDisplayLocalIME = try container.decodeIfPresent(Bool.self, forKey: .virtualDisplayLocalIME) ?? true
+        self.virtualDisplayStartApp = try container.decodeIfPresent(String.self, forKey: .virtualDisplayStartApp) ?? ""
 
         // 解码已存在显示器 ID 选项（折叠屏/副屏），默认为空（主屏 0）
         self.displayId = try container.decodeIfPresent(String.self, forKey: .displayId) ?? ""

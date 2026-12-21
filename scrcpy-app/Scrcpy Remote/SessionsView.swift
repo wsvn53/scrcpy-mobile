@@ -109,6 +109,7 @@ struct SessionsView: View {
     @Binding var savedSessions: [ScrcpySession]
     var onDeleteSession: ((UUID) -> Void)?
     var onConnectSession: ((ScrcpySession) -> Void)?
+    var onConnectVirtualDesktop: ((ScrcpySession) -> Void)? = nil
     var onEditSession: ((ScrcpySession) -> Void)?
     var onDuplicateSession: ((ScrcpySession) -> Void)?
     var onCreateSession: (() -> Void)? = nil
@@ -271,6 +272,9 @@ struct SessionsView: View {
                                     identityFeedback: identityFeedbacks[session.id],
                                     onConnect: {
                                         onConnectSession?(session)
+                                    },
+                                    onConnectVirtualDesktop: {
+                                        onConnectVirtualDesktop?(session)
                                     },
                                     onTapLatency: {
                                         guard testingLatencySessionId == nil else { return }
@@ -871,6 +875,7 @@ private struct SessionHomeCardView: View {
     let identityFeedback: IdentityFeedbackBanner?
 
     let onConnect: () -> Void
+    let onConnectVirtualDesktop: () -> Void
     let onTapLatency: () -> Void
     let onEdit: () -> Void
     let onRefreshIdentity: () -> Void
@@ -1046,6 +1051,12 @@ private struct SessionHomeCardView: View {
                         .accessibilityLabel(Text("Identify Device"))
 
                         Menu {
+                            if session.sessionModel.deviceType == .adb {
+                                Button(action: onConnectVirtualDesktop) {
+                                    Label("Open in Virtual Desktop (DeX)", systemImage: "macwindow.on.rectangle")
+                                }
+                                Divider()
+                            }
                             Button(action: onRefreshIdentity) {
                                 Label("Identify Device", systemImage: "sparkles")
                             }
@@ -1103,6 +1114,11 @@ private struct SessionHomeCardView: View {
         .contextMenu {
             Button(action: onConnect) {
                 Label("Connect Session", systemImage: "play.fill")
+            }
+            if session.sessionModel.deviceType == .adb {
+                Button(action: onConnectVirtualDesktop) {
+                    Label("Open in Virtual Desktop (DeX)", systemImage: "macwindow.on.rectangle")
+                }
             }
             Button(action: onRefreshIdentity) {
                 Label("Identify Device", systemImage: "sparkles")
@@ -1192,6 +1208,15 @@ private struct SessionHomeCardView: View {
                         NSLocalizedString("Wireless ADB", comment: "Discovery source badge: mDNS TLS wireless debugging"),
                         systemImage: "wifi",
                         tint: .teal
+                    )
+                }
+
+                // Virtual Desktop (DeX) tag
+                if session.sessionModel.deviceType == .adb && session.sessionModel.adbOptions.startNewDisplay {
+                    MetadataCapsuleTag(
+                        NSLocalizedString("Virtual Desktop", comment: "Session card badge: Virtual Desktop DeX mode"),
+                        systemImage: "macwindow.on.rectangle",
+                        tint: .purple
                     )
                 }
 

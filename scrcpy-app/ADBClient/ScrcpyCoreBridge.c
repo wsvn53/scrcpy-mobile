@@ -26,8 +26,16 @@
 extern struct sc_screen *sc_screen_current_screen(struct sc_screen *screen);
 
 // Compile-time ABI verification against prebuilt arm64 libscrcpy.a
+_Static_assert(offsetof(struct sc_screen, flex_display) == 0xb,
+               "sc_screen->flex_display offset mismatch with libscrcpy.a");
+_Static_assert(offsetof(struct sc_screen, controller) == 0x10,
+               "sc_screen->controller offset mismatch with libscrcpy.a");
 _Static_assert(offsetof(struct sc_screen, im) + offsetof(struct sc_input_manager, controller) == 0x80,
                "sc_screen->im.controller offset mismatch with libscrcpy.a");
+_Static_assert(offsetof(struct sc_screen, frame_size) == 0x184,
+               "sc_screen->frame_size offset mismatch with libscrcpy.a");
+_Static_assert(offsetof(struct sc_screen, content_size) == 0x188,
+               "sc_screen->content_size offset mismatch with libscrcpy.a");
 _Static_assert(offsetof(struct sc_screen, frame) == 0x1b8,
                "sc_screen->frame offset mismatch with libscrcpy.a");
 
@@ -65,6 +73,100 @@ bool ScrcpyCoreInjectAndroidKeycode(int32_t androidKeycode, bool isDown, uint32_
     msg.inject_keycode.metastate = AMETA_NONE;
 
     return sc_controller_push_msg(controller, &msg);
+}
+
+bool ScrcpyCoreRotateDevice(void) {
+    struct sc_controller *controller = scrcpy_active_controller();
+    if (!controller) {
+        return false;
+    }
+
+    struct sc_control_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = SC_CONTROL_MSG_TYPE_ROTATE_DEVICE;
+    return sc_controller_push_msg(controller, &msg);
+}
+
+bool ScrcpyCoreStartApp(const char *packageOrName) {
+    if (!packageOrName || packageOrName[0] == '\0') {
+        return false;
+    }
+    struct sc_controller *controller = scrcpy_active_controller();
+    if (!controller) {
+        return false;
+    }
+
+    char *nameDup = strdup(packageOrName);
+    if (!nameDup) {
+        return false;
+    }
+
+    struct sc_control_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = SC_CONTROL_MSG_TYPE_START_APP;
+    msg.start_app.name = nameDup;
+
+    if (!sc_controller_push_msg(controller, &msg)) {
+        free(nameDup);
+        return false;
+    }
+    return true;
+}
+
+bool ScrcpyCoreResizeVirtualDisplay(uint16_t width, uint16_t height) {
+    if (width < 128 || height < 128) {
+        return false;
+    }
+    struct sc_controller *controller = scrcpy_active_controller();
+    if (!controller) {
+        return false;
+    }
+
+    struct sc_control_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = SC_CONTROL_MSG_TYPE_RESIZE_DISPLAY;
+    msg.resize_display.width = width;
+    msg.resize_display.height = height;
+    return sc_controller_push_msg(controller, &msg);
+}
+
+void ScrcpyCoreSetClientAutoFlexResizeEnabled(bool enabled) {
+    struct sc_screen *screen = sc_screen_current_screen(NULL);
+    if (!screen || screen->disconnected) {
+        return;
+    }
+    screen->flex_display = enabled;
+}
+
+bool ScrcpyCoreGetCurrentFrameSize(int *outWidth, int *outHeight) {
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+
+    struct sc_screen *screen = sc_screen_current_screen(NULL);
+    if (!screen || !screen->window || screen->disconnected) {
+        return false;
+    }
+
+    uint16_t w = screen->content_size.width > 0 ? screen->content_size.width : screen->frame_size.width;
+    uint16_t h = screen->content_size.height > 0 ? screen->content_size.height : screen->frame_size.height;
+    if (w == 0 || h == 0) {
+        return false;
+    }
+    if (outWidth) *outWidth = (int)w;
+    if (outHeight) *outHeight = (int)h;
+    return true;
+}
+
+void *ScrcpyCoreGetSDLUIWindow(void) {
+    struct sc_screen *screen = sc_screen_current_screen(NULL);
+    if (!screen || !screen->window || screen->disconnected) {
+        return NULL;
+    }
+    SDL_PropertiesID props = SDL_GetWindowProperties(screen->window);
+    if (!props) {
+        return NULL;
+    }
+    return SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL);
 }
 
 bool ScrcpyCoreCopyLatestSoftwareFrameRGBA(uint8_t **outRGBA,
