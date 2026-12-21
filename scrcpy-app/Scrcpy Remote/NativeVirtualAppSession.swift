@@ -427,6 +427,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     @Published public private(set) var state: NativeVirtualAppSessionState = .idle
     @Published public private(set) var currentAppLabel: String
     @Published public private(set) var currentPackageName: String
+    @Published public private(set) var currentUserId: Int
+    @Published public private(set) var currentLauncherActivity: String?
     @Published public private(set) var videoSize: CGSize = .zero
     @Published public private(set) var deviceName: String = ""
     @Published public private(set) var virtualDisplayId: String? = nil
@@ -505,8 +507,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     public init(payload: VirtualAppWindowPayload) {
         self.id = payload.windowInstanceID
         self.payload = payload
-        self.currentAppLabel = payload.appLabel
+        self.currentAppLabel = payload.displayAppTitle
         self.currentPackageName = payload.packageName
+        self.currentUserId = payload.userId
+        self.currentLauncherActivity = payload.launcherActivity
         self.resolvedSerial = payload.serial
 
         let tag = payload.windowInstanceID.uuidString.prefix(8)
@@ -836,7 +840,18 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     self?.recordServerLogLine(trimmed)
                     if let parsedVDId = ScrcpyV4ServerLaunchConfig.parseVirtualDisplayId(fromServerLogLine: trimmed) {
                         Task { @MainActor [weak self] in
-                            self?.virtualDisplayId = parsedVDId
+                            guard let self else { return }
+                            self.virtualDisplayId = parsedVDId
+                            if let pending = self.pendingClonedAppLaunch {
+                                self.pendingClonedAppLaunch = nil
+                                self.launchClonedAppViaAM(
+                                    packageName: pending.packageName,
+                                    userId: pending.userId,
+                                    launcherActivity: pending.activity,
+                                    displayId: parsedVDId,
+                                    forceStop: pending.forceStop
+                                )
+                            }
                         }
                     }
                 }
@@ -997,12 +1012,95 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         videoSocket.close()
     }
 
+    private var pendingClonedAppLaunch: (packageName: String, userId: Int, activity: String?, forceStop: Bool)? = nil
+
     private func launchInitialAppIfNeeded() {
         guard !hasStartedInitialApp else { return }
         hasStartedInitialApp = true
         let pkg = currentPackageName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pkg.isEmpty else { return }
-        sendStartApp(packageName: pkg, forceStop: payload.forceStopBeforeStart)
+        launchAppOnVirtualDisplay(
+            packageName: pkg,
+            userId: currentUserId,
+            launcherActivity: currentLauncherActivity,
+            forceStop: payload.forceStopBeforeStart
+        )
+    }
+
+    private func launchAppOnVirtualDisplay(
+        packageName: String,
+        userId: Int,
+        launcherActivity: String?,
+        forceStop: Bool
+    ) {
+        let recentKey = userId == 0 ? packageName : "\(packageName)#u\(userId)"
+        RemoteAppLaunchService.shared.recordRecent(packageName: recentKey)
+
+        if userId == 0 {
+            sendStartApp(packageName: packageName, forceStop: forceStop)
+            return
+        }
+
+        // Cloned / multi-user app (e.g. user 999 dual WeChat or user 10 work profile):
+        // scrcpy's built-in START_APP targets user 0 only, so launch directly onto this
+        // window's exact virtualDisplayId via `am start --user <uid> --display <vdId>`.
+        if let vdId = virtualDisplayId, !vdId.isEmpty {
+            pendingClonedAppLaunch = nil
+            launchClonedAppViaAM(
+                packageName: packageName,
+                userId: userId,
+                launcherActivity: launcherActivity,
+                displayId: vdId,
+                forceStop: forceStop
+            )
+        } else {
+            // Defer until shell stdout delivers `New display: ... (id=X)`
+            pendingClonedAppLaunch = (packageName, userId, launcherActivity, forceStop)
+        }
+    }
+
+    private func launchClonedAppViaAM(
+        packageName: String,
+        userId: Int,
+        launcherActivity: String?,
+        displayId: String,
+        forceStop: Bool
+    ) {
+        let serial = resolvedSerial
+        let listenPort = Int(ADBClient.shared().listenPort)
+        guard !serial.isEmpty, listenPort > 0 else { return }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cmd = Self.buildClonedAppLaunchShellCommand(
+                packageName: packageName,
+                userId: userId,
+                launcherActivity: launcherActivity,
+                displayId: displayId,
+                forceStop: forceStop
+            )
+            _ = Self.runShellCheck(serial: serial, listenPort: listenPort, command: cmd)
+        }
+    }
+
+    nonisolated public static func buildClonedAppLaunchShellCommand(
+        packageName: String,
+        userId: Int,
+        launcherActivity: String?,
+        displayId: String,
+        forceStop: Bool
+    ) -> String {
+        let safeDisplay = displayId.filter(\.isNumber)
+        var parts: [String] = []
+        if forceStop {
+            parts.append("am force-stop --user \(userId) \(packageName) 2>/dev/null || true")
+        }
+        if let act = launcherActivity, !act.isEmpty {
+            let component = act.contains("/") ? act : "\(packageName)/\(act)"
+            parts.append("am start --user \(userId) --display \(safeDisplay) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n \(component)")
+        } else {
+            parts.append("COMP=$(cmd package resolve-activity --brief --user \(userId) \(packageName) 2>/dev/null | tail -n 1); if [ -n \"$COMP\" ] && [ \"$COMP\" != \"No activity found\" ]; then am start --user \(userId) --display \(safeDisplay) -n \"$COMP\"; else am start --user \(userId) --display \(safeDisplay) -p \(packageName) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER; fi")
+        }
+        return parts.joined(separator: "; ")
     }
 
     // MARK: - Control Injection APIs
@@ -1110,9 +1208,16 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     }
 
     public func switchApp(to app: RemoteAndroidApp, forceStop: Bool = true) {
-        currentAppLabel = app.displayName
+        currentAppLabel = app.fullDisplayName
         currentPackageName = app.packageName
-        sendStartApp(packageName: app.packageName, forceStop: forceStop)
+        currentUserId = app.userId
+        currentLauncherActivity = app.launcherActivity
+        launchAppOnVirtualDisplay(
+            packageName: app.packageName,
+            userId: app.userId,
+            launcherActivity: app.launcherActivity,
+            forceStop: forceStop
+        )
     }
 
     public func resetVideo() {

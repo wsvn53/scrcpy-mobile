@@ -394,6 +394,11 @@ struct SettingsView: View {
     @AppStorage(RemoteCameraSettings.portKey) private var remoteCamPortStored: Int = Int(RemoteCameraHeader.defaultPort)
     @AppStorage(RemoteCameraSettings.autoFollowCameraKey) private var remoteCamAutoFollow: Bool = true
 
+    private var multiWindowSettingsSummary: String {
+        let p = MultiWindowPreferencesStore.shared
+        return "\(p.launcherLayoutStyle.localizedTitle) · \(p.floatingExpandDirection.localizedTitle)"
+    }
+
     private var remoteCameraSummaryText: String {
         let mode = RemoteCameraTransferMode(rawValue: remoteCamModeRaw) ?? RemoteCameraSettings.transferMode
         let res = RemoteCameraResolution(rawValue: remoteCamResolutionRaw) ?? RemoteCameraSettings.preferredResolution
@@ -524,6 +529,19 @@ struct SettingsView: View {
                         }
                     }
                     #endif
+                }
+
+                NavigationLink(destination: MultiWindowAndLauncherSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "macwindow.on.rectangle", color: .indigo)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("App List & Floating Controls")
+                            Text(multiWindowSettingsSummary)
+                                .foregroundColor(.secondary)
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                    }
                 }
 
                 NavigationLink(destination: AboutView()) {

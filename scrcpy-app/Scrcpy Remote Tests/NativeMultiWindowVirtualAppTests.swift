@@ -416,4 +416,203 @@ struct NativeMultiWindowVirtualAppTests {
         let activityTypes = Bundle.main.object(forInfoDictionaryKey: "NSUserActivityTypes") as? [String] ?? []
         #expect(activityTypes.contains(VirtualAppWindowPayload.activityType))
     }
+
+    // MARK: - 9. Multi-User / Cloned Apps, Real APK Icon Parser & Customizable Floating Controls
+
+    @Test func multiUserParser_detectsClonedAppsAndDistinctIDs() {
+        let pmUsers = """
+        Users:
+            UserInfo{0:机主:c13} running
+            UserInfo{999:MultiApp:4000010} running
+            UserInfo{10:Work profile:1030} running
+        """
+        let users = RemoteAppListParser.parseUsers(pmListUsersOutput: pmUsers)
+        #expect(users.count == 3)
+        #expect(users[0].userId == 0 && users[0].isPrimaryUser)
+        #expect(users[1].userId == 10 && !users[1].isPrimaryUser)
+        #expect(users[2].userId == 999 && !users[2].isPrimaryUser)
+
+        let scrcpyLabelsOut = """
+         * 微信                            com.tencent.mm
+         * 哔哩哔哩                        tv.danmaku.bili
+         - 设置                            com.android.settings
+        """
+        let labels = RemoteAppListParser.parseScrcpyListAppsLabels(scrcpyLabelsOut)
+        #expect(labels["com.tencent.mm"] == "微信")
+        #expect(labels["tv.danmaku.bili"] == "哔哩哔哩")
+        #expect(labels["com.android.settings"] == "设置")
+
+        let primaryApps = RemoteAppListParser.parse(
+            launcherActivitiesOutput: "  com.tencent.mm/.ui.LauncherUI\n",
+            thirdPartyPackagesOutput: "package:com.tencent.mm\n",
+            userId: 0,
+            userLabel: nil,
+            localizedLabels: labels
+        )
+        let clonedApps = RemoteAppListParser.parse(
+            launcherActivitiesOutput: "  com.tencent.mm/.ui.LauncherUI\n",
+            thirdPartyPackagesOutput: "package:com.tencent.mm\n",
+            userId: 999,
+            userLabel: users[2].localizedBadgeName,
+            localizedLabels: labels
+        )
+
+        #expect(primaryApps.count == 1 && clonedApps.count == 1)
+        #expect(primaryApps[0].id == "com.tencent.mm")
+        #expect(clonedApps[0].id == "com.tencent.mm#u999")
+        #expect(clonedApps[0].isClonedProfile)
+        #expect(clonedApps[0].displayName == "微信")
+        #expect(clonedApps[0].launcherActivity == ".ui.LauncherUI")
+
+        // Filter toggle can hide or show cloned user apps cleanly
+        let combined = primaryApps + clonedApps
+        let withClones = RemoteAppListParser.filter(apps: combined, query: "", includeSystemApps: false, recentPackageNames: [], includeClonedUsers: true)
+        let withoutClones = RemoteAppListParser.filter(apps: combined, query: "", includeSystemApps: false, recentPackageNames: [], includeClonedUsers: false)
+        #expect(withClones.count == 2)
+        #expect(withoutClones.count == 1 && withoutClones[0].userId == 0)
+    }
+
+    @Test func clonedAppPayloadAndAMLaunchCommand_targetsExactUserAndVirtualDisplay() {
+        let payload = VirtualAppWindowPayload(
+            sessionID: UUID(),
+            host: "192.168.1.50",
+            port: "5555",
+            packageName: "com.tencent.mm",
+            appLabel: "微信",
+            deviceDisplayName: "OnePlus 13T",
+            useTailscale: false,
+            forceStopBeforeStart: true,
+            userId: 999,
+            userLabel: "分身",
+            launcherActivity: ".ui.LauncherUI"
+        )
+
+        #expect(payload.isClonedProfile)
+        #expect(payload.windowTitle == "微信 (分身) · OnePlus 13T")
+
+        let decoded = VirtualAppWindowPayload(userActivity: payload.toUserActivity())
+        #expect(decoded == payload)
+
+        let amCmd = NativeVirtualAppSession.buildClonedAppLaunchShellCommand(
+            packageName: "com.tencent.mm",
+            userId: 999,
+            launcherActivity: ".ui.LauncherUI",
+            displayId: "14",
+            forceStop: true
+        )
+        #expect(amCmd.contains("am force-stop --user 999 com.tencent.mm"))
+        #expect(amCmd.contains("am start --user 999 --display 14"))
+        #expect(amCmd.contains("com.tencent.mm/.ui.LauncherUI"))
+    }
+
+    @Test func apkZipParserAndIconSelector_ranksHighestDensityLauncherIconAndExtractsStoredEntry() {
+        // Test heuristic scoring prioritizes mipmap-xxxhdpi ic_launcher over hdpi / background / notif
+        let entries: [APKZIPEntry] = [
+            APKZIPEntry(name: "res/drawable-xxxhdpi/ic_notification.png", compressionMethod: 0, compressedSize: 4000, uncompressedSize: 4000, localHeaderOffset: 0),
+            APKZIPEntry(name: "res/mipmap-xxxhdpi-v4/ic_launcher_background.png", compressionMethod: 0, compressedSize: 5000, uncompressedSize: 5000, localHeaderOffset: 100),
+            APKZIPEntry(name: "res/mipmap-hdpi-v4/ic_launcher.png", compressionMethod: 0, compressedSize: 3200, uncompressedSize: 3200, localHeaderOffset: 200),
+            APKZIPEntry(name: "res/mipmap-xxxhdpi-v4/ic_launcher_round.png", compressionMethod: 0, compressedSize: 9600, uncompressedSize: 9600, localHeaderOffset: 300),
+            APKZIPEntry(name: "res/mipmap-xxhdpi-v4/ic_launcher.png", compressionMethod: 0, compressedSize: 7100, uncompressedSize: 7100, localHeaderOffset: 400),
+        ]
+
+        let ranked = APKIconSelector.selectBestHeuristicIconEntries(from: entries, limit: 3)
+        #expect(ranked.count == 3)
+        #expect(ranked[0].name == "res/mipmap-xxxhdpi-v4/ic_launcher_round.png")
+        #expect(ranked[1].name == "res/mipmap-xxhdpi-v4/ic_launcher.png")
+        #expect(ranked[2].name == "res/mipmap-hdpi-v4/ic_launcher.png")
+
+        // Build a minimal real in-memory ZIP with 1 stored entry and verify EOCD + CD + payload extraction
+        let fileName = Data("res/mipmap-xxxhdpi/ic_launcher.png".utf8)
+        let payloadBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03, 0x04])
+
+        var localHeader = Data()
+        localHeader.append(contentsOf: [0x50, 0x4B, 0x03, 0x04]) // signature
+        localHeader.append(contentsOf: [0x14, 0x00, 0x00, 0x00, 0x00, 0x00]) // ver, flags, method=0
+        localHeader.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // time/date
+        localHeader.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // crc
+        localHeader.append(contentsOf: [UInt8(payloadBytes.count), 0, 0, 0]) // compSize
+        localHeader.append(contentsOf: [UInt8(payloadBytes.count), 0, 0, 0]) // uncompSize
+        localHeader.append(contentsOf: [UInt8(fileName.count), 0]) // nameLen
+        localHeader.append(contentsOf: [0, 0]) // extraLen
+        localHeader.append(fileName)
+        localHeader.append(payloadBytes)
+
+        let cdOffset = UInt32(localHeader.count)
+        var cd = Data()
+        cd.append(contentsOf: [0x50, 0x4B, 0x01, 0x02]) // CD signature
+        cd.append(contentsOf: [0x14, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00]) // ver, flags, method=0
+        cd.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) // time/date/crc
+        cd.append(contentsOf: [UInt8(payloadBytes.count), 0, 0, 0]) // compSize
+        cd.append(contentsOf: [UInt8(payloadBytes.count), 0, 0, 0]) // uncompSize
+        cd.append(contentsOf: [UInt8(fileName.count), 0, 0, 0, 0, 0]) // name/extra/comment len
+        cd.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 0]) // disk/attrs
+        cd.append(contentsOf: [0, 0, 0, 0]) // localHeaderOffset = 0
+        cd.append(fileName)
+
+        var eocd = Data()
+        eocd.append(contentsOf: [0x50, 0x4B, 0x05, 0x06])
+        eocd.append(contentsOf: [0, 0, 0, 0, 1, 0, 1, 0]) // 1 entry
+        eocd.append(contentsOf: [UInt8(cd.count), 0, 0, 0])
+        eocd.append(contentsOf: [UInt8(cdOffset & 0xFF), UInt8((cdOffset >> 8) & 0xFF), 0, 0])
+        eocd.append(contentsOf: [0, 0])
+
+        var fullZip = Data()
+        fullZip.append(localHeader)
+        fullZip.append(cd)
+        fullZip.append(eocd)
+
+        let parsedEOCD = APKZIPParser.parseEOCD(from: fullZip)
+        #expect(parsedEOCD?.entryCount == 1)
+        #expect(parsedEOCD?.centralDirectoryOffset == cdOffset)
+
+        let parsedCD = APKZIPParser.parseCentralDirectory(from: cd)
+        #expect(parsedCD.count == 1)
+        #expect(parsedCD[0].name == "res/mipmap-xxxhdpi/ic_launcher.png")
+
+        let extracted = APKZIPParser.extractEntryPayload(fromLocalHeaderSlice: localHeader, entry: parsedCD[0])
+        #expect(extracted == payloadBytes)
+
+        // Verify `pm list packages -f` APK path parser
+        let pathsOut = "package:/data/app/~~abc==/com.tencent.mm-123==/base.apk=com.tencent.mm\n"
+        let pathMap = RemoteAppListParser.parsePackageAPKPaths(pathsOut)
+        #expect(pathMap["com.tencent.mm"] == "/data/app/~~abc==/com.tencent.mm-123==/base.apk")
+    }
+
+    @Test func multiWindowPreferencesStore_persistsLauncherArrangementVerticalFloatingAndLevelSplit() {
+        let suiteName = "com.scrcpy.remote.tests.mwprefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MultiWindowPreferencesStore(userDefaults: defaults)
+        store.launcherLayoutStyle = .list
+        store.launcherGridDensity = .large
+        store.launcherSortOrder = .nameAscending
+        store.showClonedUsers = true
+        store.floatingExpandDirection = .vertical
+
+        // Customize Level-1 controls and verify Level-2 is exact complement without duplicates
+        store.setPrimary(.screenshot, enabled: true)
+        store.setPrimary(.rotate, enabled: false)
+
+        let primarySet = Set(store.primaryFloatingControls)
+        let secondarySet = Set(store.secondaryFloatingControls)
+        #expect(primarySet.contains(.screenshot))
+        #expect(!primarySet.contains(.rotate))
+        #expect(secondarySet.contains(.rotate))
+        #expect(primarySet.isDisjoint(with: secondarySet))
+        #expect(primarySet.union(secondarySet) == Set(FloatingControlItem.allCases))
+
+        // Reload from same UserDefaults and confirm persistence
+        let reloaded = MultiWindowPreferencesStore(userDefaults: defaults)
+        #expect(reloaded.launcherLayoutStyle == .list)
+        #expect(reloaded.launcherGridDensity == .large)
+        #expect(reloaded.launcherSortOrder == .nameAscending)
+        #expect(reloaded.floatingExpandDirection == .vertical)
+        #expect(reloaded.primaryFloatingControls == store.primaryFloatingControls)
+
+        // Reset restores defaults cleanly
+        reloaded.resetFloatingControlsToDefault()
+        #expect(reloaded.floatingExpandDirection == .horizontal)
+        #expect(reloaded.primaryFloatingControls == FloatingControlItem.defaultPrimaryItems)
+    }
 }

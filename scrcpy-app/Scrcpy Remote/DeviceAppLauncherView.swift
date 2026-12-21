@@ -3,14 +3,16 @@
 //  Scrcpy Remote
 //
 //  Modern iPadOS & iPhone Android App Launcher supporting:
-//  - Direct access from any ADB device card on the home screen (without needing to mirror
-//    the phone's main screen first).
-//  - Native iPadOS Drag-to-Create Window (`.onDrag` with `NSUserActivity` item provider):
-//    long-press any Android app icon and drag it onto the iPad desktop / Split View /
-//    Stage Manager to spawn an independent native virtual-display window running that app!
-//  - Multiple Android apps running simultaneously in separate desktop windows, completely
-//    independent of SDL3, without showing on the phone's physical main screen.
-//  - Seamless single-window full-screen fallback on iPhone.
+//  - Real Android app icons fetched lazily via zero-APK-download remote ZIP range reads
+//    and cached permanently on disk (`AndroidAppIconCache`).
+//  - Real localized app labels via `scrcpy-server 4.0 list_apps=true`.
+//  - Multi-user & Cloned / Dual Apps (`pm list users` -> user 0, user 999 clone, work profile)
+//    with distinct clone badges and direct virtual-display launch (`am start --user <uid> --display <vdId>`).
+//  - Customizable layout, grid density, sort order, and visibility from Settings
+//    (`MultiWindowPreferencesStore`).
+//  - Native UIKit `UIDragInteraction` (hosted outside modal sheets inside the main NavigationStack)
+//    packaging `NSUserActivity` with `sessionIsRestrictedToDraggingApplication = false` so dragging
+//    any app tile onto the iPadOS desktop / Split View / Stage Manager spawns a brand-new window!
 //
 
 import SwiftUI
@@ -23,6 +25,273 @@ public enum DeviceAppLauncherMode {
     case switchInsideExistingWindow(onSelect: (RemoteAndroidApp, Bool) -> Void)
 }
 
+// MARK: - Native UIKit Multi-Window Drag + Tap + ContextMenu Wrapper
+
+/// Bridges SwiftUI card content into a UIKit view with native `UIDragInteraction` +
+/// `UIContextMenuInteraction` + `UITapGestureRecognizer` so iPadOS Stage Manager and
+/// Freeform Windowing recognize `NSUserActivity` drags out of the window onto the desktop.
+private struct NativeDraggableAppTileWrapper<Content: View>: UIViewRepresentable {
+    let supportsDrag: Bool
+    let payloadProvider: () -> VirtualAppWindowPayload
+    let onTap: () -> Void
+    let onOpenInNewWindow: () -> Void
+    let onReopenInVirtualDisplay: () -> Void
+    let onCopyPackageName: () -> Void
+    let secondaryActionTitle: String?
+    let onSecondaryAction: (() -> Void)?
+    let content: Content
+
+    init(
+        supportsDrag: Bool,
+        payloadProvider: @escaping () -> VirtualAppWindowPayload,
+        onTap: @escaping () -> Void,
+        onOpenInNewWindow: @escaping () -> Void,
+        onReopenInVirtualDisplay: @escaping () -> Void,
+        onCopyPackageName: @escaping () -> Void,
+        secondaryActionTitle: String? = nil,
+        onSecondaryAction: (() -> Void)? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.supportsDrag = supportsDrag
+        self.payloadProvider = payloadProvider
+        self.onTap = onTap
+        self.onOpenInNewWindow = onOpenInNewWindow
+        self.onReopenInVirtualDisplay = onReopenInVirtualDisplay
+        self.onCopyPackageName = onCopyPackageName
+        self.secondaryActionTitle = secondaryActionTitle
+        self.onSecondaryAction = onSecondaryAction
+        self.content = content()
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> HostingContainerView {
+        let container = HostingContainerView()
+        container.backgroundColor = .clear
+
+        let hosting = UIHostingController(rootView: content)
+        hosting.view.backgroundColor = .clear
+        hosting.view.translatesAutoresizingMaskIntoConstraints = false
+        container.hostingController = hosting
+        container.addSubview(hosting.view)
+
+        NSLayoutConstraint.activate([
+            hosting.view.topAnchor.constraint(equalTo: container.topAnchor),
+            hosting.view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            hosting.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            hosting.view.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        container.addGestureRecognizer(tap)
+
+        let contextMenu = UIContextMenuInteraction(delegate: context.coordinator)
+        container.addInteraction(contextMenu)
+
+        if supportsDrag {
+            let drag = UIDragInteraction(delegate: context.coordinator)
+            drag.isEnabled = true
+            container.addInteraction(drag)
+            container.dragInteraction = drag
+        }
+
+        return container
+    }
+
+    func updateUIView(_ uiView: HostingContainerView, context: Context) {
+        context.coordinator.parent = self
+        uiView.hostingController?.rootView = content
+        uiView.invalidateIntrinsicContentSize()
+    }
+
+    final class HostingContainerView: UIView {
+        var hostingController: UIHostingController<Content>?
+        var dragInteraction: UIDragInteraction?
+
+        override var intrinsicContentSize: CGSize {
+            hostingController?.sizeThatFits(in: CGSize(width: bounds.width > 0 ? bounds.width : 160, height: CGFloat.greatestFiniteMagnitude))
+                ?? super.intrinsicContentSize
+        }
+
+        override func sizeThatFits(_ size: CGSize) -> CGSize {
+            hostingController?.sizeThatFits(in: size) ?? super.sizeThatFits(size)
+        }
+    }
+
+    final class Coordinator: NSObject, UIDragInteractionDelegate, UIContextMenuInteractionDelegate {
+        var parent: NativeDraggableAppTileWrapper
+
+        init(parent: NativeDraggableAppTileWrapper) {
+            self.parent = parent
+        }
+
+        @objc func handleTap() {
+            parent.onTap()
+        }
+
+        // MARK: UIDragInteractionDelegate (Native iPadOS Desktop / Stage Manager Window Spawning)
+
+        func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
+            let freshPayload = parent.payloadProvider().withFreshWindowInstance()
+            let activity = freshPayload.toUserActivity()
+            let provider = NSItemProvider(object: activity)
+            provider.suggestedName = freshPayload.displayAppTitle
+
+            let item = UIDragItem(itemProvider: provider)
+            item.localObject = freshPayload
+            return [item]
+        }
+
+        func dragInteraction(_ interaction: UIDragInteraction, sessionIsRestrictedToDraggingApplication session: UIDragSession) -> Bool {
+            // CRITICAL: returning false allows dragging the item outside the app window onto the
+            // iPadOS desktop / Split View / Stage Manager to create a brand-new UIWindowScene.
+            false
+        }
+
+        func dragInteraction(_ interaction: UIDragInteraction, sessionAllowsMoveOperation session: UIDragSession) -> Bool {
+            true
+        }
+
+        func dragInteraction(_ interaction: UIDragInteraction, previewForLifting item: UIDragItem, session: UIDragSession) -> UITargetedDragPreview? {
+            guard let view = interaction.view else { return nil }
+            let params = UIDragPreviewParameters()
+            params.backgroundColor = .clear
+            params.visiblePath = UIBezierPath(roundedRect: view.bounds, cornerRadius: 16)
+            return UITargetedDragPreview(view: view, parameters: params)
+        }
+
+        // MARK: UIContextMenuInteractionDelegate
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configurationForMenuAtLocation location: CGPoint
+        ) -> UIContextMenuConfiguration? {
+            UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                guard let self else { return UIMenu(children: []) }
+                var actions: [UIMenuElement] = []
+
+                if UIApplication.shared.supportsMultipleScenes {
+                    actions.append(UIAction(
+                        title: NSLocalizedString("Open in New Window", comment: "Context menu"),
+                        image: UIImage(systemName: "macwindow.badge.plus")
+                    ) { _ in
+                        self.parent.onOpenInNewWindow()
+                    })
+                }
+
+                if let secondaryTitle = self.parent.secondaryActionTitle,
+                   let secondaryAction = self.parent.onSecondaryAction {
+                    actions.append(UIAction(
+                        title: secondaryTitle,
+                        image: UIImage(systemName: "arrow.triangle.2.circlepath")
+                    ) { _ in
+                        secondaryAction()
+                    })
+                } else if !UIApplication.shared.supportsMultipleScenes {
+                    actions.append(UIAction(
+                        title: NSLocalizedString("Open in Virtual Window", comment: "Context menu"),
+                        image: UIImage(systemName: "app.badge.checkmark")
+                    ) { _ in
+                        self.parent.onOpenInNewWindow()
+                    })
+                }
+
+                actions.append(UIAction(
+                    title: NSLocalizedString("Reopen in Virtual Display", comment: "Context menu"),
+                    image: UIImage(systemName: "arrow.uturn.forward.square")
+                ) { _ in
+                    self.parent.onReopenInVirtualDisplay()
+                })
+
+                let copyMenu = UIMenu(options: .displayInline, children: [
+                    UIAction(
+                        title: NSLocalizedString("Copy Package Name", comment: "Context menu"),
+                        image: UIImage(systemName: "doc.on.clipboard")
+                    ) { _ in
+                        self.parent.onCopyPackageName()
+                    }
+                ])
+                actions.append(copyMenu)
+
+                return UIMenu(children: actions)
+            }
+        }
+    }
+}
+
+// MARK: - Real Android App Icon View (with Clone Badge & Fallback)
+
+public struct RealAndroidAppIconView: View {
+    public let app: RemoteAndroidApp
+    public let serial: String
+    public let size: CGFloat
+
+    @ObservedObject private var iconCache = AndroidAppIconCache.shared
+
+    public init(app: RemoteAndroidApp, serial: String, size: CGFloat) {
+        self.app = app
+        self.serial = serial
+        self.size = size
+    }
+
+    public var body: some View {
+        let _ = iconCache.revision
+        let cachedImage = iconCache.cachedIcon(forPackage: app.packageName)
+
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let uiImage = cachedImage {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: size, height: size)
+                        .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                            .fill(AppBadgeColorPalette.gradient(for: app.packageName))
+                            .frame(width: size, height: size)
+                        if let symbol = AppBadgeColorPalette.symbolName(for: app.packageName, isSystemApp: app.isSystemApp) {
+                            Image(systemName: symbol)
+                                .font(.system(size: size * 0.42, weight: .semibold))
+                                .foregroundColor(.white)
+                        } else {
+                            Text(String(app.displayName.prefix(1)).uppercased())
+                                .font(.system(size: size * 0.44, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                        }
+                    }
+                }
+            }
+
+            // Distinct Dual-App / Work Profile badge overlay for non-primary userId
+            if app.isClonedProfile {
+                ZStack {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: max(18, size * 0.34), height: max(18, size * 0.34))
+                        .overlay(
+                            Circle()
+                                .stroke(Color(UIColor.secondarySystemGroupedBackground), lineWidth: 2)
+                        )
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: max(9, size * 0.16), weight: .bold))
+                        .foregroundColor(.white)
+                }
+                .offset(x: 3, y: 3)
+            }
+        }
+        .onAppear {
+            iconCache.requestIconIfNeeded(packageName: app.packageName, userId: app.userId, serial: serial)
+        }
+    }
+}
+
+// MARK: - DeviceAppLauncherView
+
 public struct DeviceAppLauncherView: View {
     public let sessionID: UUID
     public let host: String
@@ -30,20 +299,23 @@ public struct DeviceAppLauncherView: View {
     public let deviceDisplayName: String
     public let useTailscale: Bool
     public let mode: DeviceAppLauncherMode
+    public let showsDoneButton: Bool
     public let onDismiss: () -> Void
 
     @ObservedObject private var windowTracker = NativeVirtualAppWindowTracker.shared
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ObservedObject private var prefs = MultiWindowPreferencesStore.shared
 
     @State private var apps: [RemoteAndroidApp] = []
+    @State private var detectedUsers: [AndroidUserProfile] = []
+    @State private var resolvedSerial: String = ""
     @State private var isLoading: Bool = false
     @State private var errorMessage: String? = nil
     @State private var searchText: String = ""
-    @State private var showSystemApps: Bool = false
+    @State private var showSystemApps: Bool = MultiWindowPreferencesStore.shared.showSystemAppsByDefault
     @State private var forceReopenInVirtualDisplay: Bool = true
-    @State private var isGridLayout: Bool = UIDevice.current.userInterfaceIdiom == .pad
     @State private var inlinePresentedPayload: VirtualAppWindowPayload? = nil
     @State private var recentPackages: [String] = RemoteAppLaunchService.shared.recentPackages
+    @State private var showLauncherSettingsSheet: Bool = false
 
     private var supportsMultiWindow: Bool {
         UIApplication.shared.supportsMultipleScenes
@@ -54,18 +326,34 @@ public struct DeviceAppLauncherView: View {
         return false
     }
 
+    private var activeSerial: String {
+        resolvedSerial.isEmpty ? "\(host):\(port)" : resolvedSerial
+    }
+
     private var filteredApps: [RemoteAndroidApp] {
         RemoteAppListParser.filter(
             apps: apps,
             query: searchText,
             includeSystemApps: showSystemApps,
-            recentPackageNames: recentPackages
+            recentPackageNames: recentPackages,
+            includeClonedUsers: prefs.showClonedUsers,
+            sortOrder: prefs.launcherSortOrder
         )
     }
 
     private var recentApps: [RemoteAndroidApp] {
-        let lookup = Dictionary(uniqueKeysWithValues: apps.map { ($0.packageName, $0) })
+        var lookup: [String: RemoteAndroidApp] = [:]
+        for app in apps {
+            lookup[app.id] = app
+            if app.userId == 0 {
+                lookup[app.packageName] = app
+            }
+        }
         return recentPackages.compactMap { lookup[$0] }
+    }
+
+    private var clonedAppCount: Int {
+        apps.filter { $0.isClonedProfile && (showSystemApps || !$0.isSystemApp) }.count
     }
 
     public init(
@@ -75,7 +363,8 @@ public struct DeviceAppLauncherView: View {
         deviceDisplayName: String,
         useTailscale: Bool = false,
         mode: DeviceAppLauncherMode = .multiWindowLauncher,
-        onDismiss: @escaping () -> Void
+        showsDoneButton: Bool = false,
+        onDismiss: @escaping () -> Void = {}
     ) {
         self.sessionID = sessionID
         self.host = host
@@ -83,47 +372,44 @@ public struct DeviceAppLauncherView: View {
         self.deviceDisplayName = deviceDisplayName
         self.useTailscale = useTailscale
         self.mode = mode
+        self.showsDoneButton = showsDoneButton
         self.onDismiss = onDismiss
     }
 
     public var body: some View {
-        NavigationView {
-            Group {
-                if isLoading && apps.isEmpty {
-                    loadingStateView
-                } else if let error = errorMessage, apps.isEmpty {
-                    errorStateView(error)
-                } else {
-                    contentScrollView
-                }
+        Group {
+            if isLoading && apps.isEmpty {
+                loadingStateView
+            } else if let error = errorMessage, apps.isEmpty {
+                errorStateView(error)
+            } else {
+                contentScrollView
             }
-            .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .searchable(text: $searchText, prompt: Text("Search app name or package"))
-            .navigationTitle(isSwitchMode ? Text("Switch App") : Text(deviceDisplayName.isEmpty ? NSLocalizedString("Android Apps", comment: "Android apps title") : deviceDisplayName))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarLeading) {
-                    Button {
-                        ScrcpyHaptics.lightImpact()
-                        loadApps(forceRefresh: true)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(isLoading)
-                    .accessibilityLabel(Text("Refresh Apps"))
-
-                    Button {
-                        ScrcpyHaptics.selectionChanged()
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isGridLayout.toggle()
-                        }
-                    } label: {
-                        Image(systemName: isGridLayout ? "list.bullet" : "square.grid.2x2")
-                    }
-                    .accessibilityLabel(Text(isGridLayout ? "List View" : "Grid View"))
+        }
+        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+        .searchable(text: $searchText, prompt: Text("Search app name or package"))
+        .navigationTitle(isSwitchMode ? Text("Switch App") : Text(deviceDisplayName.isEmpty ? NSLocalizedString("Android Apps", comment: "Android apps title") : deviceDisplayName))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    loadApps(forceRefresh: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
+                .disabled(isLoading)
+                .accessibilityLabel(Text("Refresh Apps"))
 
-                ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    showLauncherSettingsSheet = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel(Text("App List & Floating Controls Settings"))
+
+                if showsDoneButton {
                     Button("Done") {
                         onDismiss()
                     }
@@ -131,12 +417,28 @@ public struct DeviceAppLauncherView: View {
                 }
             }
         }
-        .navigationViewStyle(StackNavigationViewStyle())
         .onAppear {
             recentPackages = RemoteAppLaunchService.shared.recentPackages
+            showSystemApps = prefs.showSystemAppsByDefault
             if apps.isEmpty {
                 loadApps(forceRefresh: false)
             }
+        }
+        .onChange(of: prefs.showSystemAppsByDefault) { newValue in
+            showSystemApps = newValue
+        }
+        .sheet(isPresented: $showLauncherSettingsSheet) {
+            NavigationView {
+                MultiWindowAndLauncherSettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") {
+                                showLauncherSettingsSheet = false
+                            }
+                        }
+                    }
+            }
+            .navigationViewStyle(StackNavigationViewStyle())
         }
         .fullScreenCover(item: $inlinePresentedPayload) { payload in
             NativeVirtualAppWindowView(
@@ -149,33 +451,45 @@ public struct DeviceAppLauncherView: View {
         }
     }
 
-    // MARK: - Main Content
+    // MARK: - Main Scroll Content
 
     private var contentScrollView: some View {
         GeometryReader { geometry in
             let isPad = UIDevice.current.userInterfaceIdiom == .pad
-            let columnCount = max(3, min(6, Int((geometry.size.width - 32) / (isPad ? 116 : 96))))
-            let columns = Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: columnCount)
+            let idealW = prefs.launcherGridDensity.idealTileWidth(isPad: isPad)
+            let columnCount = max(3, min(8, Int((geometry.size.width - 32) / idealW)))
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: columnCount)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     if supportsMultiWindow && !isSwitchMode {
                         multiWindowDragTipBanner
                     }
 
-                    optionsBar
+                    compactOptionsRow
 
-                    if !recentApps.isEmpty && searchText.isEmpty {
+                    if !recentApps.isEmpty && searchText.isEmpty && prefs.launcherSortOrder == .recentFirst {
                         recentAppsSection
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(String(format: NSLocalizedString("Android Apps (%d)", comment: "App count header"), filteredApps.count))
                                 .font(.footnote.weight(.semibold))
                                 .foregroundColor(.secondary)
                                 .textCase(.uppercase)
+
+                            if clonedAppCount > 0 && prefs.showClonedUsers {
+                                Text(String(format: NSLocalizedString("%d Cloned", comment: "Cloned app count badge"), clonedAppCount))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                            }
+
                             Spacer()
+
                             if windowTracker.activeCount > 0 && !isSwitchMode {
                                 Label(
                                     String(format: NSLocalizedString("%d Active Windows", comment: "Active virtual windows count"), windowTracker.activeCount),
@@ -193,8 +507,8 @@ public struct DeviceAppLauncherView: View {
                                 .foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .center)
                                 .padding(.vertical, 32)
-                        } else if isGridLayout {
-                            LazyVGrid(columns: columns, spacing: 16) {
+                        } else if prefs.launcherLayoutStyle == .grid {
+                            LazyVGrid(columns: columns, spacing: 14) {
                                 ForEach(filteredApps) { app in
                                     appGridTile(app)
                                 }
@@ -209,7 +523,7 @@ public struct DeviceAppLauncherView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.vertical, 12)
             }
         }
     }
@@ -217,14 +531,14 @@ public struct DeviceAppLauncherView: View {
     private var multiWindowDragTipBanner: some View {
         HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(Color.accentColor.opacity(0.16))
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
                 Image(systemName: "hand.draw.fill")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.accentColor)
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text("Drag Apps to iPad Desktop")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.primary)
@@ -234,17 +548,17 @@ public struct DeviceAppLauncherView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(12)
+        .padding(11)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
         )
     }
 
-    private var optionsBar: some View {
-        VStack(spacing: 10) {
+    private var compactOptionsRow: some View {
+        VStack(spacing: 8) {
             Toggle(isOn: $forceReopenInVirtualDisplay) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text("Reopen in Virtual Display")
                         .font(.subheadline.weight(.medium))
                     Text("Restart apps already open on the phone's main screen so they move into this virtual window.")
@@ -252,22 +566,22 @@ public struct DeviceAppLauncherView: View {
                         .foregroundColor(.secondary)
                 }
             }
-
             Divider()
-
-            Toggle("Show System Apps", isOn: $showSystemApps)
-                .font(.subheadline.weight(.medium))
+            HStack {
+                Toggle("Show System Apps", isOn: $showSystemApps)
+                    .font(.subheadline.weight(.medium))
+            }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
         )
     }
 
     private var recentAppsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("Recently Opened")
                 .font(.footnote.weight(.semibold))
                 .foregroundColor(.secondary)
@@ -275,199 +589,129 @@ public struct DeviceAppLauncherView: View {
                 .padding(.horizontal, 4)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     ForEach(recentApps.prefix(10)) { app in
-                        appGridTile(app, compactWidth: 82)
+                        appGridTile(app, fixedWidth: 88)
                     }
                 }
                 .padding(.horizontal, 2)
-                .padding(.vertical, 4)
+                .padding(.vertical, 2)
             }
         }
     }
 
-    // MARK: - App Grid Tile & List Row (with Native iPadOS `.onDrag` Scene Creation)
+    // MARK: - Draggable Grid Tile & List Row (Native UIKit UIDragInteraction)
 
-    @ViewBuilder
-    private func appGridTile(_ app: RemoteAndroidApp, compactWidth: CGFloat? = nil) -> some View {
-        let tile = Button {
-            handleAppAction(app)
-        } label: {
-            VStack(spacing: 8) {
-                appIconBadge(for: app, size: 58)
-                    .shadow(color: .black.opacity(0.14), radius: 5, y: 3)
+    private func appGridTile(_ app: RemoteAndroidApp, fixedWidth: CGFloat? = nil) -> some View {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let iconSide = fixedWidth != nil ? 52 : prefs.launcherGridDensity.iconSize(isPad: isPad)
+        let showPkg = (fixedWidth == nil && prefs.showPackageSubtitle)
+        let cardHeight: CGFloat = iconSide + (showPkg ? 62 : 48)
 
-                VStack(spacing: 2) {
-                    Text(app.displayName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                    if compactWidth == nil {
-                        Text(app.packageName)
-                            .font(.system(size: 9).monospaced())
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+        let visualContent = VStack(spacing: 7) {
+            RealAndroidAppIconView(app: app, serial: activeSerial, size: iconSide)
+                .shadow(color: .black.opacity(0.14), radius: 5, y: 3)
+
+            VStack(spacing: 2) {
+                Text(app.fullDisplayName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                if showPkg {
+                    Text(app.packageName)
+                        .font(.system(size: 9).monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-            .frame(width: compactWidth)
-            .frame(maxWidth: compactWidth == nil ? .infinity : nil)
-            .padding(.vertical, 10)
-            .padding(.horizontal, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color(UIColor.secondarySystemGroupedBackground))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .contextMenu {
-            appContextMenu(for: app)
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.vertical, 9)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
+        )
 
-        if supportsMultiWindow {
-            tile.onDrag {
-                makePayload(for: app).toItemProvider()
-            } preview: {
-                appDragPreview(for: app)
-            }
-        } else {
-            tile
+        return NativeDraggableAppTileWrapper(
+            supportsDrag: supportsMultiWindow && !isSwitchMode,
+            payloadProvider: { makePayload(for: app) },
+            onTap: { handleAppAction(app) },
+            onOpenInNewWindow: { openInNewWindow(app, forceStop: forceReopenInVirtualDisplay) },
+            onReopenInVirtualDisplay: { openInNewWindow(app, forceStop: true) },
+            onCopyPackageName: { UIPasteboard.general.string = app.packageName },
+            secondaryActionTitle: isSwitchMode ? NSLocalizedString("Switch in This Window", comment: "Switch app") : nil,
+            onSecondaryAction: isSwitchMode ? { handleAppAction(app) } : nil
+        ) {
+            visualContent
         }
+        .frame(width: fixedWidth, height: cardHeight)
     }
 
-    @ViewBuilder
     private func appListRow(_ app: RemoteAndroidApp) -> some View {
-        let row = Button {
-            handleAppAction(app)
-        } label: {
-            HStack(spacing: 12) {
-                appIconBadge(for: app, size: 42)
+        let visualContent = HStack(spacing: 12) {
+            RealAndroidAppIconView(app: app, serial: activeSerial, size: 42)
 
-                VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
                     Text(app.displayName)
                         .font(.body.weight(.medium))
                         .foregroundColor(.primary)
                         .lineLimit(1)
-                    Text(app.packageName)
+
+                    if app.isClonedProfile {
+                        Text(app.userLabel ?? NSLocalizedString("Clone", comment: "Clone badge"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.15), in: Capsule())
+                    }
+                }
+
+                if prefs.showPackageSubtitle {
+                    Text(app.isClonedProfile ? "\(app.packageName) · user \(app.userId)" : app.packageName)
                         .font(.caption.monospaced())
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
-
-                Spacer(minLength: 8)
-
-                if supportsMultiWindow && !isSwitchMode {
-                    Image(systemName: "macwindow.badge.plus")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.accentColor)
-                } else {
-                    Image(systemName: "arrow.up.forward.app")
-                        .font(.subheadline)
-                        .foregroundColor(.accentColor)
-                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(UIColor.secondarySystemGroupedBackground))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            appContextMenu(for: app)
-        }
 
-        if supportsMultiWindow {
-            row.onDrag {
-                makePayload(for: app).toItemProvider()
-            } preview: {
-                appDragPreview(for: app)
-            }
-        } else {
-            row
-        }
-    }
+            Spacer(minLength: 8)
 
-    private func appIconBadge(for app: RemoteAndroidApp, size: CGFloat) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                .fill(AppBadgeColorPalette.gradient(for: app.packageName))
-                .frame(width: size, height: size)
-
-            if let symbol = AppBadgeColorPalette.symbolName(for: app.packageName, isSystemApp: app.isSystemApp) {
-                Image(systemName: symbol)
-                    .font(.system(size: size * 0.42, weight: .semibold))
-                    .foregroundColor(.white)
-            } else {
-                Text(String(app.displayName.prefix(1)).uppercased())
-                    .font(.system(size: size * 0.44, weight: .bold, design: .rounded))
-                    .foregroundColor(.white)
-            }
-        }
-    }
-
-    private func appDragPreview(for app: RemoteAndroidApp) -> some View {
-        HStack(spacing: 10) {
-            appIconBadge(for: app, size: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(app.displayName)
+            if supportsMultiWindow && !isSwitchMode {
+                Image(systemName: "macwindow.badge.plus")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.primary)
-                Text("Drop to open window")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(.accentColor)
+            } else {
+                Image(systemName: "arrow.up.forward.app")
+                    .font(.subheadline)
+                    .foregroundColor(.accentColor)
             }
-            .padding(.trailing, 8)
         }
-        .padding(8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(UIColor.secondarySystemBackground))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
         )
-    }
 
-    @ViewBuilder
-    private func appContextMenu(for app: RemoteAndroidApp) -> some View {
-        if supportsMultiWindow {
-            Button {
-                openInNewWindow(app, forceStop: forceReopenInVirtualDisplay)
-            } label: {
-                Label("Open in New Window", systemImage: "macwindow.badge.plus")
-            }
+        return NativeDraggableAppTileWrapper(
+            supportsDrag: supportsMultiWindow && !isSwitchMode,
+            payloadProvider: { makePayload(for: app) },
+            onTap: { handleAppAction(app) },
+            onOpenInNewWindow: { openInNewWindow(app, forceStop: forceReopenInVirtualDisplay) },
+            onReopenInVirtualDisplay: { openInNewWindow(app, forceStop: true) },
+            onCopyPackageName: { UIPasteboard.general.string = app.packageName },
+            secondaryActionTitle: isSwitchMode ? NSLocalizedString("Switch in This Window", comment: "Switch app") : nil,
+            onSecondaryAction: isSwitchMode ? { handleAppAction(app) } : nil
+        ) {
+            visualContent
         }
-
-        if case .switchInsideExistingWindow(let onSelect) = mode {
-            Button {
-                onSelect(app, forceReopenInVirtualDisplay)
-            } label: {
-                Label("Switch in This Window", systemImage: "arrow.triangle.2.circlepath")
-            }
-        } else if !supportsMultiWindow {
-            Button {
-                openInNewWindow(app, forceStop: forceReopenInVirtualDisplay)
-            } label: {
-                Label("Open in Virtual Window", systemImage: "app.badge.checkmark")
-            }
-        }
-
-        Button {
-            openInNewWindow(app, forceStop: true)
-        } label: {
-            Label("Reopen in Virtual Display", systemImage: "arrow.uturn.forward.square")
-        }
-
-        Divider()
-
-        Button {
-            UIPasteboard.general.string = app.packageName
-        } label: {
-            Label("Copy Package Name", systemImage: "doc.on.clipboard")
-        }
+        .frame(height: prefs.showPackageSubtitle ? 64 : 58)
     }
 
     // MARK: - Loading & Error States
@@ -503,7 +747,7 @@ public struct DeviceAppLauncherView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Actions & Independent Socket App Discovery
+    // MARK: - Actions & Multi-User + Real Labels + APK Path Discovery
 
     private func makePayload(for app: RemoteAndroidApp, forceStop: Bool? = nil) -> VirtualAppWindowPayload {
         VirtualAppWindowPayload(
@@ -514,13 +758,16 @@ public struct DeviceAppLauncherView: View {
             appLabel: app.displayName,
             deviceDisplayName: deviceDisplayName,
             useTailscale: useTailscale,
-            forceStopBeforeStart: forceStop ?? forceReopenInVirtualDisplay
+            forceStopBeforeStart: forceStop ?? forceReopenInVirtualDisplay,
+            userId: app.userId,
+            userLabel: app.userLabel,
+            launcherActivity: app.launcherActivity
         )
     }
 
     private func handleAppAction(_ app: RemoteAndroidApp) {
         ScrcpyHaptics.mediumImpact()
-        RemoteAppLaunchService.shared.recordRecent(packageName: app.packageName)
+        RemoteAppLaunchService.shared.recordRecent(packageName: app.id)
         recentPackages = RemoteAppLaunchService.shared.recentPackages
 
         switch mode {
@@ -533,7 +780,7 @@ public struct DeviceAppLauncherView: View {
 
     private func openInNewWindow(_ app: RemoteAndroidApp, forceStop: Bool) {
         let payload = makePayload(for: app, forceStop: forceStop)
-        RemoteAppLaunchService.shared.recordRecent(packageName: app.packageName)
+        RemoteAppLaunchService.shared.recordRecent(packageName: app.id)
         recentPackages = RemoteAppLaunchService.shared.recentPackages
 
         MultiWindowVirtualAppOpener.open(payload: payload) { fallbackPayload in
@@ -557,6 +804,9 @@ public struct DeviceAppLauncherView: View {
                let netInfo = await SessionNetworking.shared.getConnectionInfo(for: saved) {
                 effectiveSerial = "\(netInfo.host):\(netInfo.port)"
             }
+            await MainActor.run {
+                self.resolvedSerial = effectiveSerial
+            }
 
             DispatchQueue.global(qos: .userInitiated).async {
                 let adb = ADBClient.shared()
@@ -569,7 +819,7 @@ public struct DeviceAppLauncherView: View {
                 }
                 let listenPort = Int(adb.listenPort)
 
-                // Fast transport check; connect via ADB only if device isn't already attached
+                // Fast reachability check via independent TCP socket; connect only if needed
                 var connected = false
                 if let probe = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 2.5) {
                     defer { probe.close() }
@@ -582,29 +832,57 @@ public struct DeviceAppLauncherView: View {
                     _ = adb.executeADBCommand(["connect", effectiveSerial], returnCode: &rc)
                 }
 
-                // Query apps via lock-free independent ADB sockets so running virtual app windows never stutter
-                let launcherOut = Self.runShellQuery(
-                    serial: effectiveSerial,
-                    listenPort: listenPort,
-                    command: "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
-                )
-                let thirdPartyOut = Self.runShellQuery(
-                    serial: effectiveSerial,
-                    listenPort: listenPort,
-                    command: "pm list packages -3"
-                )
+                // 1. Discover ALL Android users (Owner=0, Cloned/Parallel/Dual=999, Work Profile=10/11, etc.)
+                let usersOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list users 2>/dev/null")
+                let users = RemoteAppListParser.parseUsers(pmListUsersOutput: usersOut)
 
-                let parsed = RemoteAppListParser.parse(
-                    launcherActivitiesOutput: launcherOut,
-                    thirdPartyPackagesOutput: thirdPartyOut
-                )
+                // 2. Fetch APK paths in one shot so real icon extraction skips per-app `pm path` roundtrips
+                let pathsOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list packages -f 2>/dev/null")
+                let apkPathMap = RemoteAppListParser.parsePackageAPKPaths(pathsOut)
+                AndroidAppIconCache.shared.registerAPKPaths(apkPathMap, forSerial: effectiveSerial)
+
+                // 3. Query true localized app names via scrcpy-server `list_apps=true` if jar is deployed
+                var localizedLabels: [String: String] = [:]
+                if (try? NativeScrcpyServerDeployer.shared.ensureDeviceReadyAndServerDeployed(serial: effectiveSerial, listenPort: listenPort)) != nil {
+                    let listAppsCmd = "CLASSPATH=\(ScrcpyV4ServerLaunchConfig.deviceJarPath) app_process / com.genymobile.scrcpy.Server \(ScrcpyV4ServerLaunchConfig.serverVersion) list_apps=true cleanup=false 2>/dev/null"
+                    let listAppsOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: listAppsCmd, timeoutSeconds: 8.0)
+                    localizedLabels = RemoteAppListParser.parseScrcpyListAppsLabels(listAppsOut)
+                }
+
+                // 4. Query launcher activities + third-party packages for EVERY user profile
+                var allApps: [RemoteAndroidApp] = []
+                for user in users {
+                    let launcherCmd = "cmd package query-activities --brief --user \(user.userId) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null"
+                    let thirdPartyCmd = "pm list packages -3 --user \(user.userId) 2>/dev/null"
+                    let launcherOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: launcherCmd)
+                    let thirdPartyOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: thirdPartyCmd)
+
+                    // For secondary users (e.g. 999 clone), also register their APK paths if any differ
+                    if user.userId != 0 {
+                        let userPathsOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list packages -f --user \(user.userId) 2>/dev/null")
+                        let userPaths = RemoteAppListParser.parsePackageAPKPaths(userPathsOut)
+                        if !userPaths.isEmpty {
+                            AndroidAppIconCache.shared.registerAPKPaths(userPaths, forSerial: effectiveSerial)
+                        }
+                    }
+
+                    let parsedUserApps = RemoteAppListParser.parse(
+                        launcherActivitiesOutput: launcherOut,
+                        thirdPartyPackagesOutput: thirdPartyOut,
+                        userId: user.userId,
+                        userLabel: user.localizedBadgeName,
+                        localizedLabels: localizedLabels
+                    )
+                    allApps.append(contentsOf: parsedUserApps)
+                }
 
                 DispatchQueue.main.async {
                     self.isLoading = false
-                    if parsed.isEmpty {
+                    self.detectedUsers = users
+                    if allApps.isEmpty {
                         self.errorMessage = NSLocalizedString("Unable to retrieve installed apps from the device. Make sure ADB debugging is connected and authorized.", comment: "Remote app list empty error")
                     } else {
-                        self.apps = parsed
+                        self.apps = allApps
                         self.errorMessage = nil
                     }
                 }
@@ -612,8 +890,13 @@ public struct DeviceAppLauncherView: View {
         }
     }
 
-    private static func runShellQuery(serial: String, listenPort: Int, command: String) -> String {
-        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 6.0) else {
+    private static func runShellQuery(
+        serial: String,
+        listenPort: Int,
+        command: String,
+        timeoutSeconds: Double = 6.0
+    ) -> String {
+        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: timeoutSeconds) else {
             return ""
         }
         defer { sock.close() }

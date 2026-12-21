@@ -52,9 +52,39 @@ private struct MainHubSceneActivationConfigurator: UIViewRepresentable {
     }
 }
 
-/// Routes each iPadOS / iOS `UIWindowScene` either to the main Scrcpy hub or to a
-/// dedicated standalone `NativeVirtualAppWindowView` spawned via Drag & Drop or
-/// `requestSceneSessionActivation(userActivity:)`.
+/// Dedicated root view for the secondary `WindowGroup` that exclusively hosts dragged-out
+/// or programmatically spawned independent virtual Android app windows on iPadOS.
+private struct DedicatedVirtualAppSceneHostView: View {
+    @State private var payload: VirtualAppWindowPayload? = nil
+
+    var body: some View {
+        Group {
+            if let payload {
+                NativeVirtualAppWindowView(
+                    payload: payload,
+                    isDedicatedWindowScene: true,
+                    onDismissInline: {
+                        self.payload = nil
+                    }
+                )
+            } else {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    ProgressView()
+                        .tint(.white)
+                }
+            }
+        }
+        .onContinueUserActivity(VirtualAppWindowPayload.activityType) { activity in
+            if let decoded = VirtualAppWindowPayload(userActivity: activity) {
+                payload = decoded
+            }
+        }
+    }
+}
+
+/// Routes each iPadOS / iOS `UIWindowScene` either to the main Scrcpy hub or (fallback)
+/// to a standalone `NativeVirtualAppWindowView` when a user activity lands on the default group.
 private struct SceneRootRouterView: View {
     @EnvironmentObject private var appSettings: AppSettings
     @EnvironmentObject private var schemeManager: AppSchemeManagerV2
@@ -128,18 +158,12 @@ struct Scrcpy_RemoteApp: App {
         // (logs, view tree, sessions/actions CRUD; GET / for method help)
         DebugHarnessServer.shared.start()
         #endif
-        // Wire up the silent-audio keep-alive observer (no-op until a
-        // session connects). Required because SDL's default AVAudioSession
-        // category is .ambient, which iOS immediately suspends in
-        // background even with UIBackgroundModes=audio.
         BackgroundKeepAliveManager.shared.setup()
-
-        // Register UNUserNotificationCenterDelegate and foreground observers
-        // for SCMC remote-camera auto-follow background notification resume.
         RemoteCameraOverlayController.shared.configureLifecycleAndNotifications()
     }
 
     var body: some Scene {
+        // Primary hub window group
         WindowGroup {
             SceneRootRouterView(
                 onInitializeAppServices: {
@@ -160,21 +184,25 @@ struct Scrcpy_RemoteApp: App {
             .environmentObject(appSettings)
             .environmentObject(schemeManager)
         }
-        .handlesExternalEvents(matching: Set(arrayLiteral: "*", VirtualAppWindowPayload.activityType))
+        .handlesExternalEvents(matching: Set(arrayLiteral: "scrcpy-main-hub"))
+
+        // Dedicated secondary WindowGroup specifically matched by dragged-out NSUserActivity
+        // items on iPadOS Stage Manager / Split View / Freeform Desktop windowing.
+        WindowGroup(id: VirtualAppWindowPayload.sceneGroupID) {
+            DedicatedVirtualAppSceneHostView()
+        }
+        .handlesExternalEvents(matching: Set(arrayLiteral: "*", VirtualAppWindowPayload.activityType, VirtualAppWindowPayload.sceneGroupID))
     }
 
     private func initializeLogManager() {
-        // 同步日志管理器和设置的状态
         logManager.toggleLogging(appSettings.loggingEnabled)
     }
 
     private func initializeLiveActivitySupport() {
-        // 检查 Live Activity 支持
         if #available(iOS 16.1, *) {
             let authInfo = ActivityAuthorizationInfo()
             print("🎭 [App] Live Activity authorization status: \(authInfo.areActivitiesEnabled)")
 
-            // 清理任何遗留的 Live Activities
             Task {
                 for activity in Activity<ScrcpyLiveActivityAttributes>.activities {
                     await activity.end(dismissalPolicy: .immediate)

@@ -59,6 +59,7 @@ struct MainContentView: View {
     @State private var isNewActionPresented = false
     @State private var editingSession: ScrcpySession? = nil
     @State private var appLauncherSession: ScrcpySession? = nil
+    @State private var isAppLauncherPushed: Bool = false
     @State private var savedSessions: [ScrcpySession] = []
     @State private var currentStatusMessage: String?
     @State private var isNavigationBarHidden: Bool = false
@@ -225,6 +226,7 @@ struct MainContentView: View {
                 onOpenAppLauncher: { session in
                     ScrcpyHaptics.lightImpact()
                     appLauncherSession = session
+                    isAppLauncherPushed = true
                 },
                 onEditSession: { session in
                     print("Editing session:", session.title)
@@ -455,19 +457,25 @@ struct MainContentView: View {
                             .environmentObject(appSettings)
                             .adaptiveIPadSheetSizing()
                     }
-                    .sheet(item: $appLauncherSession) { item in
-                        DeviceAppLauncherView(
-                            sessionID: item.sessionModel.id,
-                            host: item.sessionModel.hostReal,
-                            port: item.sessionModel.port,
-                            deviceDisplayName: item.title,
-                            useTailscale: item.sessionModel.useTailscale,
-                            mode: .multiWindowLauncher,
-                            onDismiss: {
-                                appLauncherSession = nil
-                            }
-                        )
-                        .adaptiveIPadSheetSizing()
+                    // Push inside root NavigationStack (NOT modal .sheet) so iPadOS native
+                    // UIDragInteraction can drag Android app icons directly onto the desktop
+                    // or Split View to spawn independent windows!
+                    .navigationDestination(isPresented: $isAppLauncherPushed) {
+                        if let item = appLauncherSession {
+                            DeviceAppLauncherView(
+                                sessionID: item.sessionModel.id,
+                                host: item.sessionModel.hostReal,
+                                port: item.sessionModel.port,
+                                deviceDisplayName: item.title,
+                                useTailscale: item.sessionModel.useTailscale,
+                                mode: .multiWindowLauncher,
+                                showsDoneButton: false,
+                                onDismiss: {
+                                    isAppLauncherPushed = false
+                                    appLauncherSession = nil
+                                }
+                            )
+                        }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .startSchemeConnection)) { notification in
                         guard let session = notification.userInfo?["session"] as? ScrcpySessionModel else {
@@ -645,17 +653,21 @@ struct MainContentView: View {
                             .adaptiveIPadSheetSizing()
                     }
                     .sheet(item: $appLauncherSession) { item in
-                        DeviceAppLauncherView(
-                            sessionID: item.sessionModel.id,
-                            host: item.sessionModel.hostReal,
-                            port: item.sessionModel.port,
-                            deviceDisplayName: item.title,
-                            useTailscale: item.sessionModel.useTailscale,
-                            mode: .multiWindowLauncher,
-                            onDismiss: {
-                                appLauncherSession = nil
-                            }
-                        )
+                        NavigationView {
+                            DeviceAppLauncherView(
+                                sessionID: item.sessionModel.id,
+                                host: item.sessionModel.hostReal,
+                                port: item.sessionModel.port,
+                                deviceDisplayName: item.title,
+                                useTailscale: item.sessionModel.useTailscale,
+                                mode: .multiWindowLauncher,
+                                showsDoneButton: true,
+                                onDismiss: {
+                                    appLauncherSession = nil
+                                }
+                            )
+                        }
+                        .navigationViewStyle(StackNavigationViewStyle())
                         .adaptiveIPadSheetSizing()
                     }
                     .onAppear {

@@ -1,0 +1,374 @@
+//
+//  MultiWindowPreferences.swift
+//  Scrcpy Remote
+//
+//  Persistent user preferences for:
+//  1. Android App Launcher layout, grid density, sort order, cloned/multi-user visibility,
+//     system apps default, and package subtitle display (configured in Settings).
+//  2. Multi-Window Floating Control Overlay: expand direction (horizontal / vertical) and
+//     customizable Level-1 controls (remaining items automatically flow into Level-2 drawer).
+//
+
+import Foundation
+import SwiftUI
+
+// MARK: - 1. App Launcher Customization Enums
+
+public enum AppLauncherLayoutStyle: String, Codable, CaseIterable, Identifiable {
+    case grid = "grid"
+    case list = "list"
+
+    public var id: String { rawValue }
+
+    public var localizedTitle: String {
+        switch self {
+        case .grid:
+            return NSLocalizedString("Grid View", comment: "App launcher layout option")
+        case .list:
+            return NSLocalizedString("List View", comment: "App launcher layout option")
+        }
+    }
+}
+
+public enum AppLauncherGridDensity: String, Codable, CaseIterable, Identifiable {
+    case compact = "compact"
+    case standard = "standard"
+    case large = "large"
+
+    public var id: String { rawValue }
+
+    public var localizedTitle: String {
+        switch self {
+        case .compact:
+            return NSLocalizedString("Compact (More Columns)", comment: "App launcher grid density")
+        case .standard:
+            return NSLocalizedString("Standard (Recommended)", comment: "App launcher grid density")
+        case .large:
+            return NSLocalizedString("Large Icons", comment: "App launcher grid density")
+        }
+    }
+
+    public func idealTileWidth(isPad: Bool) -> CGFloat {
+        switch self {
+        case .compact:
+            return isPad ? 92 : 76
+        case .standard:
+            return isPad ? 114 : 94
+        case .large:
+            return isPad ? 144 : 118
+        }
+    }
+
+    public func iconSize(isPad: Bool) -> CGFloat {
+        switch self {
+        case .compact:
+            return isPad ? 48 : 42
+        case .standard:
+            return isPad ? 58 : 52
+        case .large:
+            return isPad ? 72 : 62
+        }
+    }
+}
+
+public enum AppLauncherSortOrder: String, Codable, CaseIterable, Identifiable {
+    case recentFirst = "recent_first"
+    case nameAscending = "name_asc"
+    case packageNameAscending = "package_asc"
+
+    public var id: String { rawValue }
+
+    public var localizedTitle: String {
+        switch self {
+        case .recentFirst:
+            return NSLocalizedString("Recently Used First", comment: "App launcher sort order")
+        case .nameAscending:
+            return NSLocalizedString("App Name (A-Z)", comment: "App launcher sort order")
+        case .packageNameAscending:
+            return NSLocalizedString("Package Name (A-Z)", comment: "App launcher sort order")
+        }
+    }
+}
+
+// MARK: - 2. Floating Menu Customization Enums
+
+public enum FloatingMenuExpandDirection: String, Codable, CaseIterable, Identifiable {
+    case horizontal = "horizontal"
+    case vertical = "vertical"
+
+    public var id: String { rawValue }
+
+    public var localizedTitle: String {
+        switch self {
+        case .horizontal:
+            return NSLocalizedString("Horizontal", comment: "Floating menu expand direction")
+        case .vertical:
+            return NSLocalizedString("Vertical", comment: "Floating menu expand direction")
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .horizontal:
+            return "rectangle.split.3x1"
+        case .vertical:
+            return "rectangle.split.1x2"
+        }
+    }
+}
+
+public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
+    case back = "back"
+    case home = "home"
+    case recents = "recents"
+    case rotate = "rotate"
+    case switchApp = "switch_app"
+    case textInput = "text_input"
+    case pasteClipboard = "paste_clipboard"
+    case screenshot = "screenshot"
+    case volumeUp = "volume_up"
+    case volumeDown = "volume_down"
+    case power = "power"
+    case autoFit = "auto_fit"
+    case refreshVideo = "refresh_video"
+
+    public var id: String { rawValue }
+
+    public static let defaultPrimaryItems: [FloatingControlItem] = [
+        .back,
+        .home,
+        .recents,
+        .rotate
+    ]
+
+    public var localizedTitle: String {
+        switch self {
+        case .back:
+            return NSLocalizedString("Back", comment: "Floating control item")
+        case .home:
+            return NSLocalizedString("Home", comment: "Floating control item")
+        case .recents:
+            return NSLocalizedString("App Switcher", comment: "Floating control item")
+        case .rotate:
+            return NSLocalizedString("Rotate Display", comment: "Floating control item")
+        case .switchApp:
+            return NSLocalizedString("Switch App", comment: "Floating control item")
+        case .textInput:
+            return NSLocalizedString("Send Text", comment: "Floating control item")
+        case .pasteClipboard:
+            return NSLocalizedString("Paste Clipboard", comment: "Floating control item")
+        case .screenshot:
+            return NSLocalizedString("Device Screenshot", comment: "Floating control item")
+        case .volumeUp:
+            return NSLocalizedString("Volume Up", comment: "Floating control item")
+        case .volumeDown:
+            return NSLocalizedString("Volume Down", comment: "Floating control item")
+        case .power:
+            return NSLocalizedString("Power Button", comment: "Floating control item")
+        case .autoFit:
+            return NSLocalizedString("Auto-Adapt to Window Size", comment: "Floating control item")
+        case .refreshVideo:
+            return NSLocalizedString("Refresh Video Stream", comment: "Floating control item")
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .back: return "chevron.backward"
+        case .home: return "house.fill"
+        case .recents: return "square.on.square"
+        case .rotate: return "rotate.right"
+        case .switchApp: return "square.grid.2x2"
+        case .textInput: return "keyboard"
+        case .pasteClipboard: return "doc.on.clipboard"
+        case .screenshot: return "camera.viewfinder"
+        case .volumeUp: return "speaker.wave.3.fill"
+        case .volumeDown: return "speaker.wave.1.fill"
+        case .power: return "power"
+        case .autoFit: return "arrow.up.left.and.arrow.down.right"
+        case .refreshVideo: return "arrow.clockwise"
+        }
+    }
+
+    public var supportsLongPress: Bool {
+        switch self {
+        case .volumeUp, .volumeDown, .power:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - 3. Preferences Store
+
+public final class MultiWindowPreferencesStore: ObservableObject {
+    public static let shared = MultiWindowPreferencesStore()
+
+    private enum Keys {
+        static let launcherLayout = "settings.multiwindow.launcher.layout"
+        static let launcherDensity = "settings.multiwindow.launcher.density"
+        static let launcherSortOrder = "settings.multiwindow.launcher.sort_order"
+        static let showClonedUsers = "settings.multiwindow.launcher.show_cloned_users"
+        static let showSystemApps = "settings.multiwindow.launcher.show_system_apps"
+        static let showPackageSubtitle = "settings.multiwindow.launcher.show_package_subtitle"
+        static let floatingExpandDirection = "settings.multiwindow.floating.expand_direction"
+        static let floatingPrimaryItems = "settings.multiwindow.floating.primary_items"
+        static let floatingPosRatioX = "settings.multiwindow.floating.pos_ratio_x"
+        static let floatingPosRatioY = "settings.multiwindow.floating.pos_ratio_y"
+    }
+
+    private let defaults: UserDefaults
+
+    @Published public var launcherLayoutStyle: AppLauncherLayoutStyle {
+        didSet { defaults.set(launcherLayoutStyle.rawValue, forKey: Keys.launcherLayout) }
+    }
+
+    @Published public var launcherGridDensity: AppLauncherGridDensity {
+        didSet { defaults.set(launcherGridDensity.rawValue, forKey: Keys.launcherDensity) }
+    }
+
+    @Published public var launcherSortOrder: AppLauncherSortOrder {
+        didSet { defaults.set(launcherSortOrder.rawValue, forKey: Keys.launcherSortOrder) }
+    }
+
+    @Published public var showClonedUsers: Bool {
+        didSet { defaults.set(showClonedUsers, forKey: Keys.showClonedUsers) }
+    }
+
+    @Published public var showSystemAppsByDefault: Bool {
+        didSet { defaults.set(showSystemAppsByDefault, forKey: Keys.showSystemApps) }
+    }
+
+    @Published public var showPackageSubtitle: Bool {
+        didSet { defaults.set(showPackageSubtitle, forKey: Keys.showPackageSubtitle) }
+    }
+
+    @Published public var floatingExpandDirection: FloatingMenuExpandDirection {
+        didSet { defaults.set(floatingExpandDirection.rawValue, forKey: Keys.floatingExpandDirection) }
+    }
+
+    @Published public var primaryFloatingControls: [FloatingControlItem] {
+        didSet {
+            let rawList = primaryFloatingControls.map(\.rawValue)
+            defaults.set(rawList, forKey: Keys.floatingPrimaryItems)
+        }
+    }
+
+    public var secondaryFloatingControls: [FloatingControlItem] {
+        let primarySet = Set(primaryFloatingControls)
+        return FloatingControlItem.allCases.filter { !primarySet.contains($0) }
+    }
+
+    public init(userDefaults: UserDefaults = .standard) {
+        self.defaults = userDefaults
+
+        let defaultLayout: AppLauncherLayoutStyle = (UIDevice.current.userInterfaceIdiom == .pad) ? .grid : .list
+        if let raw = userDefaults.string(forKey: Keys.launcherLayout),
+           let parsed = AppLauncherLayoutStyle(rawValue: raw) {
+            self.launcherLayoutStyle = parsed
+        } else {
+            self.launcherLayoutStyle = defaultLayout
+        }
+
+        if let raw = userDefaults.string(forKey: Keys.launcherDensity),
+           let parsed = AppLauncherGridDensity(rawValue: raw) {
+            self.launcherGridDensity = parsed
+        } else {
+            self.launcherGridDensity = .standard
+        }
+
+        if let raw = userDefaults.string(forKey: Keys.launcherSortOrder),
+           let parsed = AppLauncherSortOrder(rawValue: raw) {
+            self.launcherSortOrder = parsed
+        } else {
+            self.launcherSortOrder = .recentFirst
+        }
+
+        if userDefaults.object(forKey: Keys.showClonedUsers) != nil {
+            self.showClonedUsers = userDefaults.bool(forKey: Keys.showClonedUsers)
+        } else {
+            self.showClonedUsers = true
+        }
+
+        if userDefaults.object(forKey: Keys.showSystemApps) != nil {
+            self.showSystemAppsByDefault = userDefaults.bool(forKey: Keys.showSystemApps)
+        } else {
+            self.showSystemAppsByDefault = false
+        }
+
+        if userDefaults.object(forKey: Keys.showPackageSubtitle) != nil {
+            self.showPackageSubtitle = userDefaults.bool(forKey: Keys.showPackageSubtitle)
+        } else {
+            self.showPackageSubtitle = false
+        }
+
+        if let raw = userDefaults.string(forKey: Keys.floatingExpandDirection),
+           let parsed = FloatingMenuExpandDirection(rawValue: raw) {
+            self.floatingExpandDirection = parsed
+        } else {
+            self.floatingExpandDirection = .horizontal
+        }
+
+        if let rawItems = userDefaults.stringArray(forKey: Keys.floatingPrimaryItems) {
+            let decoded = Self.sanitizedPrimaryItems(from: rawItems)
+            self.primaryFloatingControls = decoded.isEmpty ? FloatingControlItem.defaultPrimaryItems : decoded
+        } else {
+            self.primaryFloatingControls = FloatingControlItem.defaultPrimaryItems
+        }
+    }
+
+    public static func sanitizedPrimaryItems(from rawValues: [String]) -> [FloatingControlItem] {
+        var seen = Set<FloatingControlItem>()
+        var ordered: [FloatingControlItem] = []
+        for raw in rawValues {
+            if let item = FloatingControlItem(rawValue: raw), !seen.contains(item) {
+                seen.insert(item)
+                ordered.append(item)
+            }
+        }
+        return ordered
+    }
+
+    public func isPrimary(_ item: FloatingControlItem) -> Bool {
+        primaryFloatingControls.contains(item)
+    }
+
+    public func setPrimary(_ item: FloatingControlItem, enabled: Bool) {
+        if enabled {
+            if !primaryFloatingControls.contains(item) {
+                primaryFloatingControls.append(item)
+            }
+        } else {
+            // Keep at least 1 primary item so the first-level bar is never empty
+            if primaryFloatingControls.count > 1 {
+                primaryFloatingControls.removeAll { $0 == item }
+            }
+        }
+    }
+
+    public func movePrimaryItems(from source: IndexSet, to destination: Int) {
+        primaryFloatingControls.move(fromOffsets: source, toOffset: destination)
+    }
+
+    public func resetFloatingControlsToDefault() {
+        primaryFloatingControls = FloatingControlItem.defaultPrimaryItems
+        floatingExpandDirection = .horizontal
+    }
+
+    public func loadFloatingPositionRatio() -> CGPoint {
+        if defaults.object(forKey: Keys.floatingPosRatioX) != nil,
+           defaults.object(forKey: Keys.floatingPosRatioY) != nil {
+            let x = CGFloat(defaults.double(forKey: Keys.floatingPosRatioX))
+            let y = CGFloat(defaults.double(forKey: Keys.floatingPosRatioY))
+            return CGPoint(x: max(0.02, min(0.98, x)), y: max(0.04, min(0.96, y)))
+        }
+        // Default: compact handle tucked neatly near bottom-right corner (non-intrusive)
+        return CGPoint(x: 0.92, y: 0.86)
+    }
+
+    public func saveFloatingPositionRatio(_ ratio: CGPoint) {
+        defaults.set(Double(max(0.02, min(0.98, ratio.x))), forKey: Keys.floatingPosRatioX)
+        defaults.set(Double(max(0.04, min(0.96, ratio.y))), forKey: Keys.floatingPosRatioY)
+    }
+}

@@ -3,13 +3,14 @@
 //  Scrcpy Remote
 //
 //  Standalone multi-window view hosting an independent `NativeVirtualAppSession`:
-//  - Renders hardware-decoded Android app video edge-to-edge inside its own `UIWindowScene`.
-//  - Sets `windowScene.title = "<App> · <Device>"` and isolates `activationConditions`
-//    so Stage Manager / iPadOS desktop shows each Android app as a distinct native window.
-//  - Provides a compact, collapsible floating control pill (Back, Home, Recents, Text/Paste,
-//    Rotate, Device Screenshot to Android Photos, Hardware Keys, Switch App, Auto-Fit, Close).
-//  - Cleanly shuts down ONLY this window's `scrcpy-server` when closed without affecting
-//    any other running windows.
+//  - Renders hardware-decoded Android app video edge-to-edge inside its own `UIWindowScene`
+//    with ZERO obstructive top status bar or corner chrome.
+//  - Compact, draggable, auto-dimming floating handle (matching ScrcpyMenuView's tiny footprint)
+//    that expands into a customizable two-level control menu:
+//      • Level 1: user-chosen primary controls + fold/expand toggle + close window button.
+//      • Level 2: all remaining controls + hardware key long-presses + resolution/FPS badge.
+//      • Supports both Horizontal and Vertical expansion configured in Settings.
+//  - Sets `windowScene.title = "<App> · <Device>"` and isolates `activationConditions`.
 //
 
 import SwiftUI
@@ -26,7 +27,8 @@ public enum MultiWindowVirtualAppOpener {
         fallbackInlinePresent: ((VirtualAppWindowPayload) -> Void)? = nil
     ) {
         let fresh = payload.withFreshWindowInstance()
-        RemoteAppLaunchService.shared.recordRecent(packageName: fresh.packageName)
+        let recentKey = fresh.userId == 0 ? fresh.packageName : "\(fresh.packageName)#u\(fresh.userId)"
+        RemoteAppLaunchService.shared.recordRecent(packageName: recentKey)
 
         if UIApplication.shared.supportsMultipleScenes {
             let activity = fresh.toUserActivity()
@@ -81,7 +83,6 @@ private struct VirtualAppSceneConfiguratorView: UIViewRepresentable {
         if scene.title != title {
             scene.title = title
         }
-        // Only match this exact window instance so dragging another app always spawns a new scene
         let exact = NSPredicate(format: "SELF == %@", targetContentIdentifier)
         scene.activationConditions.canActivateForTargetContentIdentifierPredicate = exact
         scene.activationConditions.prefersToActivateForTargetContentIdentifierPredicate = exact
@@ -106,14 +107,22 @@ public struct NativeVirtualAppWindowView: View {
     public let onDismissInline: (() -> Void)?
 
     @StateObject private var session: NativeVirtualAppSession
+    @ObservedObject private var prefs = MultiWindowPreferencesStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var hostWindow: UIWindow?
-    @State private var isToolbarExpanded: Bool = false
     @State private var showTextInputSheet: Bool = false
     @State private var pendingInputText: String = ""
     @State private var showAppSwitcherSheet: Bool = false
     @State private var hasStartedSession: Bool = false
+
+    // Compact draggable floating handle & two-level menu state
+    @State private var isMenuExpanded: Bool = false
+    @State private var isSecondaryExpanded: Bool = false
+    @State private var isHandleDimmed: Bool = false
+    @State private var handleRatio: CGPoint = MultiWindowPreferencesStore.shared.loadFloatingPositionRatio()
+    @State private var dragTranslation: CGSize = .zero
+    @State private var dimWorkItem: DispatchWorkItem? = nil
 
     public init(
         payload: VirtualAppWindowPayload,
@@ -159,29 +168,36 @@ public struct NativeVirtualAppWindowView: View {
                 }
                 .ignoresSafeArea()
 
-                // Connecting / Disconnected / Error overlay (fully opaque to avoid flicker)
+                // Connecting / Disconnected / Error overlay (fully opaque)
                 if !session.state.isStreaming {
                     statusOverlayView
                         .transition(.opacity)
                         .zIndex(20)
                 }
 
-                // Minimal collapsible floating toolbar pinned at top safe area
-                VStack {
-                    floatingControlBar
-                        .padding(.top, 8)
-                        .padding(.horizontal, 12)
-                    Spacer()
+                // Tap-outside dismiss backdrop when floating menu is expanded
+                if isMenuExpanded {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            collapseFloatingMenu()
+                        }
+                        .zIndex(25)
                 }
-                .zIndex(30)
+
+                // Compact draggable floating handle + customizable two-level panel
+                floatingMenuLayer(in: geometry)
+                    .zIndex(30)
             }
             .onAppear {
                 guard !hasStartedSession else { return }
                 hasStartedSession = true
                 let scale = hostWindow?.screen.scale ?? UIScreen.main.scale
                 session.start(initialViewportSizePoints: geometry.size, scale: scale)
+                scheduleHandleDim()
             }
             .onDisappear {
+                dimWorkItem?.cancel()
                 session.stop()
             }
             .onChange(of: scenePhase) { newPhase in
@@ -199,245 +215,473 @@ public struct NativeVirtualAppWindowView: View {
         }
     }
 
-    // MARK: - Compact Collapsible Floating Control Bar
+    // MARK: - Compact Floating Handle & Customizable Two-Level Menu
 
-    private var floatingControlBar: some View {
-        HStack(spacing: 8) {
-            if isToolbarExpanded {
-                expandedControls
+    private func floatingMenuLayer(in geometry: GeometryProxy) -> some View {
+        let size = geometry.size
+        let safe = geometry.safeAreaInsets
+        let margin: CGFloat = 10
+        let handleW: CGFloat = 46
+        let handleH: CGFloat = 24
+
+        let minX = safe.leading + margin + handleW / 2
+        let maxX = max(minX, size.width - safe.trailing - margin - handleW / 2)
+        let minY = safe.top + margin + handleH / 2
+        let maxY = max(minY, size.height - safe.bottom - margin - handleH / 2)
+
+        let baseX = minX + (maxX - minX) * handleRatio.x
+        let baseY = minY + (maxY - minY) * handleRatio.y
+        let clampedX = min(max(baseX + dragTranslation.width, minX), maxX)
+        let clampedY = min(max(baseY + dragTranslation.height, minY), maxY)
+
+        return ZStack {
+            if isMenuExpanded {
+                expandedFloatingPanel(
+                    anchorPoint: CGPoint(x: clampedX, y: clampedY),
+                    containerSize: size,
+                    safeInsets: safe
+                )
+                .transition(.scale(scale: 0.88).combined(with: .opacity))
             } else {
-                collapsedControlPill
+                compactFloatingHandle
+                    .position(x: clampedX, y: clampedY)
+                    .gesture(
+                        DragGesture(minimumDistance: 4)
+                            .onChanged { value in
+                                cancelHandleDim()
+                                dragTranslation = value.translation
+                            }
+                            .onEnded { value in
+                                let finalX = min(max(baseX + value.translation.width, minX), maxX)
+                                let finalY = min(max(baseY + value.translation.height, minY), maxY)
+                                let newRatio = CGPoint(
+                                    x: maxX > minX ? (finalX - minX) / (maxX - minX) : 0.9,
+                                    y: maxY > minY ? (finalY - minY) / (maxY - minY) : 0.85
+                                )
+                                handleRatio = newRatio
+                                dragTranslation = .zero
+                                prefs.saveFloatingPositionRatio(newRatio)
+                                scheduleHandleDim()
+                            }
+                    )
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isToolbarExpanded)
+        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: isMenuExpanded)
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: isSecondaryExpanded)
     }
 
-    private var collapsedControlPill: some View {
-        HStack(spacing: 8) {
-            Button {
-                ScrcpyHaptics.lightImpact()
-                isToolbarExpanded = true
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(statusIndicatorColor)
-                        .frame(width: 7, height: 7)
-                    Text(session.currentAppLabel)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .frame(maxWidth: 130, alignment: .leading)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.75))
+    private var compactFloatingHandle: some View {
+        Button {
+            ScrcpyHaptics.lightImpact()
+            cancelHandleDim()
+            isMenuExpanded = true
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(statusIndicatorColor)
+                    .frame(width: 6, height: 6)
+                Capsule()
+                    .fill(Color.white.opacity(0.85))
+                    .frame(width: 18, height: 3.5)
+            }
+            .frame(width: 46, height: 24)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+            )
+            .environment(\.colorScheme, .dark)
+            .shadow(color: .black.opacity(0.32), radius: 5, y: 2)
+        }
+        .buttonStyle(.plain)
+        .opacity(isHandleDimmed ? 0.34 : 0.86)
+        .accessibilityLabel(Text("Floating Controls"))
+    }
+
+    @ViewBuilder
+    private func expandedFloatingPanel(
+        anchorPoint: CGPoint,
+        containerSize: CGSize,
+        safeInsets: EdgeInsets
+    ) -> some View {
+        let primaryItems = prefs.primaryFloatingControls
+        let secondaryItems = prefs.secondaryFloatingControls
+        let isVertical = (prefs.floatingExpandDirection == .vertical)
+
+        let panelContent = Group {
+            if isVertical {
+                verticalMenuContent(primary: primaryItems, secondary: secondaryItems)
+            } else {
+                horizontalMenuContent(primary: primaryItems, secondary: secondaryItems)
+            }
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+        )
+        .environment(\.colorScheme, .dark)
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+
+        // Position near the handle while keeping 100% inside safe area
+        let horizontalAlign: Alignment = anchorPoint.x < containerSize.width * 0.5 ? .leading : .trailing
+        let verticalAlign: Alignment = anchorPoint.y < containerSize.height * 0.5 ? .top : .bottom
+        let cornerAlignment: Alignment = {
+            switch (horizontalAlign, verticalAlign) {
+            case (.leading, .top): return .topLeading
+            case (.trailing, .top): return .topTrailing
+            case (.leading, .bottom): return .bottomLeading
+            default: return .bottomTrailing
+            }
+        }()
+
+        ZStack(alignment: cornerAlignment) {
+            Color.clear
+            panelContent
+                .padding(.top, safeInsets.top + 10)
+                .padding(.bottom, safeInsets.bottom + 12)
+                .padding(.leading, safeInsets.leading + 10)
+                .padding(.trailing, safeInsets.trailing + 10)
+        }
+        .frame(width: containerSize.width, height: containerSize.height)
+    }
+
+    private func horizontalMenuContent(
+        primary: [FloatingControlItem],
+        secondary: [FloatingControlItem]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Level 1: Customizable primary controls + fold button + collapse + close
+            HStack(spacing: 6) {
+                ForEach(primary) { item in
+                    floatingControlButton(item, compact: true)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .environment(\.colorScheme, .dark)
+
+                if !secondary.isEmpty {
+                    foldToggleButton(isVertical: false)
+                }
+
+                Divider()
+                    .frame(height: 22)
+                    .background(Color.white.opacity(0.22))
+
+                Button {
+                    collapseFloatingMenu()
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 32, height: 32)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Minimize Controls"))
+
+                Button {
+                    closeThisWindow()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color.red.opacity(0.82), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Close Window"))
+            }
+
+            // Level 2: Folded secondary controls & window status
+            if isSecondaryExpanded {
+                Divider()
+                    .background(Color.white.opacity(0.18))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    statusHeaderRow
+
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.fixed(64), spacing: 6), count: min(max(3, primary.count + 1), 5)),
+                        spacing: 8
+                    ) {
+                        ForEach(secondary) { item in
+                            floatingSecondaryTile(item)
+                        }
+                    }
+
+                    quickDirectionAndReconnectFooter
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func verticalMenuContent(
+        primary: [FloatingControlItem],
+        secondary: [FloatingControlItem]
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            // Level 2 drawer opens cleanly beside Level 1 column when expanded
+            if isSecondaryExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    statusHeaderRow
+
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVGrid(
+                            columns: [GridItem(.fixed(66), spacing: 6), GridItem(.fixed(66), spacing: 6)],
+                            spacing: 8
+                        ) {
+                            ForEach(secondary) { item in
+                                floatingSecondaryTile(item)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 280)
+
+                    quickDirectionAndReconnectFooter
+                }
+                .frame(width: 142)
+                .padding(.trailing, 4)
+                .transition(.opacity.combined(with: .move(edge: .trailing)))
+
+                Divider()
+                    .frame(maxHeight: 320)
+                    .background(Color.white.opacity(0.18))
+            }
+
+            // Level 1 vertical column: customizable primary controls + fold toggle + collapse + close
+            VStack(spacing: 6) {
+                ForEach(primary) { item in
+                    floatingControlButton(item, compact: true)
+                }
+
+                if !secondary.isEmpty {
+                    foldToggleButton(isVertical: true)
+                }
+
+                Divider()
+                    .frame(width: 24)
+                    .background(Color.white.opacity(0.22))
+
+                Button {
+                    collapseFloatingMenu()
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 34, height: 34)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Minimize Controls"))
+
+                Button {
+                    closeThisWindow()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.red.opacity(0.82), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Close Window"))
+            }
+        }
+    }
+
+    private func foldToggleButton(isVertical: Bool) -> some View {
+        Button {
+            ScrcpyHaptics.selectionChanged()
+            isSecondaryExpanded.toggle()
+        } label: {
+            Image(systemName: isVertical
+                  ? (isSecondaryExpanded ? "chevron.right" : "chevron.left")
+                  : (isSecondaryExpanded ? "chevron.up" : "chevron.down"))
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(isSecondaryExpanded ? .cyan : .white)
+                .frame(width: 34, height: 34)
+                .background(
+                    (isSecondaryExpanded ? Color.cyan.opacity(0.22) : Color.white.opacity(0.12)),
+                    in: Circle()
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("More Controls"))
+    }
+
+    private func floatingControlButton(_ item: FloatingControlItem, compact: Bool) -> some View {
+        let isHighlighted = (item == .autoFit && session.isAutoResizeEnabled)
+        return Image(systemName: item.symbolName)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(isHighlighted ? .cyan : .white)
+            .frame(width: compact ? 36 : 40, height: compact ? 36 : 40)
+            .background(
+                (isHighlighted ? Color.cyan.opacity(0.22) : Color.white.opacity(0.11)),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                triggerControlItem(item, longPress: false)
+            }
+            .onLongPressGesture(minimumDuration: 0.45) {
+                if item.supportsLongPress {
+                    triggerControlItem(item, longPress: true)
+                }
+            }
+            .accessibilityLabel(Text(item.localizedTitle))
+    }
+
+    private func floatingSecondaryTile(_ item: FloatingControlItem) -> some View {
+        let isHighlighted = (item == .autoFit && session.isAutoResizeEnabled)
+        return VStack(spacing: 4) {
+            Image(systemName: item.symbolName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(isHighlighted ? .cyan : .white)
+            Text(item.localizedTitle)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundColor(.white.opacity(0.88))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(width: 64, height: 48)
+        .background(
+            (isHighlighted ? Color.cyan.opacity(0.20) : Color.white.opacity(0.09)),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            triggerControlItem(item, longPress: false)
+        }
+        .onLongPressGesture(minimumDuration: 0.45) {
+            if item.supportsLongPress {
+                triggerControlItem(item, longPress: true)
+            }
+        }
+    }
+
+    private var statusHeaderRow: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(statusIndicatorColor)
+                .frame(width: 7, height: 7)
+            Text(session.currentAppLabel)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if session.videoSize.width > 0 {
+                Text("\(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · \(session.currentFPS)fps")
+                    .font(.system(size: 9, weight: .medium).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.65))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var quickDirectionAndReconnectFooter: some View {
+        HStack(spacing: 6) {
+            Button {
+                ScrcpyHaptics.selectionChanged()
+                prefs.floatingExpandDirection = (prefs.floatingExpandDirection == .horizontal) ? .vertical : .horizontal
+            } label: {
+                Label(
+                    prefs.floatingExpandDirection == .horizontal
+                        ? NSLocalizedString("Vertical", comment: "Switch to vertical")
+                        : NSLocalizedString("Horizontal", comment: "Switch to horizontal"),
+                    systemImage: prefs.floatingExpandDirection == .horizontal ? "rectangle.split.1x2" : "rectangle.split.3x1"
+                )
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.white.opacity(0.9))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.11), in: Capsule())
             }
             .buttonStyle(.plain)
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
 
-            // Quick Back & Close pills always one tap away
-            HStack(spacing: 6) {
-                Button {
-                    ScrcpyHaptics.lightImpact()
-                    session.sendBack()
-                } label: {
-                    Image(systemName: "chevron.backward")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 28, height: 28)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .environment(\.colorScheme, .dark)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Back"))
-
-                Button {
-                    closeThisWindow()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 28, height: 28)
-                        .background(Color.red.opacity(0.72), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Close Window"))
-            }
-        }
-    }
-
-    private var expandedControls: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                // Collapse button + title/resolution info
-                Button {
-                    ScrcpyHaptics.lightImpact()
-                    isToolbarExpanded = false
-                } label: {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(statusIndicatorColor)
-                            .frame(width: 7, height: 7)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(session.currentAppLabel)
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            if session.videoSize.width > 0 {
-                                Text("\(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · \(session.currentFPS) FPS")
-                                    .font(.system(size: 9, weight: .medium).monospacedDigit())
-                                    .foregroundColor(.white.opacity(0.7))
-                            }
-                        }
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white.opacity(0.75))
-                    }
-                    .padding(.horizontal, 10)
+            Button {
+                collapseFloatingMenu()
+                session.restart()
+            } label: {
+                Label("Reconnect", systemImage: "bolt.horizontal.circle")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-
-                Divider()
-                    .frame(height: 18)
-                    .background(Color.white.opacity(0.25))
-
-                toolbarIconButton("chevron.backward", label: "Back") {
-                    session.sendBack()
-                }
-
-                toolbarIconButton("house.fill", label: "Home") {
-                    session.sendHome()
-                }
-
-                toolbarIconButton("square.on.square", label: "App Switcher") {
-                    session.sendAppSwitcher()
-                }
-
-                toolbarIconButton("keyboard", label: "Send Text") {
-                    showTextInputSheet = true
-                }
-
-                toolbarIconButton("rotate.right", label: "Rotate Display") {
-                    session.rotateDisplay(inWindow: hostWindow)
-                }
-
-                toolbarIconButton("camera.viewfinder", label: "Device Screenshot") {
-                    session.captureDeviceScreenshot(inWindow: hostWindow)
-                }
-
-                toolbarIconButton("square.grid.2x2", label: "Switch App") {
-                    showAppSwitcherSheet = true
-                }
-
-                // Collapsible hardware keys & window display options menu
-                Menu {
-                    Section(header: Text("Hardware Keys")) {
-                        Button {
-                            session.tapKeycode(AndroidKeycode.volumeUp.rawValue)
-                        } label: {
-                            Label("Volume Up", systemImage: "speaker.wave.3.fill")
-                        }
-                        Button {
-                            session.tapKeycode(AndroidKeycode.volumeDown.rawValue)
-                        } label: {
-                            Label("Volume Down", systemImage: "speaker.wave.1.fill")
-                        }
-                        Button {
-                            session.tapKeycode(AndroidKeycode.volumeUp.rawValue, holdMs: 550)
-                        } label: {
-                            Label("Long Press Volume Up", systemImage: "speaker.plus.fill")
-                        }
-                        Button {
-                            session.tapKeycode(AndroidKeycode.volumeDown.rawValue, holdMs: 550)
-                        } label: {
-                            Label("Long Press Volume Down", systemImage: "speaker.minus.fill")
-                        }
-                        Button {
-                            session.tapKeycode(AndroidKeycode.power.rawValue)
-                        } label: {
-                            Label("Power Button", systemImage: "power")
-                        }
-                        Button {
-                            session.tapKeycode(AndroidKeycode.power.rawValue, holdMs: 700)
-                        } label: {
-                            Label("Long Press Power", systemImage: "power.circle.fill")
-                        }
-                    }
-
-                    Section(header: Text("Window & Stream")) {
-                        Toggle(isOn: Binding(
-                            get: { session.isAutoResizeEnabled },
-                            set: { session.setAutoResizeEnabled($0) }
-                        )) {
-                            Label("Auto-Adapt to Window Size", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-
-                        Button {
-                            if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                                session.pasteText(clip)
-                            }
-                        } label: {
-                            Label("Paste Clipboard", systemImage: "doc.on.clipboard")
-                        }
-
-                        Button {
-                            session.resetVideo()
-                        } label: {
-                            Label("Refresh Video Stream", systemImage: "arrow.clockwise")
-                        }
-
-                        Button {
-                            session.restart()
-                        } label: {
-                            Label("Reconnect Window", systemImage: "bolt.horizontal.circle")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
-                }
-                .accessibilityLabel(Text("More Controls"))
-
-                Button {
-                    closeThisWindow()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 28, height: 28)
-                        .background(Color.red.opacity(0.8), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Close Window"))
+                    .background(Color.orange.opacity(0.16), in: Capsule())
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .buttonStyle(.plain)
         }
-        .background(.ultraThinMaterial, in: Capsule())
-        .environment(\.colorScheme, .dark)
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
     }
 
-    private func toolbarIconButton(_ systemImage: String, label: String, action: @escaping () -> Void) -> some View {
-        Button {
+    private func triggerControlItem(_ item: FloatingControlItem, longPress: Bool) {
+        if longPress {
+            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        } else {
             ScrcpyHaptics.lightImpact()
-            action()
-        } label: {
-            Image(systemName: systemImage)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 30, height: 30)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(LocalizedStringKey(label)))
+
+        switch item {
+        case .back:
+            session.sendBack()
+        case .home:
+            session.sendHome()
+        case .recents:
+            session.sendAppSwitcher()
+        case .rotate:
+            session.rotateDisplay(inWindow: hostWindow)
+        case .switchApp:
+            collapseFloatingMenu()
+            showAppSwitcherSheet = true
+        case .textInput:
+            collapseFloatingMenu()
+            showTextInputSheet = true
+        case .pasteClipboard:
+            if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                session.pasteText(clip)
+            }
+            collapseFloatingMenu()
+        case .screenshot:
+            collapseFloatingMenu()
+            session.captureDeviceScreenshot(inWindow: hostWindow)
+        case .volumeUp:
+            session.tapKeycode(AndroidKeycode.volumeUp.rawValue, holdMs: longPress ? 550 : 35)
+        case .volumeDown:
+            session.tapKeycode(AndroidKeycode.volumeDown.rawValue, holdMs: longPress ? 550 : 35)
+        case .power:
+            session.tapKeycode(AndroidKeycode.power.rawValue, holdMs: longPress ? 700 : 35)
+        case .autoFit:
+            session.setAutoResizeEnabled(!session.isAutoResizeEnabled)
+        case .refreshVideo:
+            session.resetVideo()
+            collapseFloatingMenu()
+        }
+    }
+
+    private func collapseFloatingMenu() {
+        isSecondaryExpanded = false
+        isMenuExpanded = false
+        scheduleHandleDim()
+    }
+
+    private func cancelHandleDim() {
+        dimWorkItem?.cancel()
+        dimWorkItem = nil
+        isHandleDimmed = false
+    }
+
+    private func scheduleHandleDim() {
+        dimWorkItem?.cancel()
+        let item = DispatchWorkItem {
+            if !isMenuExpanded {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    isHandleDimmed = true
+                }
+            }
+        }
+        dimWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
     }
 
     private var statusIndicatorColor: Color {
@@ -452,13 +696,21 @@ public struct NativeVirtualAppWindowView: View {
 
     private var statusOverlayView: some View {
         VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(AppBadgeColorPalette.gradient(for: payload.packageName))
+            if let realIcon = AndroidAppIconCache.shared.cachedIcon(forPackage: payload.packageName) {
+                Image(uiImage: realIcon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
                     .frame(width: 68, height: 68)
-                Text(String(session.currentAppLabel.prefix(1)).uppercased())
-                    .font(.title.weight(.bold))
-                    .foregroundColor(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(AppBadgeColorPalette.gradient(for: payload.packageName))
+                        .frame(width: 68, height: 68)
+                    Text(String(session.currentAppLabel.prefix(1)).uppercased())
+                        .font(.title.weight(.bold))
+                        .foregroundColor(.white)
+                }
             }
 
             Text(session.currentAppLabel)
@@ -620,20 +872,23 @@ public struct NativeVirtualAppWindowView: View {
     // MARK: - In-Window App Switcher Sheet
 
     private var inWindowAppSwitcherSheet: some View {
-        DeviceAppLauncherView(
-            sessionID: payload.sessionID,
-            host: payload.host,
-            port: payload.port,
-            deviceDisplayName: payload.deviceDisplayName,
-            useTailscale: payload.useTailscale,
-            mode: .switchInsideExistingWindow { selectedApp, forceStop in
-                session.switchApp(to: selectedApp, forceStop: forceStop)
-                showAppSwitcherSheet = false
-            },
-            onDismiss: {
-                showAppSwitcherSheet = false
-            }
-        )
+        NavigationView {
+            DeviceAppLauncherView(
+                sessionID: payload.sessionID,
+                host: payload.host,
+                port: payload.port,
+                deviceDisplayName: payload.deviceDisplayName,
+                useTailscale: payload.useTailscale,
+                mode: .switchInsideExistingWindow { selectedApp, forceStop in
+                    session.switchApp(to: selectedApp, forceStop: forceStop)
+                    showAppSwitcherSheet = false
+                },
+                onDismiss: {
+                    showAppSwitcherSheet = false
+                }
+            )
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
     }
 
     // MARK: - Close Window

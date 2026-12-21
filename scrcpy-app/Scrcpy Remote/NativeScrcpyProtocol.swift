@@ -38,6 +38,9 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
     public let deviceDisplayName: String
     public let useTailscale: Bool
     public let forceStopBeforeStart: Bool
+    public let userId: Int
+    public let userLabel: String?
+    public let launcherActivity: String?
 
     public var id: UUID { windowInstanceID }
 
@@ -45,11 +48,21 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         "\(host):\(port)"
     }
 
+    public var isClonedProfile: Bool {
+        userId != 0
+    }
+
+    public var displayAppTitle: String {
+        guard userId != 0 else { return appLabel }
+        let badge = (userLabel?.isEmpty == false) ? userLabel! : NSLocalizedString("Clone", comment: "Cloned app badge")
+        return "\(appLabel) (\(badge))"
+    }
+
     public var windowTitle: String {
         if deviceDisplayName.isEmpty {
-            return appLabel
+            return displayAppTitle
         }
-        return "\(appLabel) · \(deviceDisplayName)"
+        return "\(displayAppTitle) · \(deviceDisplayName)"
     }
 
     public var targetContentIdentifier: String {
@@ -65,7 +78,10 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         appLabel: String,
         deviceDisplayName: String,
         useTailscale: Bool = false,
-        forceStopBeforeStart: Bool = true
+        forceStopBeforeStart: Bool = true,
+        userId: Int = 0,
+        userLabel: String? = nil,
+        launcherActivity: String? = nil
     ) {
         self.windowInstanceID = windowInstanceID
         self.sessionID = sessionID
@@ -76,6 +92,25 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         self.deviceDisplayName = deviceDisplayName
         self.useTailscale = useTailscale
         self.forceStopBeforeStart = forceStopBeforeStart
+        self.userId = userId
+        self.userLabel = userLabel
+        self.launcherActivity = launcherActivity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.windowInstanceID = try c.decodeIfPresent(UUID.self, forKey: .windowInstanceID) ?? UUID()
+        self.sessionID = try c.decodeIfPresent(UUID.self, forKey: .sessionID) ?? UUID()
+        self.host = try c.decode(String.self, forKey: .host)
+        self.port = try c.decode(String.self, forKey: .port)
+        self.packageName = try c.decode(String.self, forKey: .packageName)
+        self.appLabel = try c.decodeIfPresent(String.self, forKey: .appLabel) ?? self.packageName
+        self.deviceDisplayName = try c.decodeIfPresent(String.self, forKey: .deviceDisplayName) ?? ""
+        self.useTailscale = try c.decodeIfPresent(Bool.self, forKey: .useTailscale) ?? false
+        self.forceStopBeforeStart = try c.decodeIfPresent(Bool.self, forKey: .forceStopBeforeStart) ?? true
+        self.userId = try c.decodeIfPresent(Int.self, forKey: .userId) ?? 0
+        self.userLabel = try c.decodeIfPresent(String.self, forKey: .userLabel)
+        self.launcherActivity = try c.decodeIfPresent(String.self, forKey: .launcherActivity)
     }
 
     /// Creates a new payload with a fresh `windowInstanceID` so every drag or
@@ -90,7 +125,10 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
             appLabel: appLabel,
             deviceDisplayName: deviceDisplayName,
             useTailscale: useTailscale,
-            forceStopBeforeStart: forceStopBeforeStart
+            forceStopBeforeStart: forceStopBeforeStart,
+            userId: userId,
+            userLabel: userLabel,
+            launcherActivity: launcherActivity
         )
     }
 
@@ -108,8 +146,11 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
             "appLabel": appLabel,
             "deviceDisplayName": deviceDisplayName,
             "useTailscale": useTailscale,
-            "forceStopBeforeStart": forceStopBeforeStart
+            "forceStopBeforeStart": forceStopBeforeStart,
+            "userId": userId
         ]
+        if let userLabel { info["userLabel"] = userLabel }
+        if let launcherActivity { info["launcherActivity"] = launcherActivity }
         if let jsonData = try? JSONEncoder().encode(self),
            let jsonString = String(data: jsonData, encoding: .utf8) {
             info[Self.payloadUserInfoKey] = jsonString
@@ -119,10 +160,9 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
     }
 
     public func toItemProvider() -> NSItemProvider {
-        let provider = NSItemProvider()
-        provider.suggestedName = appLabel
         let activity = toUserActivity()
-        provider.registerObject(activity, visibility: .all)
+        let provider = NSItemProvider(object: activity)
+        provider.suggestedName = displayAppTitle
         return provider
     }
 
@@ -151,6 +191,9 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
         let deviceName = (info["deviceDisplayName"] as? String) ?? ""
         let useTailscale = (info["useTailscale"] as? Bool) ?? false
         let forceStop = (info["forceStopBeforeStart"] as? Bool) ?? true
+        let userId = (info["userId"] as? Int) ?? 0
+        let userLabel = info["userLabel"] as? String
+        let launcherActivity = info["launcherActivity"] as? String
 
         self.init(
             windowInstanceID: instanceID,
@@ -161,7 +204,10 @@ public struct VirtualAppWindowPayload: Codable, Hashable, Identifiable {
             appLabel: appLabel,
             deviceDisplayName: deviceName,
             useTailscale: useTailscale,
-            forceStopBeforeStart: forceStop
+            forceStopBeforeStart: forceStop,
+            userId: userId,
+            userLabel: userLabel,
+            launcherActivity: launcherActivity
         )
     }
 }

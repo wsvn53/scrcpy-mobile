@@ -16,16 +16,67 @@ import UIKit
 
 // MARK: - App Model & Parser (Pure & Testable)
 
+public struct AndroidUserProfile: Equatable, Hashable, Codable {
+    public let userId: Int
+    public let name: String
+
+    public init(userId: Int, name: String) {
+        self.userId = userId
+        self.name = name
+    }
+
+    public var isPrimaryUser: Bool {
+        userId == 0
+    }
+
+    public var localizedBadgeName: String {
+        if userId == 0 { return "" }
+        let lower = name.lowercased()
+        if userId == 999 || lower.contains("multi") || lower.contains("clone") || lower.contains("dual") || lower.contains("parallel") || name.contains("分身") || name.contains("双开") {
+            return NSLocalizedString("Clone", comment: "Cloned app user profile badge")
+        }
+        if lower.contains("work") || name.contains("工作") {
+            return NSLocalizedString("Work", comment: "Work profile badge")
+        }
+        return name.isEmpty ? "U\(userId)" : name
+    }
+}
+
 public struct RemoteAndroidApp: Identifiable, Codable, Equatable, Hashable {
-    public var id: String { packageName }
+    public var id: String {
+        userId == 0 ? packageName : "\(packageName)#u\(userId)"
+    }
     public let packageName: String
     public let displayName: String
     public let isSystemApp: Bool
+    public let userId: Int
+    public let userLabel: String?
+    public let launcherActivity: String?
 
-    public init(packageName: String, displayName: String, isSystemApp: Bool) {
+    public var isClonedProfile: Bool {
+        userId != 0
+    }
+
+    public var fullDisplayName: String {
+        guard userId != 0 else { return displayName }
+        let badge = (userLabel?.isEmpty == false) ? userLabel! : NSLocalizedString("Clone", comment: "Cloned app badge")
+        return "\(displayName) (\(badge))"
+    }
+
+    public init(
+        packageName: String,
+        displayName: String,
+        isSystemApp: Bool,
+        userId: Int = 0,
+        userLabel: String? = nil,
+        launcherActivity: String? = nil
+    ) {
         self.packageName = packageName
         self.displayName = displayName
         self.isSystemApp = isSystemApp
+        self.userId = userId
+        self.userLabel = userLabel
+        self.launcherActivity = launcherActivity
     }
 }
 
@@ -87,51 +138,127 @@ public enum RemoteAppListParser {
         "com.tencent.tmgp.pubgmhd": "Peacekeeper Elite · 和平精英",
     ]
 
-    /// Parses package names from `cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER`
-    /// and merges third-party (`pm list packages -3`) membership to produce a sorted, deduplicated app list.
+    /// Parses `pm list users` output (e.g. `UserInfo{0:Owner:c13}`, `UserInfo{999:MultiApp:4000010}`).
+    public static func parseUsers(pmListUsersOutput: String) -> [AndroidUserProfile] {
+        var profiles: [AndroidUserProfile] = []
+        var seen = Set<Int>()
+        let pattern = #"UserInfo\{(\d+):([^:]*):"#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            for rawLine in pmListUsersOutput.components(separatedBy: .newlines) {
+                let nsLine = rawLine as NSString
+                let matches = regex.matches(in: rawLine, range: NSRange(location: 0, length: nsLine.length))
+                for match in matches where match.numberOfRanges >= 3 {
+                    let idStr = nsLine.substring(with: match.range(at: 1))
+                    let name = nsLine.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let uid = Int(idStr), !seen.contains(uid) {
+                        seen.insert(uid)
+                        profiles.append(AndroidUserProfile(userId: uid, name: name))
+                    }
+                }
+            }
+        }
+        if !seen.contains(0) {
+            profiles.insert(AndroidUserProfile(userId: 0, name: "Owner"), at: 0)
+        }
+        return profiles.sorted { $0.userId < $1.userId }
+    }
+
+    /// Parses localized app labels from `scrcpy-server 4.0 list_apps=true`:
+    /// ` * WeChat                         com.tencent.mm`
+    /// ` - Settings                       com.android.settings`
+    public static func parseScrcpyListAppsLabels(_ output: String) -> [String: String] {
+        var labels: [String: String] = [:]
+        for rawLine in output.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("* ") || trimmed.hasPrefix("- ") else { continue }
+            let body = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            // Package name is the last whitespace-delimited token
+            guard let lastSpace = body.lastIndex(where: { $0.isWhitespace }) else { continue }
+            let pkg = String(body[body.index(after: lastSpace)...]).trimmingCharacters(in: .whitespaces)
+            let label = String(body[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+            if isValidAndroidPackageName(pkg), !label.isEmpty {
+                labels[pkg] = label
+            }
+        }
+        return labels
+    }
+
+    /// Parses `pm list packages -f` output into `[packageName: apkPath]`.
+    public static func parsePackageAPKPaths(_ output: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("package:") else { continue }
+            let body = String(line.dropFirst("package:".count))
+            guard let eqIdx = body.lastIndex(of: "=") else { continue }
+            let apkPath = String(body[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            let pkg = String(body[body.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if isValidAndroidPackageName(pkg), apkPath.hasPrefix("/") {
+                result[pkg] = apkPath
+            }
+        }
+        return result
+    }
+
+    /// Parses package names and launcher activities from `cmd package query-activities --brief`
+    /// for a specific Android user profile (0 = primary, 999/10/etc. = cloned/work profile).
     public static func parse(
         launcherActivitiesOutput: String,
-        thirdPartyPackagesOutput: String
+        thirdPartyPackagesOutput: String,
+        userId: Int = 0,
+        userLabel: String? = nil,
+        localizedLabels: [String: String] = [:]
     ) -> [RemoteAndroidApp] {
         let thirdPartySet = parsePackageList(thirdPartyPackagesOutput)
-        var discoveredPackages = Set<String>()
+        var discoveredActivities: [String: String] = [:] // pkg -> component/activity
 
         for rawLine in launcherActivitiesOutput.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
-            // Typical brief format: "  com.tencent.mm/.ui.LauncherUI"
             if let slashIdx = line.firstIndex(of: "/") {
                 let pkg = String(line[..<slashIdx]).trimmingCharacters(in: .whitespaces)
-                if isValidAndroidPackageName(pkg) {
-                    discoveredPackages.insert(pkg)
+                let activity = String(line[line.index(after: slashIdx)...]).trimmingCharacters(in: .whitespaces)
+                if isValidAndroidPackageName(pkg) && discoveredActivities[pkg] == nil {
+                    discoveredActivities[pkg] = activity
                 }
             } else if line.hasPrefix("package:") {
                 let pkg = String(line.dropFirst("package:".count)).trimmingCharacters(in: .whitespaces)
-                if isValidAndroidPackageName(pkg) {
-                    discoveredPackages.insert(pkg)
+                if isValidAndroidPackageName(pkg) && discoveredActivities[pkg] == nil {
+                    discoveredActivities[pkg] = ""
                 }
             }
         }
 
-        // Fallback if query-activities returned nothing (e.g. older Android ROMs)
-        if discoveredPackages.isEmpty {
-            discoveredPackages = thirdPartySet
-        } else {
-            // Ensure all third-party packages are at least considered if launcher query succeeded partially
-            // (keep only launcher-capable ones when query-activities returned rich results)
+        // For secondary / cloned users (e.g. user 999), also include third-party packages even if
+        // OEM ROMs omit them from `query-activities --user 999`.
+        if discoveredActivities.isEmpty {
+            for pkg in thirdPartySet {
+                discoveredActivities[pkg] = ""
+            }
+        } else if userId != 0 {
+            for pkg in thirdPartySet where discoveredActivities[pkg] == nil {
+                discoveredActivities[pkg] = ""
+            }
         }
 
-        return discoveredPackages.map { pkg in
+        return discoveredActivities.map { (pkg, activity) in
             let isSystem = !thirdPartySet.isEmpty ? !thirdPartySet.contains(pkg) : isLikelySystemPackage(pkg)
+            let resolvedLabel = localizedLabels[pkg] ?? friendlyDisplayName(for: pkg)
             return RemoteAndroidApp(
                 packageName: pkg,
-                displayName: friendlyDisplayName(for: pkg),
-                isSystemApp: isSystem
+                displayName: resolvedLabel,
+                isSystemApp: isSystem,
+                userId: userId,
+                userLabel: userId == 0 ? nil : userLabel,
+                launcherActivity: activity.isEmpty ? nil : activity
             )
         }
         .sorted { lhs, rhs in
             if lhs.isSystemApp != rhs.isSystemApp {
                 return !lhs.isSystemApp
+            }
+            if lhs.userId != rhs.userId && lhs.packageName == rhs.packageName {
+                return lhs.userId < rhs.userId
             }
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
         }
@@ -181,7 +308,9 @@ public enum RemoteAppListParser {
         apps: [RemoteAndroidApp],
         query: String,
         includeSystemApps: Bool,
-        recentPackageNames: [String]
+        recentPackageNames: [String],
+        includeClonedUsers: Bool = true,
+        sortOrder: AppLauncherSortOrder = .recentFirst
     ) -> [RemoteAndroidApp] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let recentRank: [String: Int] = Dictionary(
@@ -192,22 +321,45 @@ public enum RemoteAppListParser {
             if !includeSystemApps && app.isSystemApp {
                 return false
             }
+            if !includeClonedUsers && app.isClonedProfile {
+                return false
+            }
             guard !trimmed.isEmpty else { return true }
             return app.displayName.lowercased().contains(trimmed)
+                || app.fullDisplayName.lowercased().contains(trimmed)
                 || app.packageName.lowercased().contains(trimmed)
         }
         .sorted { lhs, rhs in
-            let lr = recentRank[lhs.packageName]
-            let rr = recentRank[rhs.packageName]
-            switch (lr, rr) {
-            case let (a?, b?): return a < b
-            case (_?, nil): return true
-            case (nil, _?): return false
-            case (nil, nil):
+            switch sortOrder {
+            case .recentFirst:
+                let lr = recentRank[lhs.id] ?? recentRank[lhs.packageName]
+                let rr = recentRank[rhs.id] ?? recentRank[rhs.packageName]
+                switch (lr, rr) {
+                case let (a?, b?):
+                    if a != b { return a < b }
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): break
+                }
                 if lhs.isSystemApp != rhs.isSystemApp {
                     return !lhs.isSystemApp
                 }
-                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.userId < rhs.userId
+
+            case .nameAscending:
+                if lhs.isSystemApp != rhs.isSystemApp {
+                    return !lhs.isSystemApp
+                }
+                let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.userId < rhs.userId
+
+            case .packageNameAscending:
+                let cmp = lhs.packageName.localizedCaseInsensitiveCompare(rhs.packageName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.userId < rhs.userId
             }
         }
     }
