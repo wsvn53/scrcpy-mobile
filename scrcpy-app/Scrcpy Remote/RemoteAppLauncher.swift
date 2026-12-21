@@ -181,12 +181,15 @@ public enum RemoteAppListParser {
     }
 
     /// Extracts custom cloned-app aliases (e.g. ColorOS / OnePlus user-renamed clone such as
-    /// `"微信 大号"` for `com.tencent.mm`) from `settings list` / `dumpsys` outputs.
+    /// `"微信 大号"` for `com.tencent.mm`) from `settings list` / `dumpsys` outputs, including:
+    /// - JSON pairs: `"com.tencent.mm":"微信 大号"`
+    /// - Java HashMap.toString(): `{com.tencent.mm=微信 大号, com.tencent.mobileqq=QQ小号}`
+    /// - Key=Value / colon formats: `com.tencent.mm=微信 大号` or `com.tencent.mm : 微信 大号`
     public static func parseClonedAppCustomNames(from output: String) -> [String: String] {
         var result: [String: String] = [:]
         guard !output.isEmpty else { return result }
 
-        // Pattern A: JSON-like `"com.tencent.mm":"微信 大号"` or `"pkg":"com.tencent.mm",...,"name":"微信 大号"`
+        // Pattern A: JSON-like `"com.tencent.mm":"微信 大号"`
         if let jsonPairRegex = try? NSRegularExpression(pattern: #""([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)"\s*:\s*"([^"]+)""#) {
             let ns = output as NSString
             for match in jsonPairRegex.matches(in: output, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges >= 3 {
@@ -198,25 +201,48 @@ public enum RemoteAppListParser {
             }
         }
 
-        // Pattern B: Settings lines like `multi_app_rename_com.tencent.mm=微信 大号` or `com.tencent.mm=微信 大号`
+        // Pattern B: Java HashMap.toString() blocks `{com.tencent.mm=微信 大号, com.tencent.mobileqq=QQ 小号}`
+        if let mapBlockRegex = try? NSRegularExpression(pattern: #"\{([^{}]+)\}"#) {
+            let ns = output as NSString
+            for blockMatch in mapBlockRegex.matches(in: output, range: NSRange(location: 0, length: ns.length)) where blockMatch.numberOfRanges >= 2 {
+                let inner = ns.substring(with: blockMatch.range(at: 1))
+                for entry in inner.components(separatedBy: ",") {
+                    let pair = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let eq = pair.firstIndex(of: "=") else { continue }
+                    let pkg = String(pair[..<eq]).trimmingCharacters(in: .whitespaces)
+                    let alias = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    if isValidAndroidPackageName(pkg), !alias.isEmpty, alias.lowercased() != "null", !isValidAndroidPackageName(alias) {
+                        result[pkg] = alias
+                    }
+                }
+            }
+        }
+
+        // Pattern C: Settings/dumpsys lines like `multi_app_rename_com.tencent.mm=微信 大号` or `com.tencent.mm : 微信 大号`
         for rawLine in output.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let eqIdx = line.firstIndex(of: "=") else { continue }
-            let lhs = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
-            let rhs = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rhs.isEmpty, rhs.lowercased() != "null", rhs != "0", rhs != "1" else { continue }
+            if let eqIdx = line.firstIndex(of: "=") {
+                let lhs = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+                let rhs = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rhs.isEmpty, rhs.lowercased() != "null", rhs != "0", rhs != "1", !rhs.contains("{"), !rhs.contains(";") else { continue }
 
-            // Check if lhs ends with a package name or contains one after underscore/slash
-            if isValidAndroidPackageName(lhs) && !isValidAndroidPackageName(rhs) {
-                result[lhs] = rhs
-            } else if let pkgRegex = try? NSRegularExpression(pattern: #"([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+){2,})"#) {
-                let nsLhs = lhs as NSString
-                if let match = pkgRegex.firstMatch(in: lhs, range: NSRange(location: 0, length: nsLhs.length)),
-                   match.numberOfRanges >= 2 {
-                    let pkg = nsLhs.substring(with: match.range(at: 1))
-                    if !isValidAndroidPackageName(rhs) && !rhs.contains("{") && !rhs.contains(";") {
-                        result[pkg] = rhs
+                if isValidAndroidPackageName(lhs) && !isValidAndroidPackageName(rhs) {
+                    result[lhs] = rhs
+                } else if let pkgRegex = try? NSRegularExpression(pattern: #"([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+){2,})"#) {
+                    let nsLhs = lhs as NSString
+                    if let match = pkgRegex.firstMatch(in: lhs, range: NSRange(location: 0, length: nsLhs.length)),
+                       match.numberOfRanges >= 2 {
+                        let pkg = nsLhs.substring(with: match.range(at: 1))
+                        if !isValidAndroidPackageName(rhs) {
+                            result[pkg] = rhs
+                        }
                     }
+                }
+            } else if let colonRange = line.range(of: " : ") {
+                let lhs = String(line[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let rhs = String(line[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if isValidAndroidPackageName(lhs), !rhs.isEmpty, !isValidAndroidPackageName(rhs) {
+                    result[lhs] = rhs
                 }
             }
         }

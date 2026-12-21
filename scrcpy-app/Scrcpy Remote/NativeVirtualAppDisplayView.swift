@@ -28,9 +28,14 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     }()
 
     private var touchPointerMap: [ObjectIdentifier: UInt64] = [:]
+    private var lastTouchMoveTimestamps: [UInt64: CFTimeInterval] = [:]
+    private let minTouchMoveInterval: CFTimeInterval = 1.0 / 60.0 // Cap 120/240Hz ProMotion flood to crisp 60Hz
     private var nextPointerId: UInt64 = 1
     private var lastReportedBoundsSize: CGSize = .zero
     private var isForegroundObserverInstalled = false
+    private let layerLock = NSLock()
+    private var stallStartTime: CFAbsoluteTime = 0
+    private var lastRecoveryTime: CFAbsoluteTime = 0
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -91,20 +96,93 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         }
     }
 
-    public func enqueue(_ sampleBuffer: CMSampleBuffer, flushFirst: Bool) {
-        if flushFirst || displayLayer.status == .failed {
-            displayLayer.flush()
-        }
-        if displayLayer.isReadyForMoreMediaData {
-            displayLayer.enqueue(sampleBuffer)
+    /// Thread-safe background enqueue for uncompressed `CVPixelBuffer` sample buffers.
+    /// Mirrors `ScrcpyRuntime.m`'s proven tier-1/tier-2 policy:
+    /// - Never flushes on transient backpressure (drops display frame while `VTDecompressionSession`
+    ///   keeps all H.264/H.265 reference frames intact).
+    /// - Only triggers `flush + resetVideo` if the queue remains stalled continuously for >= 2.0s
+    ///   or enters `.failed` state.
+    nonisolated public func enqueueDecodedFrame(_ sampleBuffer: CMSampleBuffer, flushFirst: Bool) {
+        layerLock.lock()
+        var needsVideoReset = false
+        let now = CFAbsoluteTimeGetCurrent()
+
+        let layer = displayLayer
+        if #available(iOS 17.0, *) {
+            let renderer = layer.sampleBufferRenderer
+            if flushFirst || renderer.status == .failed {
+                if renderer.status == .failed && (now - lastRecoveryTime) > 1.5 {
+                    lastRecoveryTime = now
+                    needsVideoReset = true
+                }
+                renderer.flush()
+                stallStartTime = 0
+            }
+            if !renderer.isReadyForMoreMediaData {
+                if stallStartTime == 0 {
+                    stallStartTime = now
+                } else if (now - stallStartTime) >= 2.0 && (now - lastRecoveryTime) > 1.5 {
+                    renderer.flush()
+                    stallStartTime = 0
+                    lastRecoveryTime = now
+                    needsVideoReset = true
+                }
+                layerLock.unlock()
+                if needsVideoReset {
+                    session?.resetVideo()
+                }
+                return
+            }
+            stallStartTime = 0
+            renderer.enqueue(sampleBuffer)
+            if renderer.status == .failed {
+                renderer.flush()
+            }
         } else {
-            displayLayer.flush()
-            displayLayer.enqueue(sampleBuffer)
+            if flushFirst || layer.status == .failed {
+                if layer.status == .failed && (now - lastRecoveryTime) > 1.5 {
+                    lastRecoveryTime = now
+                    needsVideoReset = true
+                }
+                layer.flush()
+                stallStartTime = 0
+            }
+            if !layer.isReadyForMoreMediaData {
+                if stallStartTime == 0 {
+                    stallStartTime = now
+                } else if (now - stallStartTime) >= 2.0 && (now - lastRecoveryTime) > 1.5 {
+                    layer.flush()
+                    stallStartTime = 0
+                    lastRecoveryTime = now
+                    needsVideoReset = true
+                }
+                layerLock.unlock()
+                if needsVideoReset {
+                    session?.resetVideo()
+                }
+                return
+            }
+            stallStartTime = 0
+            layer.enqueue(sampleBuffer)
+            if layer.status == .failed {
+                layer.flush()
+            }
+        }
+        layerLock.unlock()
+
+        if needsVideoReset {
+            session?.resetVideo()
         }
     }
 
     public func flushLayer() {
-        displayLayer.flush()
+        layerLock.lock()
+        defer { layerLock.unlock() }
+        if #available(iOS 17.0, *) {
+            displayLayer.sampleBufferRenderer.flush()
+        } else {
+            displayLayer.flush()
+        }
     }
 
     @objc private func handleDidBecomeActive() {
@@ -117,15 +195,15 @@ public final class NativeVirtualAppDisplayUIView: UIView {
     // MARK: - Coordinate Mapping
 
     private func mappedRemotePoint(for locationInView: CGPoint) -> CGPoint? {
-        guard let session,
-              session.videoSize.width > 0,
-              session.videoSize.height > 0 else {
+        guard let session else { return nil }
+        let remoteSize = session.currentRemoteVideoSize()
+        guard remoteSize.width > 0, remoteSize.height > 0 else {
             return nil
         }
         return IPadWindowViewportCalculator.mapWindowPointToRemoteFrame(
             point: locationInView,
             windowBounds: bounds,
-            remoteFrameSize: session.videoSize
+            remoteFrameSize: remoteSize
         )
     }
 
@@ -151,10 +229,15 @@ public final class NativeVirtualAppDisplayUIView: UIView {
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesMoved(touches, with: event)
+        let now = CACurrentMediaTime()
         for touch in touches {
             let key = ObjectIdentifier(touch)
-            guard let pid = touchPointerMap[key],
-                  let remotePt = mappedRemotePoint(for: touch.location(in: self)) else { continue }
+            guard let pid = touchPointerMap[key] else { continue }
+            if let last = lastTouchMoveTimestamps[pid], (now - last) < minTouchMoveInterval {
+                continue
+            }
+            guard let remotePt = mappedRemotePoint(for: touch.location(in: self)) else { continue }
+            lastTouchMoveTimestamps[pid] = now
             session?.sendTouch(action: .move, pointerId: pid, remotePoint: remotePt, pressure: 1.0)
         }
     }
@@ -163,8 +246,9 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         super.touchesEnded(touches, with: event)
         for touch in touches {
             let key = ObjectIdentifier(touch)
-            guard let pid = touchPointerMap.removeValue(forKey: key),
-                  let remotePt = mappedRemotePoint(for: touch.location(in: self)) else { continue }
+            guard let pid = touchPointerMap.removeValue(forKey: key) else { continue }
+            lastTouchMoveTimestamps.removeValue(forKey: pid)
+            guard let remotePt = mappedRemotePoint(for: touch.location(in: self)) else { continue }
             session?.sendTouch(action: .up, pointerId: pid, remotePoint: remotePt, pressure: 0.0)
         }
     }
@@ -173,8 +257,9 @@ public final class NativeVirtualAppDisplayUIView: UIView {
         super.touchesCancelled(touches, with: event)
         for touch in touches {
             let key = ObjectIdentifier(touch)
-            guard let pid = touchPointerMap.removeValue(forKey: key),
-                  let remotePt = mappedRemotePoint(for: touch.location(in: self)) else { continue }
+            guard let pid = touchPointerMap.removeValue(forKey: key) else { continue }
+            lastTouchMoveTimestamps.removeValue(forKey: pid)
+            guard let remotePt = mappedRemotePoint(for: touch.location(in: self)) else { continue }
             session?.sendTouch(action: .up, pointerId: pid, remotePoint: remotePt, pressure: 0.0)
         }
     }
@@ -275,7 +360,7 @@ struct NativeVirtualAppDisplayRepresentable: UIViewRepresentable {
         let view = NativeVirtualAppDisplayUIView()
         view.session = session
         session.onVideoSampleBuffer = { [weak view] sampleBuffer, flushFirst in
-            view?.enqueue(sampleBuffer, flushFirst: flushFirst)
+            view?.enqueueDecodedFrame(sampleBuffer, flushFirst: flushFirst)
         }
         session.onRequestLayerFlush = { [weak view] in
             view?.flushLayer()

@@ -36,6 +36,7 @@ private struct NativeDraggableAppTileWrapper<Content: View>: UIViewRepresentable
     let onTap: () -> Void
     let onOpenInNewWindow: () -> Void
     let onReopenInVirtualDisplay: () -> Void
+    let onRenameApp: (() -> Void)?
     let onCopyPackageName: () -> Void
     let secondaryActionTitle: String?
     let onSecondaryAction: (() -> Void)?
@@ -47,6 +48,7 @@ private struct NativeDraggableAppTileWrapper<Content: View>: UIViewRepresentable
         onTap: @escaping () -> Void,
         onOpenInNewWindow: @escaping () -> Void,
         onReopenInVirtualDisplay: @escaping () -> Void,
+        onRenameApp: (() -> Void)? = nil,
         onCopyPackageName: @escaping () -> Void,
         secondaryActionTitle: String? = nil,
         onSecondaryAction: (() -> Void)? = nil,
@@ -57,6 +59,7 @@ private struct NativeDraggableAppTileWrapper<Content: View>: UIViewRepresentable
         self.onTap = onTap
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onReopenInVirtualDisplay = onReopenInVirtualDisplay
+        self.onRenameApp = onRenameApp
         self.onCopyPackageName = onCopyPackageName
         self.secondaryActionTitle = secondaryActionTitle
         self.onSecondaryAction = onSecondaryAction
@@ -205,6 +208,15 @@ private struct NativeDraggableAppTileWrapper<Content: View>: UIViewRepresentable
                     self.parent.onReopenInVirtualDisplay()
                 })
 
+                if let onRename = self.parent.onRenameApp {
+                    actions.append(UIAction(
+                        title: NSLocalizedString("Rename Display Label", comment: "Context menu"),
+                        image: UIImage(systemName: "pencil")
+                    ) { _ in
+                        onRename()
+                    })
+                }
+
                 let copyMenu = UIMenu(options: .displayInline, children: [
                     UIAction(
                         title: NSLocalizedString("Copy Package Name", comment: "Context menu"),
@@ -238,7 +250,7 @@ public struct RealAndroidAppIconView: View {
 
     public var body: some View {
         let _ = iconCache.revision
-        let cachedImage = iconCache.cachedIcon(forPackage: app.packageName)
+        let cachedImage = iconCache.cachedIcon(forPackage: app.packageName, userId: app.userId)
 
         ZStack(alignment: .bottomTrailing) {
             Group {
@@ -285,7 +297,12 @@ public struct RealAndroidAppIconView: View {
             }
         }
         .onAppear {
-            iconCache.requestIconIfNeeded(packageName: app.packageName, userId: app.userId, serial: serial)
+            iconCache.requestIconIfNeeded(
+                packageName: app.packageName,
+                userId: app.userId,
+                serial: serial,
+                launcherActivity: app.launcherActivity
+            )
         }
     }
 }
@@ -304,6 +321,7 @@ public struct DeviceAppLauncherView: View {
 
     @ObservedObject private var windowTracker = NativeVirtualAppWindowTracker.shared
     @ObservedObject private var prefs = MultiWindowPreferencesStore.shared
+    @ObservedObject private var iconCache = AndroidAppIconCache.shared
 
     @State private var apps: [RemoteAndroidApp] = []
     @State private var detectedUsers: [AndroidUserProfile] = []
@@ -316,6 +334,8 @@ public struct DeviceAppLauncherView: View {
     @State private var inlinePresentedPayload: VirtualAppWindowPayload? = nil
     @State private var recentPackages: [String] = RemoteAppLaunchService.shared.recentPackages
     @State private var showLauncherSettingsSheet: Bool = false
+    @State private var renamingApp: RemoteAndroidApp? = nil
+    @State private var renameDraftText: String = ""
 
     private var supportsMultiWindow: Bool {
         UIApplication.shared.supportsMultipleScenes
@@ -330,9 +350,25 @@ public struct DeviceAppLauncherView: View {
         resolvedSerial.isEmpty ? "\(host):\(port)" : resolvedSerial
     }
 
+    private var resolvedAppsWithAliases: [RemoteAndroidApp] {
+        apps.map { app in
+            if let alias = prefs.customAlias(forAppID: app.id) {
+                return RemoteAndroidApp(
+                    packageName: app.packageName,
+                    displayName: alias,
+                    isSystemApp: app.isSystemApp,
+                    userId: app.userId,
+                    userLabel: app.userLabel,
+                    launcherActivity: app.launcherActivity
+                )
+            }
+            return app
+        }
+    }
+
     private var filteredApps: [RemoteAndroidApp] {
         RemoteAppListParser.filter(
-            apps: apps,
+            apps: resolvedAppsWithAliases,
             query: searchText,
             includeSystemApps: showSystemApps,
             recentPackageNames: recentPackages,
@@ -341,9 +377,13 @@ public struct DeviceAppLauncherView: View {
         )
     }
 
+    private var clonedApps: [RemoteAndroidApp] {
+        resolvedAppsWithAliases.filter { $0.isClonedProfile && (showSystemApps || !$0.isSystemApp) }
+    }
+
     private var recentApps: [RemoteAndroidApp] {
         var lookup: [String: RemoteAndroidApp] = [:]
-        for app in apps {
+        for app in resolvedAppsWithAliases {
             lookup[app.id] = app
             if app.userId == 0 {
                 lookup[app.packageName] = app
@@ -353,7 +393,7 @@ public struct DeviceAppLauncherView: View {
     }
 
     private var clonedAppCount: Int {
-        apps.filter { $0.isClonedProfile && (showSystemApps || !$0.isSystemApp) }.count
+        clonedApps.count
     }
 
     public init(
@@ -428,6 +468,42 @@ public struct DeviceAppLauncherView: View {
         .onChange(of: prefs.showSystemAppsByDefault) { newValue in
             showSystemApps = newValue
         }
+        .onChange(of: prefs.iconSourceMode) { _ in
+            loadApps(forceRefresh: true)
+        }
+        .onChange(of: showSystemApps) { newValue in
+            if newValue && !apps.isEmpty {
+                loadApps(forceRefresh: true)
+            }
+        }
+        .onChange(of: prefs.selectedIconPackPackage) { _ in
+            if prefs.iconSourceMode == .customIconPack {
+                loadApps(forceRefresh: true)
+            }
+        }
+        .alert("Rename Display Label", isPresented: Binding(
+            get: { renamingApp != nil },
+            set: { if !$0 { renamingApp = nil } }
+        )) {
+            TextField("Custom name (e.g. WeChat Main)", text: $renameDraftText)
+            Button("Save") {
+                if let app = renamingApp {
+                    prefs.setCustomAlias(renameDraftText, forAppID: app.id)
+                }
+                renamingApp = nil
+            }
+            Button("Reset", role: .destructive) {
+                if let app = renamingApp {
+                    prefs.setCustomAlias(nil, forAppID: app.id)
+                }
+                renamingApp = nil
+            }
+            Button("Cancel", role: .cancel) {
+                renamingApp = nil
+            }
+        } message: {
+            Text("Set a custom display name for this app or cloned profile on this iPad/iPhone.")
+        }
         .sheet(isPresented: $showLauncherSettingsSheet) {
             NavigationView {
                 MultiWindowAndLauncherSettingsView()
@@ -469,6 +545,10 @@ public struct DeviceAppLauncherView: View {
 
                     compactOptionsRow
 
+                    if !clonedApps.isEmpty && prefs.showClonedUsers && searchText.isEmpty {
+                        clonedAppsSection
+                    }
+
                     if !recentApps.isEmpty && searchText.isEmpty && prefs.launcherSortOrder == .recentFirst {
                         recentAppsSection
                     }
@@ -487,6 +567,16 @@ public struct DeviceAppLauncherView: View {
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
                                     .background(Color.orange.opacity(0.14), in: Capsule())
+                            }
+
+                            if let packName = iconCache.activeIconPackName {
+                                Label(packName, systemImage: "paintbrush.pointed.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.purple)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                    .lineLimit(1)
                             }
 
                             Spacer()
@@ -581,6 +671,31 @@ public struct DeviceAppLauncherView: View {
         )
     }
 
+    private var clonedAppsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.orange)
+                Text("Cloned / Dual Apps")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .textCase(.uppercase)
+            }
+            .padding(.horizontal, 4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(clonedApps) { app in
+                        appGridTile(app, fixedWidth: 92)
+                    }
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
     private var recentAppsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Recently Opened")
@@ -642,6 +757,10 @@ public struct DeviceAppLauncherView: View {
             onTap: { handleAppAction(app) },
             onOpenInNewWindow: { openInNewWindow(app, forceStop: forceReopenInVirtualDisplay) },
             onReopenInVirtualDisplay: { openInNewWindow(app, forceStop: true) },
+            onRenameApp: {
+                renameDraftText = app.displayName
+                renamingApp = app
+            },
             onCopyPackageName: { UIPasteboard.general.string = app.packageName },
             secondaryActionTitle: isSwitchMode ? NSLocalizedString("Switch in This Window", comment: "Switch app") : nil,
             onSecondaryAction: isSwitchMode ? { handleAppAction(app) } : nil
@@ -706,6 +825,10 @@ public struct DeviceAppLauncherView: View {
             onTap: { handleAppAction(app) },
             onOpenInNewWindow: { openInNewWindow(app, forceStop: forceReopenInVirtualDisplay) },
             onReopenInVirtualDisplay: { openInNewWindow(app, forceStop: true) },
+            onRenameApp: {
+                renameDraftText = app.displayName
+                renamingApp = app
+            },
             onCopyPackageName: { UIPasteboard.general.string = app.packageName },
             secondaryActionTitle: isSwitchMode ? NSLocalizedString("Switch in This Window", comment: "Switch app") : nil,
             onSecondaryAction: isSwitchMode ? { handleAppAction(app) } : nil
@@ -834,6 +957,34 @@ public struct DeviceAppLauncherView: View {
                     _ = adb.executeADBCommand(["connect", effectiveSerial], returnCode: &rc)
                 }
 
+                // FAST PATH (Android-Dex Logic Engine Architecture):
+                // Run bundled 16 KB Android DEX helper (`scrcpy-app-helper.jar`) via `app_process`
+                // to fetch all users + cloned apps + true custom clone names (e.g. "微信 大号") +
+                // active icon packs in ~0.4s, then stream authentic Android-rendered desktop icons!
+                if let helperResult = AndroidAppHelperBridge.shared.fetchAppsAndProfiles(
+                    serial: effectiveSerial,
+                    listenPort: listenPort
+                ), !helperResult.apps.isEmpty {
+                    let includeSys = MultiWindowPreferencesStore.shared.showSystemAppsByDefault
+                    DispatchQueue.main.async {
+                        self.isLoading = false
+                        self.detectedUsers = helperResult.users
+                        self.apps = helperResult.apps
+                        self.errorMessage = nil
+                    }
+
+                    // Stream native Android Canvas-rendered icons (system UXIcon theme / third-party icon pack / clone badges)
+                    AndroidAppIconCache.shared.startHelperIconStream(
+                        serial: effectiveSerial,
+                        listenPort: listenPort,
+                        discoveredPacks: helperResult.iconPacks,
+                        detectedActivePack: helperResult.activeIconPack,
+                        includeSystemApps: includeSys
+                    )
+                    return
+                }
+
+                // FALLBACK PATH (if an unusual OEM blocks `app_process`):
                 // 1. Discover ALL Android users via `pm list users` + `dumpsys user`
                 let usersOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "pm list users 2>/dev/null")
                 let dumpsysUsersOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: "dumpsys user 2>/dev/null | grep -E 'UserInfo\\{'")
@@ -851,7 +1002,7 @@ public struct DeviceAppLauncherView: View {
                 let dumpsysMultiAppOut = Self.runShellQuery(
                     serial: effectiveSerial,
                     listenPort: listenPort,
-                    command: "dumpsys oplus_multiapp 2>/dev/null; dumpsys multiapp 2>/dev/null"
+                    command: "dumpsys oplus_multi_app 2>/dev/null; dumpsys oplus_multiapp 2>/dev/null; dumpsys multiapp 2>/dev/null; content query --uri content://com.oplus.multiapp.provider/multiapp 2>/dev/null | head -n 50"
                 )
                 let clonedCustomNames = RemoteAppListParser.parseClonedAppCustomNames(from: cloneAliasesOut + "\n" + dumpsysMultiAppOut)
 
@@ -885,6 +1036,14 @@ public struct DeviceAppLauncherView: View {
                     let listAppsOut = Self.runShellQuery(serial: effectiveSerial, listenPort: listenPort, command: listAppsCmd, timeoutSeconds: 8.0)
                     localizedLabels = RemoteAppListParser.parseScrcpyListAppsLabels(listAppsOut)
                 }
+
+                // 5.5 Discover installed third-party Android icon packs and build active appfilter.xml index
+                AndroidAppIconCache.shared.discoverAndLoadIconPacks(
+                    serial: effectiveSerial,
+                    listenPort: listenPort,
+                    localizedLabels: localizedLabels,
+                    apkPathMap: apkPathMap
+                )
 
                 // 6. Query primary user 0 first so we know the authoritative third-party package set & launcher activities
                 var allApps: [RemoteAndroidApp] = []

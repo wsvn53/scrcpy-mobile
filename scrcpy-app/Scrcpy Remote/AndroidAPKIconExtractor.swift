@@ -478,6 +478,10 @@ public enum APKIconSelector {
         return 1
     }
 
+    static func parseStringPoolPublic(bytes: [UInt8], chunkStart: Int, chunkSize: Int) -> [String] {
+        parseStringPool(bytes: bytes, chunkStart: chunkStart, chunkSize: chunkSize)
+    }
+
     private static func parseStringPool(bytes: [UInt8], chunkStart: Int, chunkSize: Int) -> [String] {
         guard chunkStart + 28 <= bytes.count else { return [] }
         let stringCount = Int(APKZIPParser.readUInt32LE(bytes, chunkStart + 8))
@@ -542,19 +546,230 @@ public enum APKIconSelector {
     }
 }
 
+// MARK: - 2.5 Third-Party Android Icon Pack Parser (`appfilter.xml`)
+
+public struct AndroidIconPackInfo: Identifiable, Codable, Equatable, Hashable {
+    public var id: String { packageName }
+    public let packageName: String
+    public let displayName: String
+    public let apkPath: String
+
+    public init(packageName: String, displayName: String, apkPath: String) {
+        self.packageName = packageName
+        self.displayName = displayName
+        self.apkPath = apkPath
+    }
+}
+
+public struct ParsedIconPackIndex: Equatable {
+    public let packageName: String
+    public let apkPath: String
+    public let packageToDrawable: [String: String]
+    public let componentToDrawable: [String: String]
+    public let drawableNameToEntry: [String: APKZIPEntry]
+
+    public func iconEntry(forPackage pkg: String, activity: String?) -> APKZIPEntry? {
+        if let act = activity, !act.isEmpty {
+            let fullComp = act.hasPrefix(".") ? "\(pkg)/\(pkg)\(act)" : (act.contains("/") ? act : "\(pkg)/\(act)")
+            if let drawable = componentToDrawable[fullComp.lowercased()],
+               let entry = drawableNameToEntry[drawable.lowercased()] {
+                return entry
+            }
+        }
+        if let drawable = packageToDrawable[pkg.lowercased()],
+           let entry = drawableNameToEntry[drawable.lowercased()] {
+            return entry
+        }
+        // Fallback: some packs name icons directly after the package with underscores
+        let underscored = pkg.lowercased().replacingOccurrences(of: ".", with: "_")
+        return drawableNameToEntry[underscored]
+    }
+}
+
+public enum IconPackAppFilterParser {
+    /// Parses standard Android icon pack `appfilter.xml` (plain UTF-8 XML text) into
+    /// `(packageToDrawable, componentToDrawable)` lookup tables.
+    public static func parsePlainAppFilterXML(_ xmlText: String) -> (packageMap: [String: String], componentMap: [String: String]) {
+        var pkgMap: [String: String] = [:]
+        var compMap: [String: String] = [:]
+
+        // Match `<item ... component="ComponentInfo{pkg/act}" ... drawable="name" .../>` in either attribute order
+        let itemPattern = #"<item\b[^>]*>"#
+        guard let itemRegex = try? NSRegularExpression(pattern: itemPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return (pkgMap, compMap)
+        }
+        let compAttrRegex = try? NSRegularExpression(pattern: #"component\s*=\s*"([^"]+)""#, options: .caseInsensitive)
+        let pkgAttrRegex = try? NSRegularExpression(pattern: #"package\s*=\s*"([^"]+)""#, options: .caseInsensitive)
+        let drawAttrRegex = try? NSRegularExpression(pattern: #"drawable\s*=\s*"([^"]+)""#, options: .caseInsensitive)
+
+        let nsText = xmlText as NSString
+        let matches = itemRegex.matches(in: xmlText, range: NSRange(location: 0, length: nsText.length))
+        for m in matches {
+            let tag = nsText.substring(with: m.range)
+            let nsTag = tag as NSString
+            let tagRange = NSRange(location: 0, length: nsTag.length)
+
+            guard let dMatch = drawAttrRegex?.firstMatch(in: tag, range: tagRange),
+                  dMatch.numberOfRanges >= 2 else { continue }
+            let drawable = nsTag.substring(with: dMatch.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !drawable.isEmpty else { continue }
+
+            if let cMatch = compAttrRegex?.firstMatch(in: tag, range: tagRange),
+               cMatch.numberOfRanges >= 2 {
+                var comp = nsTag.substring(with: cMatch.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if comp.hasPrefix("ComponentInfo{"), comp.hasSuffix("}") {
+                    comp = String(comp.dropFirst("ComponentInfo{".count).dropLast())
+                }
+                let lowerComp = comp.lowercased()
+                compMap[lowerComp] = drawable
+                if let slash = lowerComp.firstIndex(of: "/") {
+                    let pkg = String(lowerComp[..<slash])
+                    if pkgMap[pkg] == nil {
+                        pkgMap[pkg] = drawable
+                    }
+                }
+            } else if let pMatch = pkgAttrRegex?.firstMatch(in: tag, range: tagRange),
+                      pMatch.numberOfRanges >= 2 {
+                let pkg = nsTag.substring(with: pMatch.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !pkg.isEmpty && pkgMap[pkg] == nil {
+                    pkgMap[pkg] = drawable
+                }
+            }
+        }
+
+        return (pkgMap, compMap)
+    }
+
+    /// Parses compiled binary AXML `res/xml/appfilter.xml` when an icon pack stores it in `res/xml/`.
+    public static func parseBinaryAppFilterXML(_ data: Data) -> (packageMap: [String: String], componentMap: [String: String]) {
+        let bytes = [UInt8](data)
+        let count = bytes.count
+        guard count >= 8, APKZIPParser.readUInt16LE(bytes, 0) == 0x0003 else {
+            return ([:], [:])
+        }
+
+        var stringPool: [String] = []
+        var pkgMap: [String: String] = [:]
+        var compMap: [String: String] = [:]
+
+        var offset = Int(APKZIPParser.readUInt16LE(bytes, 2))
+        while offset + 8 <= count {
+            let chunkType = APKZIPParser.readUInt16LE(bytes, offset)
+            let headerSize = Int(APKZIPParser.readUInt16LE(bytes, offset + 2))
+            let chunkSize = Int(APKZIPParser.readUInt32LE(bytes, offset + 4))
+            guard chunkSize >= 8, offset + chunkSize <= count else { break }
+
+            if chunkType == 0x0001 {
+                stringPool = APKIconSelector.parseStringPoolPublic(bytes: bytes, chunkStart: offset, chunkSize: chunkSize)
+            } else if chunkType == 0x0102 {
+                guard offset + headerSize + 20 <= offset + chunkSize else {
+                    offset += chunkSize
+                    continue
+                }
+                let nameIdx = Int(Int32(bitPattern: APKZIPParser.readUInt32LE(bytes, offset + headerSize + 4)))
+                let attrStart = Int(APKZIPParser.readUInt16LE(bytes, offset + headerSize + 8))
+                let attrSize = Int(APKZIPParser.readUInt16LE(bytes, offset + headerSize + 10))
+                let attrCount = Int(APKZIPParser.readUInt16LE(bytes, offset + headerSize + 12))
+                let tagName = (nameIdx >= 0 && nameIdx < stringPool.count) ? stringPool[nameIdx] : ""
+
+                if tagName == "item" {
+                    var compVal = ""
+                    var pkgVal = ""
+                    var drawVal = ""
+                    let baseAttr = offset + headerSize + attrStart
+                    for a in 0..<attrCount {
+                        let pos = baseAttr + a * attrSize
+                        guard pos + 20 <= offset + chunkSize else { break }
+                        let attrNameIdx = Int(Int32(bitPattern: APKZIPParser.readUInt32LE(bytes, pos + 4)))
+                        let rawValIdx = Int(Int32(bitPattern: APKZIPParser.readUInt32LE(bytes, pos + 8)))
+                        let valType = bytes[pos + 15]
+                        let valData = Int(Int32(bitPattern: APKZIPParser.readUInt32LE(bytes, pos + 16)))
+
+                        let attrName = (attrNameIdx >= 0 && attrNameIdx < stringPool.count) ? stringPool[attrNameIdx] : ""
+                        let strValue: String
+                        if rawValIdx >= 0 && rawValIdx < stringPool.count {
+                            strValue = stringPool[rawValIdx]
+                        } else if valType == 0x03 && valData >= 0 && valData < stringPool.count {
+                            strValue = stringPool[valData]
+                        } else {
+                            strValue = ""
+                        }
+
+                        if attrName == "component" { compVal = strValue }
+                        else if attrName == "package" { pkgVal = strValue }
+                        else if attrName == "drawable" { drawVal = strValue }
+                    }
+
+                    if !drawVal.isEmpty {
+                        if !compVal.isEmpty {
+                            var comp = compVal
+                            if comp.hasPrefix("ComponentInfo{"), comp.hasSuffix("}") {
+                                comp = String(comp.dropFirst("ComponentInfo{".count).dropLast())
+                            }
+                            let lowerComp = comp.lowercased()
+                            compMap[lowerComp] = drawVal
+                            if let slash = lowerComp.firstIndex(of: "/") {
+                                let pkg = String(lowerComp[..<slash])
+                                if pkgMap[pkg] == nil { pkgMap[pkg] = drawVal }
+                            }
+                        } else if !pkgVal.isEmpty {
+                            let lowerPkg = pkgVal.lowercased()
+                            if pkgMap[lowerPkg] == nil { pkgMap[lowerPkg] = drawVal }
+                        }
+                    }
+                }
+            }
+            offset += chunkSize
+        }
+
+        return (pkgMap, compMap)
+    }
+
+    public static func buildDrawableEntryIndex(from entries: [APKZIPEntry]) -> [String: APKZIPEntry] {
+        var best: [String: (entry: APKZIPEntry, weight: Int)] = [:]
+        for entry in entries {
+            let lower = entry.name.lowercased()
+            guard (lower.hasSuffix(".png") || lower.hasSuffix(".webp")),
+                  !lower.hasSuffix(".9.png"),
+                  (lower.hasPrefix("res/drawable") || lower.hasPrefix("res/mipmap")) else { continue }
+            let stem = ((lower as NSString).lastPathComponent as NSString).deletingPathExtension
+            guard !stem.isEmpty else { continue }
+
+            var weight = 1
+            if lower.contains("nodpi") { weight = 6 }
+            else if lower.contains("xxxhdpi") { weight = 5 }
+            else if lower.contains("xxhdpi") { weight = 4 }
+            else if lower.contains("xhdpi") { weight = 3 }
+            else if lower.contains("hdpi") && !lower.contains("mdpi") { weight = 2 }
+
+            if let existing = best[stem], existing.weight >= weight {
+                continue
+            }
+            best[stem] = (entry, weight)
+        }
+        return best.mapValues(\.entry)
+    }
+}
+
 // MARK: - 3. Live Disk + Memory Icon Cache & Remote Extractor (`shell: ... | base64`)
 
 public final class AndroidAppIconCache: ObservableObject {
     public static let shared = AndroidAppIconCache()
 
     @Published public private(set) var revision: Int = 0
+    @Published public private(set) var discoveredIconPacks: [AndroidIconPackInfo] = []
+    @Published public private(set) var activeIconPackName: String? = nil
 
     private let memoryCache = NSCache<NSString, UIImage>()
     private let diskDirectory: URL
     private let stateLock = NSLock()
-    private var inFlightPackages = Set<String>()
-    private var failedPackages = Set<String>()
+    private var inFlightKeys = Set<String>()
+    private var failedKeys = Set<String>()
     private var apkPathMap: [String: String] = [:]
+    private var activeIconPackIndex: ParsedIconPackIndex? = nil
+    private var helperNamespace: String = "dex_auto"
+    private var isHelperStreaming: Bool = false
+    private let helperStreamQueue = DispatchQueue(label: "com.scrcpy.remote.icon.helperstream", qos: .userInitiated)
     private let fetchSemaphore = DispatchSemaphore(value: 4)
     private let fetchQueue = DispatchQueue(label: "com.scrcpy.remote.icon.fetch", qos: .userInitiated, attributes: .concurrent)
 
@@ -565,18 +780,149 @@ public final class AndroidAppIconCache: ObservableObject {
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
     }
 
-    public func cachedIcon(forPackage packageName: String) -> UIImage? {
-        let key = packageName as NSString
+    private func activePackPrefix() -> String {
+        stateLock.lock()
+        let prefix = activeIconPackIndex?.packageName ?? helperNamespace
+        stateLock.unlock()
+        return prefix
+    }
+
+    public func cachedIcon(forPackage packageName: String, userId: Int = 0) -> UIImage? {
+        let prefix = activePackPrefix()
+        // 1. Exact per-user icon (preserves native Android clone badge rendered by AppHelperMain!)
+        if userId != 0 {
+            let userCacheKey = "\(prefix)__u\(userId)__\(packageName)"
+            if let img = lookupCachedImage(cacheKey: userCacheKey) {
+                return img
+            }
+        }
+        // 2. Primary user icon
+        let primaryKey = "\(prefix)__\(packageName)"
+        if let img = lookupCachedImage(cacheKey: primaryKey) {
+            return img
+        }
+        return nil
+    }
+
+    private func lookupCachedImage(cacheKey: String) -> UIImage? {
+        let key = cacheKey as NSString
         if let mem = memoryCache.object(forKey: key) {
             return mem
         }
-        let fileURL = diskURL(forPackage: packageName)
+        let fileURL = diskURL(forCacheKey: cacheKey)
         if let data = try? Data(contentsOf: fileURL),
            let img = UIImage(data: data) {
             memoryCache.setObject(img, forKey: key)
             return img
         }
         return nil
+    }
+
+    /// Updates discovered icon packs from the Android DEX helper and streams all
+    /// authentic home-screen / icon-pack / badged icons rendered natively on Android Canvas.
+    public func startHelperIconStream(
+        serial: String,
+        listenPort: Int,
+        discoveredPacks: [AndroidIconPackInfo],
+        detectedActivePack: AndroidIconPackInfo?,
+        includeSystemApps: Bool
+    ) {
+        let prefs = MultiWindowPreferencesStore.shared
+        let helperMode: String
+        let namespace: String
+        let initialPackLabel: String?
+
+        switch prefs.iconSourceMode {
+        case .originalAppIcons:
+            helperMode = "orig"
+            namespace = "dex_orig"
+            initialPackLabel = nil
+        case .customIconPack:
+            let chosen = discoveredPacks.first { $0.packageName == prefs.selectedIconPackPackage } ?? discoveredPacks.first
+            if let chosen {
+                helperMode = "custom:\(chosen.packageName)"
+                namespace = "dex_\(chosen.packageName)"
+                initialPackLabel = chosen.displayName
+            } else {
+                helperMode = "auto"
+                namespace = "dex_auto"
+                initialPackLabel = nil
+            }
+        case .autoIconPack:
+            helperMode = "auto"
+            if let active = detectedActivePack {
+                namespace = "dex_\(active.packageName)"
+                initialPackLabel = active.displayName
+            } else {
+                namespace = "dex_auto"
+                initialPackLabel = NSLocalizedString("System Theme", comment: "System desktop icon theme badge")
+            }
+        }
+
+        stateLock.lock()
+        activeIconPackIndex = nil
+        helperNamespace = namespace
+        isHelperStreaming = true
+        failedKeys.removeAll()
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.discoveredIconPacks = discoveredPacks
+            self.activeIconPackName = initialPackLabel
+            self.revision &+= 1
+        }
+
+        helperStreamQueue.async { [weak self] in
+            guard let self else { return }
+            var pendingUIUpdates = 0
+            var activeNS = namespace
+
+            let streamedCount = AndroidAppHelperBridge.shared.streamRenderedIcons(
+                serial: serial,
+                listenPort: listenPort,
+                mode: helperMode,
+                iconSize: 112,
+                includeSystemApps: includeSystemApps,
+                onBegin: { packPkg, packLabel in
+                    if !packPkg.isEmpty {
+                        activeNS = "dex_\(packPkg)"
+                        self.stateLock.lock()
+                        self.helperNamespace = activeNS
+                        self.stateLock.unlock()
+                        DispatchQueue.main.async {
+                            self.activeIconPackName = packLabel.isEmpty ? packPkg : packLabel
+                            self.revision &+= 1
+                        }
+                    }
+                },
+                onIcon: { event in
+                    guard let image = UIImage(data: event.pngData) else { return }
+                    let cacheKey = event.userId == 0
+                        ? "\(activeNS)__\(event.packageName)"
+                        : "\(activeNS)__u\(event.userId)__\(event.packageName)"
+                    self.memoryCache.setObject(image, forKey: cacheKey as NSString)
+                    try? event.pngData.write(to: self.diskURL(forCacheKey: cacheKey), options: .atomic)
+
+                    pendingUIUpdates += 1
+                    if pendingUIUpdates >= 4 {
+                        pendingUIUpdates = 0
+                        DispatchQueue.main.async {
+                            self.revision &+= 1
+                        }
+                    }
+                }
+            )
+
+            self.stateLock.lock()
+            self.isHelperStreaming = false
+            self.stateLock.unlock()
+
+            DispatchQueue.main.async {
+                if streamedCount > 0 {
+                    self.revision &+= 1
+                }
+            }
+        }
     }
 
     public func registerAPKPaths(_ map: [String: String], forSerial serial: String) {
@@ -587,26 +933,216 @@ public final class AndroidAppIconCache: ObservableObject {
         stateLock.unlock()
     }
 
+    /// Discovers installed third-party Android icon packs on the device and loads the active
+    /// pack's `appfilter.xml` index according to the user's `iconSourceMode` preference.
+    public func discoverAndLoadIconPacks(
+        serial: String,
+        listenPort: Int,
+        localizedLabels: [String: String],
+        apkPathMap: [String: String]
+    ) {
+        let queryCmd = """
+        (cmd package query-activities --brief -a org.adw.launcher.THEMES 2>/dev/null; \
+         cmd package query-activities --brief -a com.novalauncher.THEME 2>/dev/null; \
+         cmd package query-activities --brief -a com.gau.go.launcherex.theme 2>/dev/null; \
+         cmd package query-activities --brief -a com.anddoes.launcher.THEME 2>/dev/null)
+        """
+        let queryOut = Self.runShellText(serial: serial, listenPort: listenPort, command: queryCmd, maxBytes: 65_536) ?? ""
+
+        var foundPkgs = Set<String>()
+        for line in queryOut.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let slash = trimmed.firstIndex(of: "/") {
+                let pkg = String(trimmed[..<slash]).trimmingCharacters(in: .whitespaces)
+                if RemoteAppListParser.isValidAndroidPackageName(pkg) {
+                    foundPkgs.insert(pkg)
+                }
+            }
+        }
+
+        // Also detect OEM settings referencing the currently active launcher icon pack
+        let themeSettingsOut = Self.runShellText(
+            serial: serial,
+            listenPort: listenPort,
+            command: "(settings list system 2>/dev/null; settings list secure 2>/dev/null) | grep -iE 'icon_pack|iconpack|launcher_icon|theme_icon' | head -n 30",
+            maxBytes: 16_384
+        ) ?? ""
+
+        var packs: [AndroidIconPackInfo] = []
+        for pkg in foundPkgs.sorted() {
+            let path = apkPathMap[pkg] ?? Self.resolveAllAPKPaths(packageName: pkg, userId: 0, serial: serial, listenPort: listenPort).first ?? ""
+            guard !path.isEmpty else { continue }
+            let name = localizedLabels[pkg] ?? RemoteAppListParser.friendlyDisplayName(for: pkg)
+            packs.append(AndroidIconPackInfo(packageName: pkg, displayName: name, apkPath: path))
+        }
+
+        let prefs = MultiWindowPreferencesStore.shared
+        let mode = prefs.iconSourceMode
+        let preferredPkg = prefs.selectedIconPackPackage
+
+        var chosenPack: AndroidIconPackInfo? = nil
+        switch mode {
+        case .originalAppIcons:
+            chosenPack = nil
+        case .customIconPack:
+            chosenPack = packs.first { $0.packageName == preferredPkg } ?? packs.first
+        case .autoIconPack:
+            // Prefer whichever installed icon pack is mentioned in device settings, else first installed pack
+            chosenPack = packs.first { themeSettingsOut.contains($0.packageName) } ?? packs.first
+        }
+
+        var parsedIndex: ParsedIconPackIndex? = nil
+        if let pack = chosenPack {
+            parsedIndex = Self.loadIconPackIndex(pack: pack, serial: serial, listenPort: listenPort)
+        }
+
+        stateLock.lock()
+        let prevPackPkg = activeIconPackIndex?.packageName
+        activeIconPackIndex = parsedIndex
+        if prevPackPkg != parsedIndex?.packageName {
+            failedKeys.removeAll()
+        }
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.discoveredIconPacks = packs
+            self.activeIconPackName = parsedIndex != nil ? chosenPack?.displayName : nil
+            self.revision &+= 1
+        }
+    }
+
+    public func deactivateIconPackIndex() {
+        stateLock.lock()
+        activeIconPackIndex = nil
+        failedKeys.removeAll()
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            self.activeIconPackName = nil
+            self.revision &+= 1
+        }
+    }
+
+    private static func loadIconPackIndex(pack: AndroidIconPackInfo, serial: String, listenPort: Int) -> ParsedIconPackIndex? {
+        let quotedPath = "'\(pack.apkPath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        guard let sizeText = runShellText(
+            serial: serial,
+            listenPort: listenPort,
+            command: "stat -c %s \(quotedPath) 2>/dev/null || wc -c < \(quotedPath) 2>/dev/null",
+            maxBytes: 256
+        ),
+        let digits = sizeText.components(separatedBy: CharacterSet.decimalDigits.inverted).first(where: { !$0.isEmpty }),
+        let fileSize = UInt64(digits), fileSize > 256 else {
+            return nil
+        }
+
+        let tailLen = min(fileSize, 65_536)
+        let tailStart = fileSize - tailLen
+        guard let tailData = readRemoteFileRange(
+            quotedPath: quotedPath,
+            offset: tailStart,
+            length: Int(tailLen),
+            useGzip: false,
+            serial: serial,
+            listenPort: listenPort
+        ),
+        let eocd = APKZIPParser.parseEOCD(from: tailData) else {
+            return nil
+        }
+
+        let cdOffset = UInt64(eocd.centralDirectoryOffset)
+        let cdSize = Int(eocd.centralDirectorySize)
+        guard cdSize > 0 && cdSize <= 12 * 1024 * 1024 else { return nil }
+
+        let cdData: Data
+        if cdOffset >= tailStart && (cdOffset - tailStart) + UInt64(cdSize) <= UInt64(tailData.count) {
+            let start = Int(cdOffset - tailStart)
+            cdData = tailData.subdata(in: start..<(start + cdSize))
+        } else {
+            guard let fetched = readRemoteFileRange(
+                quotedPath: quotedPath,
+                offset: cdOffset,
+                length: cdSize,
+                useGzip: cdSize > 96_000,
+                serial: serial,
+                listenPort: listenPort
+            ) else { return nil }
+            cdData = fetched
+        }
+
+        let entries = APKZIPParser.parseCentralDirectory(from: cdData)
+        guard !entries.isEmpty else { return nil }
+
+        let drawableIndex = IconPackAppFilterParser.buildDrawableEntryIndex(from: entries)
+        guard !drawableIndex.isEmpty else { return nil }
+
+        // Locate `assets/appfilter.xml` (plain XML) or `res/xml/appfilter.xml` (compiled AXML)
+        let filterCandidates = entries.filter {
+            let l = $0.name.lowercased()
+            return l == "assets/appfilter.xml" || l == "res/xml/appfilter.xml" || l.hasSuffix("/appfilter.xml")
+        }
+
+        var pkgMap: [String: String] = [:]
+        var compMap: [String: String] = [:]
+
+        for candidate in filterCandidates {
+            guard candidate.uncompressedSize > 16 && candidate.uncompressedSize <= 12 * 1024 * 1024,
+                  let filterBytes = fetchAndDecompressEntry(
+                    candidate,
+                    quotedPath: quotedPath,
+                    useGzip: candidate.compressedSize > 96_000,
+                    serial: serial,
+                    listenPort: listenPort
+                  ) else { continue }
+
+            let parsed: (packageMap: [String: String], componentMap: [String: String])
+            if filterBytes.count >= 2 && filterBytes[0] == 0x03 && filterBytes[1] == 0x00 {
+                parsed = IconPackAppFilterParser.parseBinaryAppFilterXML(filterBytes)
+            } else {
+                let text = String(decoding: filterBytes, as: UTF8.self)
+                parsed = IconPackAppFilterParser.parsePlainAppFilterXML(text)
+            }
+            if !parsed.packageMap.isEmpty {
+                pkgMap = parsed.packageMap
+                compMap = parsed.componentMap
+                break
+            }
+        }
+
+        return ParsedIconPackIndex(
+            packageName: pack.packageName,
+            apkPath: pack.apkPath,
+            packageToDrawable: pkgMap,
+            componentToDrawable: compMap,
+            drawableNameToEntry: drawableIndex
+        )
+    }
+
     /// Clears transient failure memory on user-initiated refresh so icons can be retried.
     public func resetTransientFailures() {
         stateLock.lock()
-        failedPackages.removeAll()
+        failedKeys.removeAll()
         stateLock.unlock()
     }
 
-    public func requestIconIfNeeded(packageName: String, userId: Int, serial: String) {
+    public func requestIconIfNeeded(packageName: String, userId: Int, serial: String, launcherActivity: String? = nil) {
         guard !packageName.isEmpty, !serial.isEmpty else { return }
-        if cachedIcon(forPackage: packageName) != nil {
+        if cachedIcon(forPackage: packageName, userId: userId) != nil {
             return
         }
 
+        let packPrefix = activePackPrefix()
+        let cacheKey = "\(packPrefix)__\(packageName)"
+
         stateLock.lock()
-        if inFlightPackages.contains(packageName) || failedPackages.contains(packageName) {
+        // While the fast Android-side DEX helper is actively streaming all native icons,
+        // avoid saturating ADB with slow per-APK `dd | base64` fallback requests.
+        if isHelperStreaming || inFlightKeys.contains(cacheKey) || failedKeys.contains(cacheKey) {
             stateLock.unlock()
             return
         }
-        inFlightPackages.insert(packageName)
+        inFlightKeys.insert(cacheKey)
         let knownPath = apkPathMap["\(serial)|\(packageName)"]
+        let packIndex = activeIconPackIndex
         stateLock.unlock()
 
         fetchQueue.async { [weak self] in
@@ -615,53 +1151,43 @@ public final class AndroidAppIconCache: ObservableObject {
             defer {
                 self.fetchSemaphore.signal()
                 self.stateLock.lock()
-                self.inFlightPackages.remove(packageName)
+                self.inFlightKeys.remove(cacheKey)
                 self.stateLock.unlock()
             }
 
             let listenPort = Int(ADBClient.shared().listenPort)
             guard listenPort > 0 else { return }
 
-            // Try primary APK path first, then split density APKs (`split_config.*dpi.apk`) if needed
-            var candidateAPKs: [String] = []
-            if let knownPath, !knownPath.isEmpty {
-                candidateAPKs.append(knownPath)
-            }
-            if candidateAPKs.isEmpty {
-                candidateAPKs = Self.resolveAllAPKPaths(packageName: packageName, userId: userId, serial: serial, listenPort: listenPort)
-            }
-
             var extracted: UIImage? = nil
-            var parsedBaseManifestIconIDs: [UInt32] = []
-            var parsedBaseARSC: Data? = nil
 
-            for apkPath in candidateAPKs {
-                let result = Self.extractIconImage(
-                    fromRemoteAPK: apkPath,
-                    externalIconResIDs: parsedBaseManifestIconIDs,
-                    externalARSC: parsedBaseARSC,
+            // Priority 1: Active phone third-party Icon Pack themed icon!
+            if let packIndex,
+               let themedEntry = packIndex.iconEntry(forPackage: packageName, activity: launcherActivity) {
+                let quotedPack = "'\(packIndex.apkPath.replacingOccurrences(of: "'", with: "'\\''"))'"
+                extracted = Self.fetchAndDecodeImage(
+                    entry: themedEntry,
+                    quotedPath: quotedPack,
                     serial: serial,
                     listenPort: listenPort
                 )
-                if let img = result.image {
-                    extracted = img
-                    break
-                }
-                if !result.iconResIDs.isEmpty {
-                    parsedBaseManifestIconIDs = result.iconResIDs
-                }
-                if let arsc = result.arscData {
-                    parsedBaseARSC = arsc
-                }
             }
 
-            // If primary `base.apk` alone didn't have the raster icon, check split APKs via `pm path`
-            if extracted == nil, let knownPath, !knownPath.isEmpty {
-                let allPaths = Self.resolveAllAPKPaths(packageName: packageName, userId: userId, serial: serial, listenPort: listenPort)
-                let splits = allPaths.filter { $0 != knownPath }
-                for splitPath in splits {
+            // Priority 2: Fallback to the app's own APK (base + split density APKs)
+            if extracted == nil {
+                var candidateAPKs: [String] = []
+                if let knownPath, !knownPath.isEmpty {
+                    candidateAPKs.append(knownPath)
+                }
+                if candidateAPKs.isEmpty {
+                    candidateAPKs = Self.resolveAllAPKPaths(packageName: packageName, userId: userId, serial: serial, listenPort: listenPort)
+                }
+
+                var parsedBaseManifestIconIDs: [UInt32] = []
+                var parsedBaseARSC: Data? = nil
+
+                for apkPath in candidateAPKs {
                     let result = Self.extractIconImage(
-                        fromRemoteAPK: splitPath,
+                        fromRemoteAPK: apkPath,
                         externalIconResIDs: parsedBaseManifestIconIDs,
                         externalARSC: parsedBaseARSC,
                         serial: serial,
@@ -671,20 +1197,43 @@ public final class AndroidAppIconCache: ObservableObject {
                         extracted = img
                         break
                     }
+                    if !result.iconResIDs.isEmpty {
+                        parsedBaseManifestIconIDs = result.iconResIDs
+                    }
+                    if let arsc = result.arscData {
+                        parsedBaseARSC = arsc
+                    }
+                }
+
+                if extracted == nil, let knownPath, !knownPath.isEmpty {
+                    let allPaths = Self.resolveAllAPKPaths(packageName: packageName, userId: userId, serial: serial, listenPort: listenPort)
+                    for splitPath in allPaths where splitPath != knownPath {
+                        let result = Self.extractIconImage(
+                            fromRemoteAPK: splitPath,
+                            externalIconResIDs: parsedBaseManifestIconIDs,
+                            externalARSC: parsedBaseARSC,
+                            serial: serial,
+                            listenPort: listenPort
+                        )
+                        if let img = result.image {
+                            extracted = img
+                            break
+                        }
+                    }
                 }
             }
 
             guard let finalImage = extracted else {
                 self.stateLock.lock()
-                self.failedPackages.insert(packageName)
+                self.failedKeys.insert(cacheKey)
                 self.stateLock.unlock()
                 return
             }
 
             let normalized = Self.downscaleIcon(finalImage, targetPixels: 128)
-            self.memoryCache.setObject(normalized, forKey: packageName as NSString)
+            self.memoryCache.setObject(normalized, forKey: cacheKey as NSString)
             if let png = normalized.pngData() {
-                try? png.write(to: self.diskURL(forPackage: packageName), options: .atomic)
+                try? png.write(to: self.diskURL(forCacheKey: cacheKey), options: .atomic)
             }
 
             DispatchQueue.main.async {
@@ -701,7 +1250,7 @@ public final class AndroidAppIconCache: ObservableObject {
     public func clearAllCachedIcons() {
         memoryCache.removeAllObjects()
         stateLock.lock()
-        failedPackages.removeAll()
+        failedKeys.removeAll()
         apkPathMap.removeAll()
         stateLock.unlock()
         if let files = try? FileManager.default.contentsOfDirectory(at: diskDirectory, includingPropertiesForKeys: nil) {
@@ -714,8 +1263,8 @@ public final class AndroidAppIconCache: ObservableObject {
         }
     }
 
-    private func diskURL(forPackage packageName: String) -> URL {
-        let safe = packageName.replacingOccurrences(of: "/", with: "_")
+    private func diskURL(forCacheKey cacheKey: String) -> URL {
+        let safe = cacheKey.replacingOccurrences(of: "/", with: "_")
         return diskDirectory.appendingPathComponent("\(safe).png")
     }
 

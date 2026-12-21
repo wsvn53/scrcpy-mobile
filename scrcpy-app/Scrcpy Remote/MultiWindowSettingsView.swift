@@ -13,6 +13,7 @@ import SwiftUI
 
 public struct MultiWindowAndLauncherSettingsView: View {
     @ObservedObject private var prefs = MultiWindowPreferencesStore.shared
+    @ObservedObject private var iconCache = AndroidAppIconCache.shared
     @State private var cachedIconCount: Int = AndroidAppIconCache.shared.cachedDiskIconCount()
     @State private var showClearedAlert: Bool = false
 
@@ -50,6 +51,28 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 Toggle("Show System Apps by Default", isOn: $prefs.showSystemAppsByDefault)
 
                 Toggle("Show Package Name Subtitle", isOn: $prefs.showPackageSubtitle)
+
+                Picker("App Icon Source", selection: $prefs.iconSourceMode) {
+                    ForEach(AppIconSourceMode.allCases) { mode in
+                        Text(mode.localizedTitle).tag(mode)
+                    }
+                }
+
+                if prefs.iconSourceMode == .customIconPack && !iconCache.discoveredIconPacks.isEmpty {
+                    Picker("Icon Pack", selection: $prefs.selectedIconPackPackage) {
+                        ForEach(iconCache.discoveredIconPacks) { pack in
+                            Text(pack.displayName).tag(pack.packageName)
+                        }
+                    }
+                } else if let activePack = iconCache.activeIconPackName, prefs.iconSourceMode != .originalAppIcons {
+                    HStack {
+                        Text("Active Icon Pack")
+                        Spacer()
+                        Text(activePack)
+                            .foregroundColor(.purple)
+                            .font(.subheadline.weight(.medium))
+                    }
+                }
 
                 Button {
                     AndroidAppIconCache.shared.clearAllCachedIcons()

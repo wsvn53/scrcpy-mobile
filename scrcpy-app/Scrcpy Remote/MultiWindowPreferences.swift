@@ -90,6 +90,25 @@ public enum AppLauncherSortOrder: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+public enum AppIconSourceMode: String, Codable, CaseIterable, Identifiable {
+    case autoIconPack = "auto_icon_pack"
+    case customIconPack = "custom_icon_pack"
+    case originalAppIcons = "original"
+
+    public var id: String { rawValue }
+
+    public var localizedTitle: String {
+        switch self {
+        case .autoIconPack:
+            return NSLocalizedString("Auto Detect Phone Icon Pack (Recommended)", comment: "Icon source mode")
+        case .customIconPack:
+            return NSLocalizedString("Specific Installed Icon Pack", comment: "Icon source mode")
+        case .originalAppIcons:
+            return NSLocalizedString("Original App Icons Only", comment: "Icon source mode")
+        }
+    }
+}
+
 // MARK: - 2. Floating Menu Customization Enums
 
 public enum FloatingMenuExpandDirection: String, Codable, CaseIterable, Identifiable {
@@ -212,6 +231,9 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let showClonedUsers = "settings.multiwindow.launcher.show_cloned_users"
         static let showSystemApps = "settings.multiwindow.launcher.show_system_apps"
         static let showPackageSubtitle = "settings.multiwindow.launcher.show_package_subtitle"
+        static let iconSourceMode = "settings.multiwindow.launcher.icon_source_mode"
+        static let selectedIconPackPackage = "settings.multiwindow.launcher.selected_icon_pack"
+        static let customAppAliases = "settings.multiwindow.launcher.custom_app_aliases"
         static let floatingExpandDirection = "settings.multiwindow.floating.expand_direction"
         static let floatingPrimaryItems = "settings.multiwindow.floating.primary_items"
         static let floatingPosRatioX = "settings.multiwindow.floating.pos_ratio_x"
@@ -242,6 +264,18 @@ public final class MultiWindowPreferencesStore: ObservableObject {
 
     @Published public var showPackageSubtitle: Bool {
         didSet { defaults.set(showPackageSubtitle, forKey: Keys.showPackageSubtitle) }
+    }
+
+    @Published public var iconSourceMode: AppIconSourceMode {
+        didSet { defaults.set(iconSourceMode.rawValue, forKey: Keys.iconSourceMode) }
+    }
+
+    @Published public var selectedIconPackPackage: String {
+        didSet { defaults.set(selectedIconPackPackage, forKey: Keys.selectedIconPackPackage) }
+    }
+
+    @Published public var customAppAliases: [String: String] {
+        didSet { defaults.set(customAppAliases, forKey: Keys.customAppAliases) }
     }
 
     @Published public var floatingExpandDirection: FloatingMenuExpandDirection {
@@ -303,6 +337,16 @@ public final class MultiWindowPreferencesStore: ObservableObject {
             self.showPackageSubtitle = false
         }
 
+        if let raw = userDefaults.string(forKey: Keys.iconSourceMode),
+           let parsed = AppIconSourceMode(rawValue: raw) {
+            self.iconSourceMode = parsed
+        } else {
+            self.iconSourceMode = .autoIconPack
+        }
+
+        self.selectedIconPackPackage = userDefaults.string(forKey: Keys.selectedIconPackPackage) ?? ""
+        self.customAppAliases = (userDefaults.dictionary(forKey: Keys.customAppAliases) as? [String: String]) ?? [:]
+
         if let raw = userDefaults.string(forKey: Keys.floatingExpandDirection),
            let parsed = FloatingMenuExpandDirection(rawValue: raw) {
             self.floatingExpandDirection = parsed
@@ -349,6 +393,20 @@ public final class MultiWindowPreferencesStore: ObservableObject {
 
     public func movePrimaryItems(from source: IndexSet, to destination: Int) {
         primaryFloatingControls.move(fromOffsets: source, toOffset: destination)
+    }
+
+    public func customAlias(forAppID appID: String) -> String? {
+        let value = customAppAliases[appID]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (value?.isEmpty == false) ? value : nil
+    }
+
+    public func setCustomAlias(_ alias: String?, forAppID appID: String) {
+        let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            customAppAliases.removeValue(forKey: appID)
+        } else {
+            customAppAliases[appID] = trimmed
+        }
     }
 
     public func resetFloatingControlsToDefault() {

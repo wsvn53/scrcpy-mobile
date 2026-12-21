@@ -123,6 +123,15 @@ final class ADBPOSIXSocket {
         setsockopt(currentFD, IPPROTO_TCP, TCP_NODELAY, &flag, socklen_t(MemoryLayout<Int32>.size))
     }
 
+    func setReceiveBufferSize(_ bytes: Int) {
+        lock.lock()
+        let currentFD = fd
+        lock.unlock()
+        guard currentFD >= 0 else { return }
+        var size = Int32(bytes)
+        setsockopt(currentFD, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+    }
+
     func setReadTimeout(seconds: Double) {
         lock.lock()
         let currentFD = fd
@@ -437,9 +446,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     @Published public var isAutoResizeEnabled: Bool = true
     @Published public private(set) var resolvedSerial: String = ""
 
-    /// Callback invoked on a dedicated video queue whenever a hardware-decodable
-    /// `CMSampleBuffer` is ready for `AVSampleBufferDisplayLayer`.
-    public var onVideoSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
+    /// Callback invoked DIRECTLY on the background `videoReadQueue` (zero main-thread hop!)
+    /// whenever a hardware-decoded `CVPixelBuffer` `CMSampleBuffer` is ready for immediate display.
+    public var onVideoSampleBuffer: ((CMSampleBuffer, Bool) -> Void)? {
+        didSet {
+            runtimeState.setSampleBufferHandler(onVideoSampleBuffer)
+        }
+    }
 
     /// Optional callback to capture a clean UIImage fallback frame if needed.
     public var onRequestLayerFlush: (() -> Void)?
@@ -460,6 +473,11 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         private let lock = NSLock()
         private var stopped = false
         private var serverLogTail: [String] = []
+        private var videoSize: CGSize = .zero
+        private var controlSocket: ADBPOSIXSocket?
+        private var onDecodedSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
+        private var pendingMovePackets: [UInt64: Data] = [:]
+        private var moveDrainScheduled = false
 
         func setStopped(_ value: Bool) {
             lock.lock()
@@ -472,6 +490,73 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let v = stopped
             lock.unlock()
             return v
+        }
+
+        func setVideoSize(_ size: CGSize) {
+            lock.lock()
+            videoSize = size
+            lock.unlock()
+        }
+
+        func currentVideoSize() -> CGSize {
+            lock.lock()
+            let s = videoSize
+            lock.unlock()
+            return s
+        }
+
+        func setControlSocket(_ socket: ADBPOSIXSocket?) {
+            lock.lock()
+            controlSocket = socket
+            lock.unlock()
+        }
+
+        func currentControlSocket() -> ADBPOSIXSocket? {
+            lock.lock()
+            let s = controlSocket
+            lock.unlock()
+            return s
+        }
+
+        func setSampleBufferHandler(_ handler: ((CMSampleBuffer, Bool) -> Void)?) {
+            lock.lock()
+            onDecodedSampleBuffer = handler
+            lock.unlock()
+        }
+
+        func deliverSampleBuffer(_ buffer: CMSampleBuffer, flushFirst: Bool) {
+            lock.lock()
+            let handler = onDecodedSampleBuffer
+            lock.unlock()
+            handler?(buffer, flushFirst)
+        }
+
+        /// Coalesces rapid touch-move events per pointer so older drag coordinates never
+        /// queue up behind network latency — guarantees crisp, sticky-free touch tracking.
+        func storeCoalescedMove(_ packet: Data, pointerId: UInt64) -> Bool {
+            lock.lock()
+            pendingMovePackets[pointerId] = packet
+            let shouldSchedule = !moveDrainScheduled
+            if shouldSchedule {
+                moveDrainScheduled = true
+            }
+            lock.unlock()
+            return shouldSchedule
+        }
+
+        func drainCoalescedMoves() -> [Data] {
+            lock.lock()
+            let packets = Array(pendingMovePackets.values)
+            pendingMovePackets.removeAll(keepingCapacity: true)
+            moveDrainScheduled = false
+            lock.unlock()
+            return packets
+        }
+
+        func clearPendingMove(pointerId: UInt64) {
+            lock.lock()
+            pendingMovePackets.removeValue(forKey: pointerId)
+            lock.unlock()
         }
 
         func appendLogLine(_ line: String) {
@@ -500,7 +585,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     private var lastViewportScale: CGFloat = 2.0
     private var resizeDebounceWorkItem: DispatchWorkItem?
     private var lastRequestedPixelSize: CGSize = .zero
-    private var videoBitRate: Int = 6_000_000
+    private var videoBitRate: Int = 4_000_000
     private var maxFPS: Int = 60
     private var preferredCodec: ScrcpyV4VideoCodec = .h264
 
@@ -564,12 +649,14 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         lastViewportScale = max(1.0, scale)
 
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        // Cap virtual window long edge at 1280px (or 1440px max) for silky 60fps low-latency multi-window streaming
         let initialSpec = VirtualDisplayResolutionCalculator.calculateSpec(
             forWindowSize: initialViewportSizePoints.width > 120 && initialViewportSizePoints.height > 120
                 ? initialViewportSizePoints
                 : (isPad ? CGSize(width: 560, height: 740) : UIScreen.main.bounds.size),
             scale: lastViewportScale,
             dpiMode: .autoTablet,
+            maxLongEdge: isPad ? 1280 : 1152,
             isPad: isPad
         )
         activeDPI = initialSpec.dpi
@@ -633,6 +720,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         controlSocket = nil
         videoSocket = nil
         shellSocket = nil
+        runtimeState.setControlSocket(nil)
 
         // Closing control & video sockets immediately causes Android's scrcpy-server
         // for THIS specific `scid` to exit cleanly and release its VirtualDisplay,
@@ -773,9 +861,12 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             return
         }
 
+        openedVideoSocket.setTCPNoDelay(true)
+        openedVideoSocket.setReceiveBufferSize(512 * 1024)
         openedVideoSocket.setReadTimeout(seconds: 0)
         openedControlSocket.setTCPNoDelay(true)
         openedControlSocket.setReadTimeout(seconds: 0)
+        runtimeState.setControlSocket(openedControlSocket)
 
         Task { @MainActor [weak self] in
             guard let self, !self.checkStopped() else {
@@ -930,20 +1021,44 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 return
             }
 
+            let initSize = CGSize(width: CGFloat(initW), height: CGFloat(initH))
+            runtimeState.setVideoSize(initSize)
+
             Task { @MainActor [weak self] in
                 guard let self, !self.checkStopped() else { return }
                 self.deviceName = parsedDeviceName
-                self.videoSize = CGSize(width: CGFloat(initW), height: CGFloat(initH))
+                self.videoSize = initSize
                 self.state = .streaming
                 self.launchInitialAppIfNeeded()
             }
 
             let assembler = NativeAnnexBVideoAssembler(codec: activeCodec)
+            let hwDecoder = NativeHardwareVideoDecoder()
             var payloadBuf = Data()
             var pendingSessionFlush = true
 
             var framesInSecond = 0
             var fpsWindowStart = CFAbsoluteTimeGetCurrent()
+
+            hwDecoder.onDecodedSampleBuffer = { [weak self] decodedSample in
+                guard let self, !self.checkStopped() else { return }
+                let shouldFlush = pendingSessionFlush
+                pendingSessionFlush = false
+                // Enqueue DIRECTLY on background decode thread — zero MainActor queueing lag!
+                self.runtimeState.deliverSampleBuffer(decodedSample, flushFirst: shouldFlush)
+
+                framesInSecond += 1
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - fpsWindowStart >= 1.0 {
+                    let computedFPS = Int((Double(framesInSecond) / (now - fpsWindowStart)).rounded())
+                    framesInSecond = 0
+                    fpsWindowStart = now
+                    Task { @MainActor [weak self] in
+                        self?.currentFPS = computedFPS
+                    }
+                }
+            }
+            defer { hwDecoder.invalidate() }
 
             // 4. Main packet demux loop
             while !checkStopped() {
@@ -954,12 +1069,14 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
                 switch header {
                 case .session(let newW, let newH, _):
-                    // Resolution or orientation changed (e.g. via flex_display RESIZE_DISPLAY)
                     assembler.resetForNewSession()
+                    hwDecoder.resetForNewSession()
                     pendingSessionFlush = true
+                    let newSize = CGSize(width: CGFloat(newW), height: CGFloat(newH))
+                    runtimeState.setVideoSize(newSize)
                     Task { @MainActor [weak self] in
                         guard let self, !self.checkStopped() else { return }
-                        self.videoSize = CGSize(width: CGFloat(newW), height: CGFloat(newH))
+                        self.videoSize = newSize
                         self.onRequestLayerFlush?()
                     }
 
@@ -970,29 +1087,17 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     try videoSocket.readExact(into: &payloadBuf, count: Int(packetSize))
                     let packetSlice = payloadBuf.prefix(Int(packetSize))
 
-                    if let sampleBuffer = assembler.ingestPacket(
+                    if let compressedSample = assembler.ingestPacket(
                         Data(packetSlice),
                         ptsUs: ptsUs,
                         isConfig: isConfig,
                         isKeyFrame: isKeyFrame
-                    ) {
-                        let shouldFlush = pendingSessionFlush
-                        pendingSessionFlush = false
-
-                        Task { @MainActor [weak self] in
-                            self?.onVideoSampleBuffer?(sampleBuffer, shouldFlush)
-                        }
-
-                        framesInSecond += 1
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - fpsWindowStart >= 1.0 {
-                            let computedFPS = Int((Double(framesInSecond) / (now - fpsWindowStart)).rounded())
-                            framesInSecond = 0
-                            fpsWindowStart = now
-                            Task { @MainActor [weak self] in
-                                self?.currentFPS = computedFPS
-                            }
-                        }
+                    ), let formatDesc = assembler.formatDescription {
+                        hwDecoder.decode(
+                            compressedSampleBuffer: compressedSample,
+                            formatDescription: formatDesc,
+                            isKeyFrame: isKeyFrame
+                        )
                     }
                 }
             }
@@ -1105,21 +1210,23 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
     // MARK: - Control Injection APIs
 
-    private func enqueueControlData(_ data: Data) {
-        guard let sock = controlSocket, !checkStopped() else { return }
+    nonisolated private func enqueueControlData(_ data: Data) {
+        guard let sock = runtimeState.currentControlSocket(), !checkStopped() else { return }
         controlWriteQueue.async {
             try? sock.writeAll(data)
         }
     }
 
-    public func sendTouch(
+    nonisolated public func sendTouch(
         action: AndroidMotionEventAction,
         pointerId: UInt64,
         remotePoint: CGPoint,
         pressure: Float = 1.0
     ) {
-        let w = UInt16(max(1, min(Int(UInt16.max), Int(videoSize.width.rounded()))))
-        let h = UInt16(max(1, min(Int(UInt16.max), Int(videoSize.height.rounded()))))
+        let size = runtimeState.currentVideoSize()
+        guard size.width > 0 && size.height > 0 else { return }
+        let w = UInt16(max(1, min(Int(UInt16.max), Int(size.width.rounded()))))
+        let h = UInt16(max(1, min(Int(UInt16.max), Int(size.height.rounded()))))
         let clampedX = Int32(max(0, min(Int(w) - 1, Int(remotePoint.x.rounded()))))
         let clampedY = Int32(max(0, min(Int(h) - 1, Int(remotePoint.y.rounded()))))
 
@@ -1132,12 +1239,27 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             screenHeight: h,
             pressure: action == .up || action == .cancel ? 0.0 : pressure
         )
-        enqueueControlData(packet)
+        if action == .move {
+            // Coalesce back-to-back move frames per finger so touch never lags behind finger motion
+            if runtimeState.storeCoalescedMove(packet, pointerId: pointerId) {
+                controlWriteQueue.async { [weak self] in
+                    guard let self, let sock = self.runtimeState.currentControlSocket(), !self.checkStopped() else { return }
+                    for pkt in self.runtimeState.drainCoalescedMoves() {
+                        try? sock.writeAll(pkt)
+                    }
+                }
+            }
+        } else {
+            runtimeState.clearPendingMove(pointerId: pointerId)
+            enqueueControlData(packet)
+        }
     }
 
-    public func sendScroll(remotePoint: CGPoint, hScroll: Float, vScroll: Float) {
-        let w = UInt16(max(1, min(Int(UInt16.max), Int(videoSize.width.rounded()))))
-        let h = UInt16(max(1, min(Int(UInt16.max), Int(videoSize.height.rounded()))))
+    nonisolated public func sendScroll(remotePoint: CGPoint, hScroll: Float, vScroll: Float) {
+        let size = runtimeState.currentVideoSize()
+        guard size.width > 0 && size.height > 0 else { return }
+        let w = UInt16(max(1, min(Int(UInt16.max), Int(size.width.rounded()))))
+        let h = UInt16(max(1, min(Int(UInt16.max), Int(size.height.rounded()))))
         let clampedX = Int32(max(0, min(Int(w) - 1, Int(remotePoint.x.rounded()))))
         let clampedY = Int32(max(0, min(Int(h) - 1, Int(remotePoint.y.rounded()))))
 
@@ -1150,6 +1272,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             vScroll: vScroll
         )
         enqueueControlData(packet)
+    }
+
+    nonisolated public func currentRemoteVideoSize() -> CGSize {
+        runtimeState.currentVideoSize()
     }
 
     public func sendKeycode(_ keycode: Int32, action: AndroidKeyEventAction, metaState: UInt32 = 0) {
@@ -1220,7 +1346,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         )
     }
 
-    public func resetVideo() {
+    nonisolated public func resetVideo() {
         enqueueControlData(ScrcpyV4ControlMessageEncoder.resetVideo())
     }
 
@@ -1280,6 +1406,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 forWindowSize: sizePoints,
                 scale: self.lastViewportScale,
                 dpiMode: .autoTablet,
+                maxLongEdge: isPad ? 1280 : 1152,
                 isPad: isPad
             )
             let curW = Int(self.videoSize.width > 0 ? self.videoSize.width : self.lastRequestedPixelSize.width)

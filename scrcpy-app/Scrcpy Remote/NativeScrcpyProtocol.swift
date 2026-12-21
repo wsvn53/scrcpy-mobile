@@ -20,6 +20,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import UIKit
+import VideoToolbox
 
 // MARK: - 1. Multi-Window Drag & Scene Activity Payload
 
@@ -346,6 +347,7 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
     public let videoCodec: ScrcpyV4VideoCodec
     public let videoBitRate: Int
     public let maxFPS: Int
+    public let iFrameIntervalSeconds: Int
     public let vdDestroyContent: Bool
     public let keepActive: Bool
 
@@ -353,8 +355,9 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         scid: UInt32,
         displaySpec: VirtualDisplaySpec,
         videoCodec: ScrcpyV4VideoCodec = .h264,
-        videoBitRate: Int = 6_000_000,
+        videoBitRate: Int = 4_000_000,
         maxFPS: Int = 60,
+        iFrameIntervalSeconds: Int = 2,
         vdDestroyContent: Bool = false,
         keepActive: Bool = true
     ) {
@@ -363,6 +366,7 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         self.videoCodec = videoCodec
         self.videoBitRate = max(500_000, videoBitRate)
         self.maxFPS = max(0, maxFPS)
+        self.iFrameIntervalSeconds = max(0, iFrameIntervalSeconds)
         self.vdDestroyContent = vdDestroyContent
         self.keepActive = keepActive
     }
@@ -400,6 +404,13 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         if maxFPS > 0 {
             args.append("max_fps=\(maxFPS)")
         }
+        // Force zero B-frames + short GOP so hardware encoder outputs every frame immediately
+        // without reorder latency, matching DeX-grade low-latency interactive responsiveness.
+        var codecOpts: [String] = ["max-bframes=0"]
+        if iFrameIntervalSeconds > 0 {
+            codecOpts.insert("i-frame-interval=\(iFrameIntervalSeconds)", at: 0)
+        }
+        args.append("video_codec_options=\(codecOpts.joined(separator: ","))")
         if keepActive {
             args.append("keep_active=true")
         }
@@ -788,43 +799,46 @@ public final class NativeAnnexBVideoAssembler {
     }
 
     /// Splits an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL units
-    /// without start code prefixes.
+    /// without start code prefixes using zero-copy pointer scanning.
     public static func extractAnnexBNALUnits(from data: Data) -> [Data] {
         guard !data.isEmpty else { return [] }
-        let bytes = [UInt8](data)
-        let count = bytes.count
+        return data.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
+            let count = raw.count
+            var starts: [(prefixStart: Int, payloadStart: Int)] = []
+            starts.reserveCapacity(6)
 
-        var starts: [(prefixStart: Int, payloadStart: Int)] = []
-        var i = 0
-        while i + 2 < count {
-            if bytes[i] == 0 && bytes[i + 1] == 0 {
-                if bytes[i + 2] == 1 {
-                    starts.append((i, i + 3))
-                    i += 3
-                    continue
-                } else if i + 3 < count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                    starts.append((i, i + 4))
-                    i += 4
-                    continue
+            var i = 0
+            while i + 2 < count {
+                if ptr[i] == 0 && ptr[i + 1] == 0 {
+                    if ptr[i + 2] == 1 {
+                        starts.append((i, i + 3))
+                        i += 3
+                        continue
+                    } else if i + 3 < count && ptr[i + 2] == 0 && ptr[i + 3] == 1 {
+                        starts.append((i, i + 4))
+                        i += 4
+                        continue
+                    }
+                }
+                i += 1
+            }
+
+            if starts.isEmpty {
+                return [data]
+            }
+
+            var units: [Data] = []
+            units.reserveCapacity(starts.count)
+            for idx in 0..<starts.count {
+                let start = starts[idx].payloadStart
+                let end = (idx + 1 < starts.count) ? starts[idx + 1].prefixStart : count
+                if end > start {
+                    units.append(Data(bytes: ptr.advanced(by: start), count: end - start))
                 }
             }
-            i += 1
+            return units
         }
-
-        if starts.isEmpty {
-            return [data]
-        }
-
-        var units: [Data] = []
-        units.reserveCapacity(starts.count)
-        for idx in 0..<starts.count {
-            let start = starts[idx].payloadStart
-            let end = (idx + 1 < starts.count) ? starts[idx + 1].prefixStart : count
-            if end > start {
-                units.append(Data(bytes[start..<end]))
-            }
-        }
-        return units
     }
 
     /// Converts raw NAL units into AVCC/HVCC length-prefixed format (4-byte big-endian length).
@@ -1077,3 +1091,142 @@ public final class NativeAnnexBVideoAssembler {
         return sampleBuffer
     }
 }
+
+// MARK: - 7. Per-Instance Zero-Latency VideoToolbox Hardware Decoder (CVPixelBuffer Output)
+
+/// Decodes H.264 / H.265 `CMSampleBuffer` frames directly into uncompressed `CVPixelBuffer`
+/// image sample buffers via an isolated `VTDecompressionSession` (`RealTime = true`).
+/// Mirrors the main screen's `ScrcpyRuntime.m` rendering pipeline so `AVSampleBufferDisplayLayer`
+/// never stalls on compressed reference frames or PTS jitter.
+public final class NativeHardwareVideoDecoder {
+    private var session: VTDecompressionSession?
+    private var activeFormatDescription: CMVideoFormatDescription?
+    private var waitingForKeyFrame = true
+
+    public var onDecodedSampleBuffer: ((CMSampleBuffer) -> Void)?
+
+    public init() {}
+
+    deinit {
+        invalidate()
+    }
+
+    public func invalidate() {
+        if let s = session {
+            VTDecompressionSessionInvalidate(s)
+            session = nil
+        }
+        activeFormatDescription = nil
+        waitingForKeyFrame = true
+    }
+
+    public func resetForNewSession() {
+        invalidate()
+    }
+
+    public func decode(
+        compressedSampleBuffer: CMSampleBuffer,
+        formatDescription: CMVideoFormatDescription,
+        isKeyFrame: Bool
+    ) {
+        if session == nil || !CMFormatDescriptionEqual(activeFormatDescription, otherFormatDescription: formatDescription) {
+            recreateSession(for: formatDescription)
+            waitingForKeyFrame = true
+        }
+
+        if waitingForKeyFrame {
+            guard isKeyFrame else { return }
+            waitingForKeyFrame = false
+        }
+
+        guard let vtSession = session else { return }
+
+        let decodeStatus = VTDecompressionSessionDecodeFrame(
+            vtSession,
+            sampleBuffer: compressedSampleBuffer,
+            flags: [],
+            infoFlagsOut: nil
+        ) { [weak self] status, _, imageBuffer, _, _ in
+            guard status == noErr, let pixelBuffer = imageBuffer else { return }
+            guard let imageSample = Self.wrapPixelBufferForImmediateDisplay(pixelBuffer) else { return }
+            self?.onDecodedSampleBuffer?(imageSample)
+        }
+
+        if decodeStatus != noErr {
+            // Re-sync cleanly on next keyframe rather than feeding broken reference frames
+            waitingForKeyFrame = true
+        }
+    }
+
+    private func recreateSession(for formatDescription: CMVideoFormatDescription) {
+        if let old = session {
+            VTDecompressionSessionInvalidate(old)
+            session = nil
+        }
+
+        // Match scrcpy-server SurfaceEncoder's COLOR_RANGE_LIMITED (VideoRange) natively
+        // so VideoToolbox performs zero software color-range conversion on every frame.
+        let imageBufferAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+
+        var created: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: formatDescription,
+            decoderSpecification: nil,
+            imageBufferAttributes: imageBufferAttrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &created
+        )
+        guard status == noErr, let created else {
+            activeFormatDescription = nil
+            return
+        }
+
+        VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        session = created
+        activeFormatDescription = formatDescription
+    }
+
+    public static func wrapPixelBufferForImmediateDisplay(_ pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
+        var formatDesc: CMVideoFormatDescription?
+        let fmtStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &formatDesc
+        )
+        guard fmtStatus == noErr, let formatDesc else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: .invalid,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let sampleStatus = CMSampleBufferCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: formatDesc,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sampleStatus == noErr, let sampleBuffer else { return nil }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+
+        return sampleBuffer
+    }
+}
+

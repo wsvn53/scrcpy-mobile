@@ -641,5 +641,131 @@ struct NativeMultiWindowVirtualAppTests {
         reloaded.resetFloatingControlsToDefault()
         #expect(reloaded.floatingExpandDirection == .horizontal)
         #expect(reloaded.primaryFloatingControls == FloatingControlItem.defaultPrimaryItems)
+
+        // Verify icon source mode and custom app alias persistence
+        reloaded.iconSourceMode = .customIconPack
+        reloaded.selectedIconPackPackage = "com.pure.iconpack"
+        reloaded.setCustomAlias("微信 大号", forAppID: "com.tencent.mm#u999")
+        let reloaded2 = MultiWindowPreferencesStore(userDefaults: defaults)
+        #expect(reloaded2.iconSourceMode == .customIconPack)
+        #expect(reloaded2.selectedIconPackPackage == "com.pure.iconpack")
+        #expect(reloaded2.customAlias(forAppID: "com.tencent.mm#u999") == "微信 大号")
+    }
+
+    @Test func iconPackParserAndJavaMapCloneAliasesAndHardwarePixelBufferWrapper() {
+        // 1. Third-party Android icon pack `appfilter.xml` parsing & drawable matching
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <resources>
+            <item component="ComponentInfo{com.tencent.mm/com.tencent.mm.ui.LauncherUI}" drawable="wechat_themed" />
+            <item drawable="bilibili_themed" component="ComponentInfo{tv.danmaku.bili/tv.danmaku.bili.MainActivityV2}" />
+            <item package="com.xingin.xhs" drawable="xiaohongshu_themed" />
+        </resources>
+        """
+        let (pkgMap, compMap) = IconPackAppFilterParser.parsePlainAppFilterXML(xml)
+        #expect(pkgMap["com.tencent.mm"] == "wechat_themed")
+        #expect(pkgMap["tv.danmaku.bili"] == "bilibili_themed")
+        #expect(pkgMap["com.xingin.xhs"] == "xiaohongshu_themed")
+
+        let packEntries = [
+            APKZIPEntry(name: "res/drawable-hdpi-v4/wechat_themed.png", compressionMethod: 0, compressedSize: 2000, uncompressedSize: 2000, localHeaderOffset: 0),
+            APKZIPEntry(name: "res/drawable-nodpi-v4/wechat_themed.png", compressionMethod: 0, compressedSize: 9000, uncompressedSize: 9000, localHeaderOffset: 100),
+            APKZIPEntry(name: "res/drawable-nodpi-v4/xiaohongshu_themed.webp", compressionMethod: 0, compressedSize: 8000, uncompressedSize: 8000, localHeaderOffset: 200),
+        ]
+        let drawableIdx = IconPackAppFilterParser.buildDrawableEntryIndex(from: packEntries)
+        let packIndex = ParsedIconPackIndex(
+            packageName: "com.demo.iconpack",
+            apkPath: "/data/app/demo/base.apk",
+            packageToDrawable: pkgMap,
+            componentToDrawable: compMap,
+            drawableNameToEntry: drawableIdx
+        )
+        let matched = packIndex.iconEntry(forPackage: "com.tencent.mm", activity: ".ui.LauncherUI")
+        #expect(matched?.name == "res/drawable-nodpi-v4/wechat_themed.png")
+        #expect(packIndex.iconEntry(forPackage: "com.xingin.xhs", activity: nil)?.name == "res/drawable-nodpi-v4/xiaohongshu_themed.webp")
+
+        // 2. Java HashMap.toString() custom clone name parsing from ColorOS dumpsys
+        let javaMapDump = "mMultiAppAliasMap={com.tencent.mm=微信 大号, com.tencent.mobileqq=QQ 工作}"
+        let parsedMap = RemoteAppListParser.parseClonedAppCustomNames(from: javaMapDump)
+        #expect(parsedMap["com.tencent.mm"] == "微信 大号")
+        #expect(parsedMap["com.tencent.mobileqq"] == "QQ 工作")
+
+        // 3. Low-latency server command includes i-frame-interval=2 and max-bframes=0
+        let launchCmd = ScrcpyV4ServerLaunchConfig(
+            scid: 0x1234,
+            displaySpec: VirtualDisplaySpec(width: 960, height: 1280, dpi: 220)
+        ).buildShellCommand()
+        #expect(launchCmd.contains("video_codec_options=i-frame-interval=2,max-bframes=0"))
+        #expect(launchCmd.contains("video_bit_rate=4000000"))
+
+        // 4. Uncompressed VideoRange CVPixelBuffer sample wrapper attaches DisplayImmediately + invalid PTS
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            64,
+            64,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nil,
+            &pixelBuffer
+        )
+        #expect(status == kCVReturnSuccess)
+        if let pixelBuffer {
+            let sample = NativeHardwareVideoDecoder.wrapPixelBufferForImmediateDisplay(pixelBuffer)
+            #expect(sample != nil)
+            if let sample {
+                #expect(CMSampleBufferGetPresentationTimeStamp(sample) == .invalid)
+                let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+                #expect((attachments?.first?[kCMSampleAttachmentKey_DisplayImmediately] as? Bool) == true)
+            }
+        }
+    }
+
+    @Test func androidAppHelperDEXProtocol_parsesMultiUserCustomAliasesPacksAndIcons() {
+        let wechatB64 = Data("微信".utf8).base64EncodedString()
+        let cloneAliasB64 = Data("微信 大号".utf8).base64EncodedString()
+        let packLabelB64 = Data("Pure 轻雨图标包".utf8).base64EncodedString()
+        let fakePng = Data(repeating: 0x89, count: 64)
+        let fakePngB64 = fakePng.base64EncodedString()
+
+        let listOut = """
+        HELPER_OK\t1
+        USER\t0\tOwner
+        USER\t999\tMultiApp
+        PACK\tcom.pure.iconpack\t\(packLabelB64)\t1
+        APP\t0\tcom.tencent.mm\t0\tcom.tencent.mm/.ui.LauncherUI\t\(wechatB64)\t
+        APP\t999\tcom.tencent.mm\t0\tcom.tencent.mm/.ui.LauncherUI\t\(wechatB64)\t\(cloneAliasB64)
+        HELPER_END
+        """
+
+        let parsed = AndroidAppHelperProtocolParser.parseListOutput(listOut)
+        #expect(parsed != nil)
+        if let parsed {
+            #expect(parsed.users.count == 2)
+            #expect(parsed.users[1].userId == 999)
+            #expect(parsed.iconPacks.count == 1)
+            #expect(parsed.activeIconPack?.packageName == "com.pure.iconpack")
+            #expect(parsed.activeIconPack?.displayName == "Pure 轻雨图标包")
+            #expect(parsed.apps.count == 2)
+
+            let primaryWeChat = parsed.apps.first { $0.userId == 0 && $0.packageName == "com.tencent.mm" }
+            let clonedWeChat = parsed.apps.first { $0.userId == 999 && $0.packageName == "com.tencent.mm" }
+            #expect(primaryWeChat?.displayName == "微信")
+            #expect(clonedWeChat?.displayName == "微信 大号")
+            #expect(clonedWeChat?.isClonedProfile == true)
+        }
+
+        let begin = AndroidAppHelperProtocolParser.parseIconsBeginLine("HELPER_ICONS_BEGIN\tcom.pure.iconpack\t\(packLabelB64)")
+        #expect(begin?.packPackage == "com.pure.iconpack")
+        #expect(begin?.packLabel == "Pure 轻雨图标包")
+
+        let iconEvent = AndroidAppHelperProtocolParser.parseIconLine("ICON\t999\tcom.tencent.mm\t\(fakePngB64)")
+        #expect(iconEvent?.userId == 999)
+        #expect(iconEvent?.packageName == "com.tencent.mm")
+        #expect(iconEvent?.pngData == fakePng)
+
+        // Verify the compiled 16 KB companion DEX binary is bundled inside the host app bundle
+        let bundledJar = Bundle.main.path(forResource: "scrcpy-app-helper", ofType: "")
+            ?? Bundle.main.path(forResource: "scrcpy-app-helper", ofType: "jar")
+        #expect(bundledJar != nil)
     }
 }
