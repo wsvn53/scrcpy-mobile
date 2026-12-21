@@ -543,6 +543,37 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         }
     }
 
+    func restartPairingBrowser() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if !self.isBrowsingMDNS {
+                self.startBonjourBrowsingOnMain()
+            } else {
+                self.restartSingleBrowserOnMain(for: .tlsPairing)
+            }
+        }
+    }
+
+    func restartConnectBrowsers() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if !self.isBrowsingMDNS {
+                self.startBonjourBrowsingOnMain()
+            } else {
+                self.restartSingleBrowserOnMain(for: .tlsConnect)
+                self.restartSingleBrowserOnMain(for: .legacyMDNS)
+            }
+        }
+    }
+
+    /// Explicitly removes a host (and optional service name) from the manual-deletion ignore store.
+    /// Used when the user actively initiates QR or pairing-code pairing with a previously removed device.
+    @MainActor
+    func unignorePairedDevice(host: String?, serviceName: String?) {
+        ignoredStore.unignore(host: host, serviceName: serviceName)
+        ignoredDeviceCount = ignoredStore.totalIgnoredCount
+    }
+
     /// Manually triggered scan from toolbar / sheet: refreshes all 3 mDNS channels and runs a bounded Wi-Fi 5555 sweep.
     func triggerManualFullScan() {
         DispatchQueue.main.async { [weak self] in
@@ -691,11 +722,13 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
     func waitForConnectableService(
         onHost host: String,
         deviceGUID: String?,
-        timeout: TimeInterval = 8.0
+        timeout: TimeInterval = 9.0
     ) async -> DiscoveredADBService? {
         let hostLower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let guidLower = deviceGUID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let deadline = Date().addingTimeInterval(timeout)
+        let startDate = Date()
+        let deadline = startDate.addingTimeInterval(timeout)
+        var rekickedBrowsers = false
         var checked5555Fallback = false
 
         while Date() < deadline {
@@ -722,8 +755,17 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
                 return matched
             }
 
-            // After 2.5 seconds of waiting for mDNS, also probe port 5555 on the same host in parallel
-            if !checked5555Fallback && deadline.timeIntervalSinceNow < (timeout - 2.5) {
+            let elapsed = Date().timeIntervalSince(startDate)
+
+            // Re-kick connect browsers around 2.5s in case Android finishes tearing down
+            // its pairing service before announcing `_adb-tls-connect._tcp.`.
+            if !rekickedBrowsers && elapsed >= 2.5 {
+                rekickedBrowsers = true
+                restartConnectBrowsers()
+            }
+
+            // After 4.0 seconds of waiting for mDNS, also probe port 5555 on the same host as a fallback
+            if !checked5555Fallback && elapsed >= 4.0 {
                 checked5555Fallback = true
                 if await Self.probeTCPPortOpenAsync(host: host, port: 5555, timeoutMs: 450) {
                     return DiscoveredADBService(

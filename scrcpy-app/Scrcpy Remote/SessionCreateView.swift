@@ -130,7 +130,7 @@ struct SessionCreateView: View {
                         }
                         .disabled(discoveryService.isScanningLAN)
                     },
-                    footer: Text("Scan an Android wireless debugging QR code or tap a discovered device below to auto-fill IP and port.")
+                    footer: Text("Show a pairing QR code for your Android device to scan, or tap a discovered device below to auto-fill IP and port.")
                 ) {
                     Button {
                         ScrcpyHaptics.lightImpact()
