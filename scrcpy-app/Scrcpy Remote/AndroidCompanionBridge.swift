@@ -26,7 +26,7 @@ public enum AndroidCompanionProtocol {
     public static let socketName = "scrcpy_companion"
     public static let bundledResourceName = "scrcpy-companion-apk"
     public static let remoteTmpApkPath = "/data/local/tmp/scrcpy-companion.apk"
-    public static let expectedVersionCode = 1
+    public static let expectedVersionCode = 2
 
     public static func buildListRequest(extraClones: [String] = []) -> String {
         if extraClones.isEmpty {
@@ -96,9 +96,11 @@ public final class AndroidCompanionBridge {
     /// is actively listening on `localabstract:scrcpy_companion`.
     public func ensureCompanionReady(serial: String, listenPort: Int, forceReinstall: Bool = false) -> AndroidCompanionProtocol.PongInfo? {
         lifecycleQueue.sync {
-            // 1. Fast path (~15ms): already running!
-            if !forceReinstall, let pong = ping(serial: serial, listenPort: listenPort) {
-                setStatusNote("Companion APK active (\(pong.brand) API \(pong.sdkInt))")
+            // 1. Fast path (~15ms): already running with matching or newer protocol version!
+            if !forceReinstall,
+               let pong = ping(serial: serial, listenPort: listenPort),
+               pong.protocolVersion >= AndroidCompanionProtocol.expectedVersionCode {
+                setStatusNote("Companion APK v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))")
                 return pong
             }
 
@@ -211,7 +213,7 @@ public final class AndroidCompanionBridge {
         guard ensureCompanionReady(serial: serial, listenPort: listenPort) != nil else {
             return 0
         }
-        guard let sock = openCompanionSocket(serial: serial, listenPort: listenPort, timeoutSeconds: 25.0) else {
+        guard let sock = openCompanionSocket(serial: serial, listenPort: listenPort, timeoutSeconds: 60.0) else {
             return 0
         }
         defer { sock.close() }

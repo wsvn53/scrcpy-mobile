@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class CompanionService extends Service {
 
     public static final String SOCKET_NAME = "scrcpy_companion";
-    public static final int PROTOCOL_VERSION = 1;
+    public static final int PROTOCOL_VERSION = 2;
     private static final String CHANNEL_ID = "scrcpy_companion_channel";
     private static final int NOTIFICATION_ID = 41021;
 
@@ -205,28 +205,50 @@ public final class CompanionService extends Service {
             }
         } catch (Throwable ignored) {}
 
-        boolean includeSystem = "1".equals(opts.get("system")) || "true".equalsIgnoreCase(opts.get("system"));
+        // Always stream ALL launchable apps in priority order:
+        // cloned apps -> third-party apps -> system apps, so toggling "Show System Apps"
+        // never reveals missing icons while visible third-party/cloned apps still appear first!
+        java.util.List<CompanionAppScanner.AppRecord> prioritized = new java.util.ArrayList<>(snap.apps);
+        java.util.Collections.sort(prioritized, (a, b) -> {
+            int rankA = (a.userId != 0) ? 0 : (!a.isSystem ? 1 : 2);
+            int rankB = (b.userId != 0) ? 0 : (!b.isSystem ? 1 : 2);
+            if (rankA != rankB) return Integer.compare(rankA, rankB);
+            return a.label.compareToIgnoreCase(b.label);
+        });
 
-        CompanionIconEngine.RenderContext rc = CompanionIconEngine.prepare(this, snap, mode, iconSize);
+        final int targetIconSize = iconSize;
+        CompanionIconEngine.RenderContext rc = CompanionIconEngine.prepare(this, snap, mode, targetIconSize);
+        ExecutorService renderPool = Executors.newFixedThreadPool(4);
+        final Object writeLock = new Object();
         try {
             String activePkg = rc.activePack != null ? rc.activePack.packageName : "";
             String activeLabel = rc.activePack != null ? rc.activePack.displayName : "";
             writer.write("HELPER_ICONS_BEGIN\t" + activePkg + "\t" + CompanionAppScanner.b64(activeLabel) + "\n");
             writer.flush();
 
-            for (CompanionAppScanner.AppRecord app : snap.apps) {
-                if (!includeSystem && app.isSystem && app.userId == 0) continue;
-                try {
-                    String b64Png = CompanionIconEngine.renderIconBase64Png(this, snap, rc, app, iconSize);
-                    if (b64Png != null && !b64Png.isEmpty()) {
-                        writer.write("ICON\t" + app.userId + "\t" + app.packageName + "\t" + b64Png + "\n");
-                        writer.flush();
-                    }
-                } catch (Throwable ignored) {}
+            java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>(prioritized.size());
+            for (final CompanionAppScanner.AppRecord app : prioritized) {
+                futures.add(renderPool.submit(() -> {
+                    try {
+                        String b64Png = CompanionIconEngine.renderIconBase64Png(this, snap, rc, app, targetIconSize);
+                        if (b64Png != null && !b64Png.isEmpty()) {
+                            synchronized (writeLock) {
+                                writer.write("ICON\t" + app.userId + "\t" + app.packageName + "\t" + b64Png + "\n");
+                                writer.flush();
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }));
             }
-            writer.write("HELPER_ICONS_END\n");
-            writer.flush();
+            for (java.util.concurrent.Future<?> f : futures) {
+                try { f.get(); } catch (Throwable ignored) {}
+            }
+            synchronized (writeLock) {
+                writer.write("HELPER_ICONS_END\n");
+                writer.flush();
+            }
         } finally {
+            renderPool.shutdownNow();
             rc.recycle();
         }
     }

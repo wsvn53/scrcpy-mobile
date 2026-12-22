@@ -32,11 +32,17 @@ public struct AndroidUserProfile: Equatable, Hashable, Codable {
     public var localizedBadgeName: String {
         if userId == 0 { return "" }
         let lower = name.lowercased()
+        if userId == 998 || lower == "clone 2" {
+            return NSLocalizedString("Clone 2", comment: "Secondary cloned app user profile badge")
+        }
         if userId == 999 || lower.contains("multi") || lower.contains("clone") || lower.contains("dual") || lower.contains("parallel") || name.contains("分身") || name.contains("双开") {
             return NSLocalizedString("Clone", comment: "Cloned app user profile badge")
         }
         if lower.contains("work") || name.contains("工作") {
             return NSLocalizedString("Work", comment: "Work profile badge")
+        }
+        if lower.hasPrefix("profile ") {
+            return "U\(userId)"
         }
         return name.isEmpty ? "U\(userId)" : name
     }
@@ -60,6 +66,9 @@ public struct RemoteAndroidApp: Identifiable, Codable, Equatable, Hashable {
     public var fullDisplayName: String {
         guard userId != 0 else { return displayName }
         let badge = (userLabel?.isEmpty == false) ? userLabel! : NSLocalizedString("Clone", comment: "Cloned app badge")
+        if displayName.contains(badge) {
+            return displayName
+        }
         return "\(displayName) (\(badge))"
     }
 

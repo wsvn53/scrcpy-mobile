@@ -790,19 +790,50 @@ public final class AndroidAppIconCache: ObservableObject {
 
     public func cachedIcon(forPackage packageName: String, userId: Int = 0) -> UIImage? {
         let prefix = activePackPrefix()
-        // 1. Exact per-user icon (preserves native Android clone badge rendered by AppHelperMain!)
+        // 1. Exact per-user icon in active namespace (preserves native Android clone badge!)
         if userId != 0 {
             let userCacheKey = "\(prefix)__u\(userId)__\(packageName)"
             if let img = lookupCachedImage(cacheKey: userCacheKey) {
                 return img
             }
         }
-        // 2. Primary user icon
+        // 2. Primary user icon in active namespace
         let primaryKey = "\(prefix)__\(packageName)"
         if let img = lookupCachedImage(cacheKey: primaryKey) {
             return img
         }
+        // 3. Graceful fallback while new pack stream is still arriving: reuse previously cached
+        //    real Android icon so tiles never flash misleading letter placeholders mid-refresh.
+        for fallbackPrefix in ["comp1_auto", "dex2_auto", "orig"] where fallbackPrefix != prefix {
+            if userId != 0, let img = lookupCachedImage(cacheKey: "\(fallbackPrefix)__u\(userId)__\(packageName)") {
+                return img
+            }
+            if let img = lookupCachedImage(cacheKey: "\(fallbackPrefix)__\(packageName)") {
+                return img
+            }
+        }
         return nil
+    }
+
+    /// Injects an in-memory icon directly (used by unit tests & simulator UI preview).
+    public func injectPreviewIcon(_ image: UIImage, forPackage packageName: String, userId: Int = 0) {
+        let prefix = activePackPrefix()
+        let key = userId == 0 ? "\(prefix)__\(packageName)" : "\(prefix)__u\(userId)__\(packageName)"
+        memoryCache.setObject(image, forKey: key as NSString)
+        DispatchQueue.main.async {
+            self.revision &+= 1
+        }
+    }
+
+    /// Sets preview icon pack badge & diagnostic text (used by simulator UI preview & unit tests).
+    public func injectPreviewMetadata(activePackName: String?, diagnosticSummary: String? = nil) {
+        DispatchQueue.main.async {
+            self.activeIconPackName = activePackName
+            if let diagnosticSummary {
+                self.helperDiagnosticSummary = diagnosticSummary
+            }
+            self.revision &+= 1
+        }
     }
 
     private func lookupCachedImage(cacheKey: String) -> UIImage? {
@@ -903,9 +934,23 @@ public final class AndroidAppIconCache: ObservableObject {
                         self.activeIconPackName = packLabel.isEmpty ? packPkg : packLabel
                         self.revision &+= 1
                     }
+                } else {
+                    // Android side rendered system theme / original icons (no 3rd-party pack active):
+                    // align namespace and badge strictly with what Android actually rendered.
+                    activeNS = (helperMode == "orig") ? "\(prefixTag)_orig" : "\(prefixTag)_auto"
+                    self.stateLock.lock()
+                    self.helperNamespace = activeNS
+                    self.stateLock.unlock()
+                    DispatchQueue.main.async {
+                        self.activeIconPackName = (helperMode == "orig")
+                            ? nil
+                            : NSLocalizedString("System Theme", comment: "System desktop icon theme badge")
+                        self.revision &+= 1
+                    }
                 }
             }
 
+            var totalReceived = 0
             let onIconBlock: (AndroidAppHelperIconEvent) -> Void = { event in
                 guard let image = UIImage(data: event.pngData) else { return }
                 let cacheKey = event.userId == 0
@@ -914,8 +959,10 @@ public final class AndroidAppIconCache: ObservableObject {
                 self.memoryCache.setObject(image, forKey: cacheKey as NSString)
                 try? event.pngData.write(to: self.diskURL(forCacheKey: cacheKey), options: .atomic)
 
+                totalReceived += 1
                 pendingUIUpdates += 1
-                if pendingUIUpdates >= 4 {
+                let batchThreshold = totalReceived <= 24 ? 2 : 8
+                if pendingUIUpdates >= batchThreshold {
                     pendingUIUpdates = 0
                     DispatchQueue.main.async {
                         self.revision &+= 1

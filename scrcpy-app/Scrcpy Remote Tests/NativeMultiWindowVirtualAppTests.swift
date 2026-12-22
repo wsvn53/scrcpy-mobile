@@ -773,10 +773,39 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(bundledAPK != nil)
 
         // Companion socket protocol framing tests
+        #expect(AndroidCompanionProtocol.expectedVersionCode == 2)
         #expect(AndroidCompanionProtocol.buildListRequest(extraClones: ["com.tencent.mm", "bad pkg"]) == "LIST extra_clones=com.tencent.mm\n")
         #expect(AndroidCompanionProtocol.buildIconsRequest(mode: "auto", iconSize: 112, includeSystemApps: false, extraClones: ["com.tencent.mm"]) == "ICONS mode=auto size=112 system=0 extra_clones=com.tencent.mm\n")
-        let pong = AndroidCompanionProtocol.parsePongLine("PONG\t1\tOnePlus\t35\n")
-        #expect(pong == AndroidCompanionProtocol.PongInfo(protocolVersion: 1, brand: "OnePlus", sdkInt: 35))
+        let pong = AndroidCompanionProtocol.parsePongLine("PONG\t2\tOnePlus\t36\n")
+        #expect(pong == AndroidCompanionProtocol.PongInfo(protocolVersion: 2, brand: "OnePlus", sdkInt: 36))
+
+        // Concise clone badges (user 999 / user 998 / Profile N) & deduplicated fullDisplayName
+        let p999 = AndroidUserProfile(userId: 999, name: "MultiApp")
+        let p998 = AndroidUserProfile(userId: 998, name: "Profile 998")
+        let p10 = AndroidUserProfile(userId: 10, name: "Profile 10")
+        #expect(!p999.localizedBadgeName.contains("Profile"))
+        #expect(!p998.localizedBadgeName.contains("Profile"))
+        #expect(p10.localizedBadgeName == "U10")
+
+        let appWithBadgeAlready = RemoteAndroidApp(
+            packageName: "com.tencent.mm",
+            displayName: "微信 (\(p999.localizedBadgeName))",
+            isSystemApp: false,
+            userId: 999,
+            userLabel: p999.localizedBadgeName
+        )
+        #expect(appWithBadgeAlready.fullDisplayName == "微信 (\(p999.localizedBadgeName))")
+
+        // Preview icon cache injection & lookup
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32))
+        let testImg = renderer.image { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        }
+        let testPkg = "com.unit.test.previewicon.\(UUID().uuidString.prefix(8))"
+        AndroidAppIconCache.shared.injectPreviewIcon(testImg, forPackage: testPkg, userId: 0)
+        #expect(AndroidAppIconCache.shared.cachedIcon(forPackage: testPkg, userId: 0) != nil)
+        #expect(AndroidAppIconCache.shared.cachedIcon(forPackage: testPkg, userId: 999) != nil)
     }
 
     @Test func adbClient_localDaemonLivenessAndRecoveryKeepsADBDevicesWorking() {

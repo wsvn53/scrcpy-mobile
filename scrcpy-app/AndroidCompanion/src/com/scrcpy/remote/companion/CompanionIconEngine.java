@@ -53,6 +53,7 @@ public final class CompanionIconEngine {
         public final String packageName;
         public final String displayName;
         public final Resources resources;
+        public final Resources.Theme theme;
         public final Map<String, String> componentToDrawable = new HashMap<>();
         public final Map<String, String> packageToDrawable = new HashMap<>();
         public final List<String> iconBacks = new ArrayList<>();
@@ -60,10 +61,11 @@ public final class CompanionIconEngine {
         public String iconUpon;
         public float iconScale = 1.0f;
 
-        LoadedIconPack(String packageName, String displayName, Resources resources) {
+        LoadedIconPack(String packageName, String displayName, Resources resources, Resources.Theme theme) {
             this.packageName = packageName;
             this.displayName = displayName;
             this.resources = resources;
+            this.theme = theme;
         }
     }
 
@@ -74,7 +76,7 @@ public final class CompanionIconEngine {
         public final Bitmap uponBmp;
         public final float colorOsCornerFraction;
         public final boolean skipTheme;
-        public final Map<String, Resources> packResCache = new HashMap<>();
+        public final Map<String, Resources> packResCache = new java.util.concurrent.ConcurrentHashMap<>();
 
         RenderContext(LoadedIconPack activePack, Bitmap backBmp, Bitmap maskBmp, Bitmap uponBmp,
                       float colorOsCornerFraction, boolean skipTheme) {
@@ -118,6 +120,11 @@ public final class CompanionIconEngine {
                         chosen = p;
                         break;
                     }
+                }
+                // Match iOS autoIconPack behavior: if an installed third-party icon pack
+                // (e.g. Renkin Pack) is present on the device, actively load and apply it!
+                if (chosen == null && !snapshot.iconPacks.isEmpty()) {
+                    chosen = snapshot.iconPacks.get(0);
                 }
                 if (chosen != null) {
                     loadedPack = loadIconPack(ctx, chosen.packageName, chosen.displayName);
@@ -223,7 +230,9 @@ public final class CompanionIconEngine {
                 } catch (Throwable ignored) {}
             }
             if (drawable != null) {
-                if (rc.activePack != null && (rc.backBmp != null || rc.maskBmp != null || rc.uponBmp != null)) {
+                // Only apply iconback/upon mask when backBmp is present; avoid destructive
+                // DST_OUT-only masking that turns unthemed icons black on some icon packs.
+                if (rc.activePack != null && rc.backBmp != null) {
                     resultBitmap = compositeWithIconPackMask(drawable, rc.backBmp, rc.maskBmp, rc.uponBmp, rc.activePack.iconScale, size);
                     alreadyThemed = true;
                 } else {
@@ -251,6 +260,20 @@ public final class CompanionIconEngine {
             }
             if (d != null) {
                 resultBitmap = drawableToBitmap(d, size);
+            }
+            // Last-resort software decode directly from package Resources if OEM Drawable threw
+            if (resultBitmap == null && app.appInfo != null && app.appInfo.icon != 0) {
+                try {
+                    Resources appRes = pm.getResourcesForApplication(app.appInfo);
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                    Bitmap raw = BitmapFactory.decodeResource(appRes, app.appInfo.icon, opts);
+                    if (raw != null) {
+                        Bitmap scaled = Bitmap.createScaledBitmap(raw, size, size, true);
+                        if (scaled != raw) raw.recycle();
+                        resultBitmap = scaled;
+                    }
+                } catch (Throwable ignored) {}
             }
         }
 
@@ -397,25 +420,44 @@ public final class CompanionIconEngine {
 
     private static Bitmap drawableToBitmap(Drawable drawable, int size) {
         if (drawable == null) return null;
-        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(out);
-        if (Build.VERSION.SDK_INT >= 26 && drawable instanceof AdaptiveIconDrawable) {
-            drawable.setBounds(0, 0, size, size);
+        // Guard against Android 8+ HARDWARE Bitmaps which throw when drawn onto a software Canvas
+        if (drawable instanceof BitmapDrawable) {
+            Bitmap src = ((BitmapDrawable) drawable).getBitmap();
+            if (src != null && !src.isRecycled()) {
+                Bitmap soft = src;
+                if (Build.VERSION.SDK_INT >= 26 && src.getConfig() == Bitmap.Config.HARDWARE) {
+                    soft = src.copy(Bitmap.Config.ARGB_8888, false);
+                }
+                if (soft != null) {
+                    Bitmap scaled = Bitmap.createScaledBitmap(soft, size, size, true);
+                    if (soft != src && soft != scaled) soft.recycle();
+                    return scaled;
+                }
+            }
+        }
+        try {
+            Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(out);
+            if (Build.VERSION.SDK_INT >= 26 && drawable instanceof AdaptiveIconDrawable) {
+                drawable.setBounds(0, 0, size, size);
+                drawable.draw(canvas);
+                return out;
+            }
+            int dw = drawable.getIntrinsicWidth();
+            int dh = drawable.getIntrinsicHeight();
+            if (dw > 0 && dh > 0 && dw != dh) {
+                float scale = Math.min((float) size / dw, (float) size / dh);
+                int w = Math.max(1, Math.round(dw * scale));
+                int h = Math.max(1, Math.round(dh * scale));
+                drawable.setBounds((size - w) / 2, (size - h) / 2, (size + w) / 2, (size + h) / 2);
+            } else {
+                drawable.setBounds(0, 0, size, size);
+            }
             drawable.draw(canvas);
             return out;
+        } catch (Throwable t) {
+            return null;
         }
-        int dw = drawable.getIntrinsicWidth();
-        int dh = drawable.getIntrinsicHeight();
-        if (dw > 0 && dh > 0 && dw != dh) {
-            float scale = Math.min((float) size / dw, (float) size / dh);
-            int w = Math.max(1, Math.round(dw * scale));
-            int h = Math.max(1, Math.round(dh * scale));
-            drawable.setBounds((size - w) / 2, (size - h) / 2, (size + w) / 2, (size + h) / 2);
-        } else {
-            drawable.setBounds(0, 0, size, size);
-        }
-        drawable.draw(canvas);
-        return out;
     }
 
     private static Bitmap compositeWithIconPackMask(
@@ -452,28 +494,73 @@ public final class CompanionIconEngine {
 
     private static LoadedIconPack loadIconPack(Context ctx, String packPkg, String displayName) {
         try {
-            Resources res = ctx.getPackageManager().getResourcesForApplication(packPkg);
-            LoadedIconPack pack = new LoadedIconPack(packPkg, displayName != null ? displayName : packPkg, res);
+            Resources res = null;
+            Resources.Theme theme = null;
+            try {
+                Context packCtx = ctx.createPackageContext(packPkg, 0);
+                res = packCtx.getResources();
+                theme = packCtx.getTheme();
+            } catch (Throwable ignored) {}
+            if (res == null) {
+                res = ctx.getPackageManager().getResourcesForApplication(packPkg);
+            }
+            LoadedIconPack pack = new LoadedIconPack(packPkg, displayName != null ? displayName : packPkg, res, theme);
+
+            // Merge ALL standard appfilter locations (res/xml, res/raw, assets) so a stub
+            // res/xml/appfilter.xml never prevents parsing a full assets/appfilter.xml!
             int xmlId = res.getIdentifier("appfilter", "xml", packPkg);
             if (xmlId != 0) {
-                XmlResourceParser xrp = res.getXml(xmlId);
-                try { parseAppFilter(xrp, pack); } finally { xrp.close(); }
+                try (XmlResourceParser xrp = res.getXml(xmlId)) {
+                    parseAppFilter(xrp, pack);
+                } catch (Throwable ignored) {}
             }
-            if (pack.componentToDrawable.isEmpty() && pack.packageToDrawable.isEmpty()) {
-                AssetManager am = res.getAssets();
-                for (String path : new String[]{"appfilter.xml", "theme/appfilter.xml", "xml/appfilter.xml"}) {
-                    try (InputStream is = am.open(path)) {
-                        XmlPullParser parser = XmlPullParserFactory.newInstance().newPullParser();
-                        parser.setInput(is, "UTF-8");
-                        parseAppFilter(parser, pack);
-                        if (!pack.componentToDrawable.isEmpty() || !pack.packageToDrawable.isEmpty()) break;
-                    } catch (Throwable ignored) {}
-                }
+            int rawId = res.getIdentifier("appfilter", "raw", packPkg);
+            if (rawId != 0) {
+                try (InputStream is = res.openRawResource(rawId)) {
+                    XmlPullParser parser = XmlPullParserFactory.newInstance().newPullParser();
+                    parser.setInput(is, "UTF-8");
+                    parseAppFilter(parser, pack);
+                } catch (Throwable ignored) {}
+            }
+            AssetManager am = res.getAssets();
+            for (String path : new String[]{"appfilter.xml", "theme/appfilter.xml", "xml/appfilter.xml"}) {
+                try (InputStream is = am.open(path)) {
+                    XmlPullParser parser = XmlPullParserFactory.newInstance().newPullParser();
+                    parser.setInput(is, "UTF-8");
+                    parseAppFilter(parser, pack);
+                } catch (Throwable ignored) {}
             }
             return pack;
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static String normalizeDrawableName(LoadedIconPack pack, String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        if (s.startsWith("@")) {
+            String rest = s.substring(1);
+            if (rest.startsWith("drawable/")) return rest.substring("drawable/".length());
+            if (rest.startsWith("mipmap/")) return rest.substring("mipmap/".length());
+            try {
+                int numericId = Integer.parseInt(rest);
+                if (numericId != 0) {
+                    String entry = pack.resources.getResourceEntryName(numericId);
+                    if (entry != null && !entry.isEmpty()) return entry;
+                }
+            } catch (Throwable ignored) {}
+            return null;
+        }
+        int slash = s.lastIndexOf('/');
+        if (slash >= 0 && slash + 1 < s.length()) {
+            s = s.substring(slash + 1);
+        }
+        if (s.endsWith(".png") || s.endsWith(".xml") || s.endsWith(".webp")) {
+            s = s.substring(0, s.lastIndexOf('.'));
+        }
+        return s.isEmpty() ? null : s;
     }
 
     private static void parseAppFilter(XmlPullParser parser, LoadedIconPack pack) throws Exception {
@@ -482,9 +569,32 @@ public final class CompanionIconEngine {
             if (eventType == XmlPullParser.START_TAG) {
                 String tag = parser.getName();
                 if ("item".equalsIgnoreCase(tag)) {
-                    String comp = parser.getAttributeValue(null, "component");
-                    String pkgAttr = parser.getAttributeValue(null, "package");
-                    String drawable = parser.getAttributeValue(null, "drawable");
+                    String comp = null;
+                    String pkgAttr = null;
+                    String drawable = null;
+                    int attrCount = parser.getAttributeCount();
+                    for (int i = 0; i < attrCount; i++) {
+                        String attrName = parser.getAttributeName(i);
+                        if (attrName == null) continue;
+                        String lowerAttr = attrName.toLowerCase(Locale.ROOT);
+                        if ("component".equals(lowerAttr)) {
+                            comp = parser.getAttributeValue(i);
+                        } else if ("package".equals(lowerAttr)) {
+                            pkgAttr = parser.getAttributeValue(i);
+                        } else if ("drawable".equals(lowerAttr)) {
+                            if (parser instanceof XmlResourceParser) {
+                                int resRef = ((XmlResourceParser) parser).getAttributeResourceValue(i, 0);
+                                if (resRef != 0) {
+                                    try {
+                                        drawable = pack.resources.getResourceEntryName(resRef);
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                            if (drawable == null || drawable.isEmpty()) {
+                                drawable = normalizeDrawableName(pack, parser.getAttributeValue(i));
+                            }
+                        }
+                    }
                     if (drawable != null && !drawable.isEmpty()) {
                         if (comp != null && !comp.isEmpty()) {
                             String clean = comp.trim();
@@ -496,25 +606,37 @@ public final class CompanionIconEngine {
                             int sl = lowerComp.indexOf('/');
                             if (sl > 0) {
                                 String pkg = lowerComp.substring(0, sl);
-                                if (!pack.packageToDrawable.containsKey(pkg)) pack.packageToDrawable.put(pkg, drawable);
+                                String cls = lowerComp.substring(sl + 1);
+                                if (cls.startsWith(".")) {
+                                    pack.componentToDrawable.put(pkg + "/" + pkg + cls, drawable);
+                                } else if (cls.startsWith(pkg + ".")) {
+                                    pack.componentToDrawable.put(pkg + "/" + cls.substring(pkg.length()), drawable);
+                                }
+                                if (!pack.packageToDrawable.containsKey(pkg)) {
+                                    pack.packageToDrawable.put(pkg, drawable);
+                                }
                             }
                         } else if (pkgAttr != null && !pkgAttr.isEmpty()) {
                             String lowerPkg = pkgAttr.trim().toLowerCase(Locale.ROOT);
-                            if (!pack.packageToDrawable.containsKey(lowerPkg)) pack.packageToDrawable.put(lowerPkg, drawable);
+                            if (!pack.packageToDrawable.containsKey(lowerPkg)) {
+                                pack.packageToDrawable.put(lowerPkg, drawable);
+                            }
                         }
                     }
                 } else if ("iconback".equalsIgnoreCase(tag)) {
                     for (int i = 0; i < parser.getAttributeCount(); i++) {
-                        String val = parser.getAttributeValue(i);
+                        String val = normalizeDrawableName(pack, parser.getAttributeValue(i));
                         if (val != null && !val.isEmpty()) pack.iconBacks.add(val);
                     }
                 } else if ("iconmask".equalsIgnoreCase(tag)) {
                     String val = parser.getAttributeValue(null, "img1");
                     if (val == null && parser.getAttributeCount() > 0) val = parser.getAttributeValue(0);
+                    val = normalizeDrawableName(pack, val);
                     if (val != null && !val.isEmpty()) pack.iconMask = val;
                 } else if ("iconupon".equalsIgnoreCase(tag)) {
                     String val = parser.getAttributeValue(null, "img1");
                     if (val == null && parser.getAttributeCount() > 0) val = parser.getAttributeValue(0);
+                    val = normalizeDrawableName(pack, val);
                     if (val != null && !val.isEmpty()) pack.iconUpon = val;
                 } else if ("scale".equalsIgnoreCase(tag)) {
                     String val = parser.getAttributeValue(null, "factor");
@@ -528,25 +650,26 @@ public final class CompanionIconEngine {
     }
 
     private static String resolveIconPackDrawableName(LoadedIconPack pack, String pkg, String activity) {
+        String lowerPkg = pkg.toLowerCase(Locale.ROOT);
         if (activity != null && !activity.isEmpty()) {
-            String fullComp;
+            String p = pkg;
+            String c = activity;
             if (activity.contains("/")) {
                 int sl = activity.indexOf('/');
-                String p = activity.substring(0, sl);
-                String c = activity.substring(sl + 1);
-                if (c.startsWith(".")) c = p + c;
-                fullComp = p + "/" + c;
-            } else if (activity.startsWith(".")) {
-                fullComp = pkg + "/" + pkg + activity;
-            } else {
-                fullComp = pkg + "/" + activity;
+                p = activity.substring(0, sl);
+                c = activity.substring(sl + 1);
             }
-            String d = pack.componentToDrawable.get(fullComp.toLowerCase(Locale.ROOT));
+            String fullCls = c.startsWith(".") ? (p + c) : c;
+            String shortCls = fullCls.startsWith(p + ".") ? fullCls.substring(p.length()) : c;
+
+            String d = pack.componentToDrawable.get((p + "/" + fullCls).toLowerCase(Locale.ROOT));
+            if (d != null) return d;
+            d = pack.componentToDrawable.get((p + "/" + shortCls).toLowerCase(Locale.ROOT));
             if (d != null) return d;
         }
-        String d = pack.packageToDrawable.get(pkg.toLowerCase(Locale.ROOT));
+        String d = pack.packageToDrawable.get(lowerPkg);
         if (d != null) return d;
-        String underscored = pkg.toLowerCase(Locale.ROOT).replace('.', '_');
+        String underscored = lowerPkg.replace('.', '_');
         if (pack.resources.getIdentifier(underscored, "drawable", pack.packageName) != 0) return underscored;
         return null;
     }
@@ -555,7 +678,8 @@ public final class CompanionIconEngine {
         try {
             int resId = pack.resources.getIdentifier(name, "drawable", pack.packageName);
             if (resId == 0) resId = pack.resources.getIdentifier(name, "mipmap", pack.packageName);
-            return resId != 0 ? pack.resources.getDrawable(resId, null) : null;
+            if (resId == 0) return null;
+            return pack.resources.getDrawable(resId, pack.theme);
         } catch (Throwable t) {
             return null;
         }

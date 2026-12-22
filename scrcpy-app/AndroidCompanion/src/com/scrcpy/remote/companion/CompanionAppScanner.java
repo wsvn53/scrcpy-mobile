@@ -170,7 +170,7 @@ public final class CompanionAppScanner {
                     for (UserHandle uh : profiles) {
                         int uid = extractUserId(uh);
                         if (uid >= 0 && !map.containsKey(uid)) {
-                            String name = (uid == 999) ? "MultiApp" : ("Profile " + uid);
+                            String name = (uid == 999) ? "MultiApp" : (uid == 998 ? "Clone 2" : "U" + uid);
                             map.put(uid, new UserRecord(uid, name, uh));
                         }
                     }
@@ -203,7 +203,8 @@ public final class CompanionAppScanner {
                     for (UserHandle uh : profiles) {
                         int uid = extractUserId(uh);
                         if (uid >= 0 && !map.containsKey(uid)) {
-                            map.put(uid, new UserRecord(uid, uid == 999 ? "MultiApp" : "Profile " + uid, uh));
+                            String name = (uid == 999) ? "MultiApp" : (uid == 998 ? "Clone 2" : "U" + uid);
+                            map.put(uid, new UserRecord(uid, name, uh));
                         }
                     }
                 }
