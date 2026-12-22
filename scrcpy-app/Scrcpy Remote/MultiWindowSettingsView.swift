@@ -74,11 +74,19 @@ public struct MultiWindowAndLauncherSettingsView: View {
                     }
                 }
 
-                if !iconCache.helperDiagnosticSummary.isEmpty {
-                    Text(iconCache.helperDiagnosticSummary)
-                        .font(.caption2.monospaced())
+                HStack(alignment: .top, spacing: 8) {
+                    Text("Companion Engine")
                         .foregroundColor(.secondary)
-                        .lineLimit(2)
+                    Spacer()
+                    Text(
+                        iconCache.helperDiagnosticSummary.isEmpty
+                            ? NSLocalizedString("Ready (connects on app list refresh)", comment: "Companion engine idle state")
+                            : iconCache.helperDiagnosticSummary
+                    )
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(3)
                 }
 
                 Button {

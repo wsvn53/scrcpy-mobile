@@ -7,6 +7,11 @@
 
 #import "ADBClient.h"
 #import "adb_public.h"
+#import <UIKit/UIKit.h>
+#import <arpa/inet.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <poll.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
 
@@ -18,6 +23,10 @@ extern int adb_commandline_porting_safe(char **output_buffer,
                                          size_t *output_buffer_size,
                                          int argc,
                                          const char **argv);
+
+// Hot-rebinds or relaunches the local ADB smartsocket when iOS/iPadOS reclaims
+// backgrounded listening sockets (defined in ADBDaemonRecovery.mm).
+extern int adb_recover_local_daemon_on_port(int port);
 
 #define kADBConnectStatusUpdated    @"ADBConnectStatusUpdated"
 
@@ -84,6 +93,8 @@ void adb_connect_status_updated(const char *serial, const char *status)
 
 @property (nonatomic, strong)   NSMutableArray <ADBDevice *> *devicesInternal;
 @property (nonatomic, strong)   NSRecursiveLock *commandLock;
+@property (nonatomic, assign)   BOOL observersInstalled;
+@property (nonatomic, assign)   CFAbsoluteTime lastRecoveryAttemptTime;
 
 @end
 
@@ -114,13 +125,156 @@ void adb_connect_status_updated(const char *serial, const char *status)
     [self.commandLock lock];
     @try {
         if (_isADBLaunched) {
-            return YES;
+            if ([self isLocalADBDaemonAlive]) {
+                return YES;
+            }
+            NSLog(@"⚠️ [ADBClient] Local ADB daemon on port %d is not responding; recovering...", _listenPort);
+            return [self recoverLocalADBDaemonIfNeeded];
         }
         [self setup];
         return _isADBLaunched;
     } @finally {
         [self.commandLock unlock];
     }
+}
+
+- (BOOL)isLocalADBDaemonAlive
+{
+    int port = _listenPort;
+    if (port <= 0 || port > 65535) {
+        return NO;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return NO;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    BOOL alive = NO;
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) {
+        alive = YES;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 150) > 0 && (pfd.revents & POLLOUT)) {
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                alive = YES;
+            }
+        }
+    }
+
+    close(fd);
+    return alive;
+}
+
+- (int)findAvailablePortPreferring:(int)preferredPort
+{
+    NSMutableArray<NSNumber *> *candidates = [NSMutableArray arrayWithCapacity:33];
+    if (preferredPort >= 25037 && preferredPort < 25037 + 32) {
+        [candidates addObject:@(preferredPort)];
+    }
+    for (int i = 0; i < 32; i++) {
+        int port = 25037 + i;
+        if (port != preferredPort) {
+            [candidates addObject:@(port)];
+        }
+    }
+
+    for (NSNumber *num in candidates) {
+        int port = num.intValue;
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons((uint16_t)port);
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) { continue; }
+        int reuse = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        BOOL ok = (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        close(fd);
+        if (ok) {
+            return port;
+        }
+    }
+    return preferredPort > 0 ? preferredPort : 25037;
+}
+
+- (BOOL)recoverLocalADBDaemonIfNeeded
+{
+    [self.commandLock lock];
+    @try {
+        if (!_isADBLaunched) {
+            [self setup];
+            return _isADBLaunched;
+        }
+        if ([self isLocalADBDaemonAlive]) {
+            return YES;
+        }
+
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - _lastRecoveryAttemptTime < 1.0) {
+            return [self isLocalADBDaemonAlive];
+        }
+        _lastRecoveryAttemptTime = now;
+
+        int targetPort = [self findAvailablePortPreferring:_listenPort];
+        NSLog(@"🔄 [ADBClient] Recovering reclaimed local ADB daemon on port %d (prev=%d)...", targetPort, _listenPort);
+        int rc = adb_recover_local_daemon_on_port(targetPort);
+        if (rc == 0) {
+            _listenPort = targetPort;
+            adb_set_server_port([NSString stringWithFormat:@"%d", targetPort].UTF8String);
+            if ([self isLocalADBDaemonAlive]) {
+                NSLog(@"✅ [ADBClient] Local ADB daemon recovered and listening on tcp:%d", targetPort);
+                return YES;
+            }
+        }
+
+        // If preferred port failed (e.g. TIME_WAIT/in-use), try next available port once.
+        int fallbackPort = [self findAvailablePortPreferring:(targetPort == 25037 ? 25038 : 25037)];
+        if (fallbackPort != targetPort) {
+            NSLog(@"🔄 [ADBClient] Retrying local ADB daemon recovery on fallback port %d...", fallbackPort);
+            if (adb_recover_local_daemon_on_port(fallbackPort) == 0) {
+                _listenPort = fallbackPort;
+                adb_set_server_port([NSString stringWithFormat:@"%d", fallbackPort].UTF8String);
+                if ([self isLocalADBDaemonAlive]) {
+                    NSLog(@"✅ [ADBClient] Local ADB daemon recovered on fallback tcp:%d", fallbackPort);
+                    return YES;
+                }
+            }
+        }
+
+        NSLog(@"❌ [ADBClient] Failed to recover local ADB daemon");
+        return NO;
+    } @finally {
+        [self.commandLock unlock];
+    }
+}
+
+- (void)onApplicationWillEnterForeground:(NSNotification *)notification
+{
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        if (self->_isADBLaunched && ![self isLocalADBDaemonAlive]) {
+            NSLog(@"🌅 [ADBClient] App returned to foreground with dead local ADB daemon; auto-recovering...");
+            [self recoverLocalADBDaemonIfNeeded];
+        }
+    });
 }
 
 + (NSString *)lossyUTF8StringFromBytes:(const char *)bytes length:(size_t)length
@@ -200,11 +354,22 @@ void adb_connect_status_updated(const char *serial, const char *status)
     // Time to profile adb start up
     NSDate *start = [NSDate date];
     
-    // Observe Notifaction
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(adbConnectStatusUpdated:)
-                                                 name:kADBConnectStatusUpdated
-                                               object:nil];
+    // Observe Notifications once
+    if (!_observersInstalled) {
+        _observersInstalled = YES;
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(adbConnectStatusUpdated:)
+                                                     name:kADBConnectStatusUpdated
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onApplicationWillEnterForeground:)
+                                                     name:UIApplicationWillEnterForegroundNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onApplicationWillEnterForeground:)
+                                                     name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
+    }
     
     // Enable verbose trace
     // adb_enable_trace();
@@ -263,7 +428,7 @@ void adb_connect_status_updated(const char *serial, const char *status)
     NSLog(@"ADB home directory set to: %@", adbHome);
 }
 
-- (NSString *)executeADBCommandUnderlying:(NSArray <NSString *>*)commands returnCode:(int*)returnCode
+- (NSString *)executeADBCommandUnderlying:(NSArray <NSString *>*)commands returnCode:(int*)returnCode allowRecovery:(BOOL)allowRecovery
 {
     [self.commandLock lock];
     @try {
@@ -295,6 +460,16 @@ void adb_connect_status_updated(const char *serial, const char *status)
         NSLog(@"> adb_commandline_porting [%@]\n> return code: %d\n> output length: %lu",
               [commands componentsJoinedByString:@" "], ret, (unsigned long)resultString.length);
 
+        // If the command failed because iOS/iPadOS reclaimed the local ADB smartsocket while
+        // backgrounded, transparently hot-rebind the daemon and retry this command once!
+        if (ret != 0 && allowRecovery && _isADBLaunched && ![self isLocalADBDaemonAlive]) {
+            NSLog(@"🔄 [ADBClient] Command [%@] failed with dead local daemon; recovering and retrying once...",
+                  [commands componentsJoinedByString:@" "]);
+            if ([self recoverLocalADBDaemonIfNeeded]) {
+                return [self executeADBCommandUnderlying:commands returnCode:returnCode allowRecovery:NO];
+            }
+        }
+
         // Special for connect and disconnect commands, we need to update devices after executed
         if (commands.count > 0 && [@[@"connect", @"disconnect"] containsObject:commands[0]]) {
             [self updateDevices];
@@ -306,20 +481,25 @@ void adb_connect_status_updated(const char *serial, const char *status)
     }
 }
 
+- (NSString *)executeADBCommandUnderlying:(NSArray <NSString *>*)commands returnCode:(int*)returnCode
+{
+    return [self executeADBCommandUnderlying:commands returnCode:returnCode allowRecovery:YES];
+}
+
 - (NSString *)executeADBCommand:(NSArray <NSString *>*)commands returnCode:(int * __nullable)returnCode
 {
-    if (!_isADBLaunched && ![self ensureADBLaunched]) {
+    if (![self ensureADBLaunched]) {
         NSLog(@"❌ ADB Client not launched yet!");
         if (returnCode) { *returnCode = -1; }
         return nil;
     }
-    return [self executeADBCommandUnderlying:commands returnCode:returnCode];
+    return [self executeADBCommandUnderlying:commands returnCode:returnCode allowRecovery:YES];
 }
 
 - (void)executeADBCommandAsync:(NSArray<NSString *> *)commands callback:(ADBClientCallback)callback
 {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        if (!self->_isADBLaunched && ![self ensureADBLaunched]) {
+        if (![self ensureADBLaunched]) {
             NSLog(@"❌ ADB Client not launched yet!");
             if (callback) { callback(nil, -1); }
             return;
@@ -355,7 +535,7 @@ void adb_connect_status_updated(const char *serial, const char *status)
     NSString *address = [NSString stringWithFormat:@"%@:%ld", formattedHost, (long)port];
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        if (!self->_isADBLaunched && ![self ensureADBLaunched]) {
+        if (![self ensureADBLaunched]) {
             NSLog(@"❌ [ADBClient] Pair aborted: ADB server failed to launch");
             if (completion) {
                 completion(@"Failed: ADB service is not ready.", -1);

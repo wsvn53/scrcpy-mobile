@@ -1,0 +1,254 @@
+package com.scrcpy.remote.companion;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.os.Build;
+import android.os.IBinder;
+
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Lightweight Android Companion Service listening on `localabstract:scrcpy_companion`.
+ *
+ * Zero Wi-Fi port exposure, zero `adb reverse` needed: iPad connects directly over the
+ * existing ADB transport (`localabstract:scrcpy_companion`) to query authentic home-screen
+ * themed icons, cloned/multi-user apps, and custom clone labels.
+ *
+ * Modular design: copy these 3 Java classes into `scrcpy-android-cam` later to merge!
+ */
+public final class CompanionService extends Service {
+
+    public static final String SOCKET_NAME = "scrcpy_companion";
+    public static final int PROTOCOL_VERSION = 1;
+    private static final String CHANNEL_ID = "scrcpy_companion_channel";
+    private static final int NOTIFICATION_ID = 41021;
+
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private LocalServerSocket serverSocket;
+    private Thread acceptThread;
+    private ExecutorService clientPool;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        startForegroundSilent();
+        startSocketServer();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        startForegroundSilent();
+        startSocketServer();
+        return START_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onDestroy() {
+        running.set(false);
+        try {
+            if (serverSocket != null) serverSocket.close();
+        } catch (Throwable ignored) {}
+        if (clientPool != null) clientPool.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void startForegroundSilent() {
+        try {
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    NotificationChannel ch = new NotificationChannel(
+                            CHANNEL_ID, "Scrcpy Companion", NotificationManager.IMPORTANCE_MIN
+                    );
+                    ch.setShowBadge(false);
+                    nm.createNotificationChannel(ch);
+                }
+                builder = new Notification.Builder(this, CHANNEL_ID);
+            } else {
+                builder = new Notification.Builder(this);
+            }
+            Notification notif = builder
+                    .setContentTitle("Scrcpy Companion")
+                    .setContentText("Ready for multi-window app launcher")
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setOngoing(true)
+                    .build();
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIFICATION_ID, notif);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private synchronized void startSocketServer() {
+        if (running.get() && serverSocket != null) return;
+        try {
+            serverSocket = new LocalServerSocket(SOCKET_NAME);
+            running.set(true);
+            clientPool = Executors.newCachedThreadPool();
+            acceptThread = new Thread(this::acceptLoop, "scrcpy-companion-accept");
+            acceptThread.start();
+        } catch (Throwable ignored) {}
+    }
+
+    private void acceptLoop() {
+        while (running.get()) {
+            try {
+                LocalSocket client = serverSocket.accept();
+                if (client != null && clientPool != null) {
+                    clientPool.execute(() -> handleClient(client));
+                }
+            } catch (Throwable t) {
+                if (!running.get()) break;
+                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+            }
+        }
+    }
+
+    private void handleClient(LocalSocket socket) {
+        try (LocalSocket s = socket;
+             BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8))) {
+
+            String requestLine = reader.readLine();
+            if (requestLine == null) return;
+            String trimmed = requestLine.trim();
+            if (trimmed.isEmpty()) return;
+
+            String[] tokens = trimmed.split("\\s+");
+            String cmd = tokens[0].toUpperCase(java.util.Locale.ROOT);
+            Map<String, String> opts = parseOpts(tokens, 1);
+
+            Set<String> extraClones = parseExtraClones(opts.get("extra_clones"));
+
+            if ("PING".equals(cmd)) {
+                writer.write("PONG\t" + PROTOCOL_VERSION + "\t"
+                        + CompanionAppScanner.sanitizeSingleLine(Build.BRAND) + "\t"
+                        + Build.VERSION.SDK_INT + "\n");
+                writer.flush();
+            } else if ("LIST".equals(cmd)) {
+                CompanionAppScanner.ScanSnapshot snap = CompanionAppScanner.scanAll(this, extraClones);
+                writeListResponse(writer, snap);
+            } else if ("ICONS".equals(cmd)) {
+                CompanionAppScanner.ScanSnapshot snap = CompanionAppScanner.scanAll(this, extraClones);
+                writeIconsResponse(writer, snap, opts);
+            } else if ("STOP".equals(cmd)) {
+                writer.write("BYE\n");
+                writer.flush();
+                stopSelf();
+            } else {
+                writer.write("HELPER_ERR\tUnknown command: " + cmd + "\n");
+                writer.flush();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void writeListResponse(BufferedWriter writer, CompanionAppScanner.ScanSnapshot snap) throws Exception {
+        writer.write("HELPER_OK\t3\n");
+        for (CompanionAppScanner.UserRecord u : snap.users) {
+            writer.write("USER\t" + u.userId + "\t" + CompanionAppScanner.sanitizeSingleLine(u.name) + "\n");
+        }
+        for (CompanionAppScanner.IconPackMeta pack : snap.iconPacks) {
+            writer.write("PACK\t" + pack.packageName + "\t"
+                    + CompanionAppScanner.b64(pack.displayName) + "\t"
+                    + (pack.isActive ? "1" : "0") + "\n");
+        }
+        for (CompanionAppScanner.AppRecord app : snap.apps) {
+            writer.write("APP\t"
+                    + app.userId + "\t"
+                    + app.packageName + "\t"
+                    + (app.isSystem ? "1" : "0") + "\t"
+                    + CompanionAppScanner.sanitizeSingleLine(app.activityName) + "\t"
+                    + CompanionAppScanner.b64(app.label) + "\t"
+                    + CompanionAppScanner.b64(app.customAlias) + "\n");
+        }
+        writer.write("HELPER_END\n");
+        writer.flush();
+    }
+
+    private void writeIconsResponse(
+            BufferedWriter writer,
+            CompanionAppScanner.ScanSnapshot snap,
+            Map<String, String> opts
+    ) throws Exception {
+        String mode = opts.getOrDefault("mode", "auto");
+        int iconSize = 112;
+        try {
+            if (opts.containsKey("size")) {
+                iconSize = Math.max(48, Math.min(192, Integer.parseInt(opts.get("size"))));
+            }
+        } catch (Throwable ignored) {}
+
+        boolean includeSystem = "1".equals(opts.get("system")) || "true".equalsIgnoreCase(opts.get("system"));
+
+        CompanionIconEngine.RenderContext rc = CompanionIconEngine.prepare(this, snap, mode, iconSize);
+        try {
+            String activePkg = rc.activePack != null ? rc.activePack.packageName : "";
+            String activeLabel = rc.activePack != null ? rc.activePack.displayName : "";
+            writer.write("HELPER_ICONS_BEGIN\t" + activePkg + "\t" + CompanionAppScanner.b64(activeLabel) + "\n");
+            writer.flush();
+
+            for (CompanionAppScanner.AppRecord app : snap.apps) {
+                if (!includeSystem && app.isSystem && app.userId == 0) continue;
+                try {
+                    String b64Png = CompanionIconEngine.renderIconBase64Png(this, snap, rc, app, iconSize);
+                    if (b64Png != null && !b64Png.isEmpty()) {
+                        writer.write("ICON\t" + app.userId + "\t" + app.packageName + "\t" + b64Png + "\n");
+                        writer.flush();
+                    }
+                } catch (Throwable ignored) {}
+            }
+            writer.write("HELPER_ICONS_END\n");
+            writer.flush();
+        } finally {
+            rc.recycle();
+        }
+    }
+
+    private static Map<String, String> parseOpts(String[] tokens, int start) {
+        Map<String, String> map = new HashMap<>();
+        for (int i = start; i < tokens.length; i++) {
+            int eq = tokens[i].indexOf('=');
+            if (eq > 0) {
+                map.put(tokens[i].substring(0, eq), tokens[i].substring(eq + 1));
+            }
+        }
+        return map;
+    }
+
+    private static Set<String> parseExtraClones(String raw) {
+        Set<String> set = new HashSet<>();
+        if (raw == null || raw.isEmpty()) return set;
+        for (String item : Arrays.asList(raw.split(","))) {
+            String clean = item.trim();
+            if (CompanionAppScanner.isValidPkg(clean)) set.add(clean);
+        }
+        return set;
+    }
+}

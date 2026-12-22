@@ -768,7 +768,7 @@ public final class AndroidAppIconCache: ObservableObject {
     private var failedKeys = Set<String>()
     private var apkPathMap: [String: String] = [:]
     private var activeIconPackIndex: ParsedIconPackIndex? = nil
-    private var helperNamespace: String = "dex2_auto"
+    private var helperNamespace: String = "comp1_auto"
     private var isHelperStreaming: Bool = false
     private let helperStreamQueue = DispatchQueue(label: "com.scrcpy.remote.icon.helperstream", qos: .userInitiated)
     private let fetchSemaphore = DispatchSemaphore(value: 4)
@@ -825,46 +825,50 @@ public final class AndroidAppIconCache: ObservableObject {
         }
     }
 
-    /// Updates discovered icon packs from the Android DEX helper and streams all
-    /// authentic home-screen / icon-pack / badged icons rendered natively on Android Canvas.
+    /// Streams authentic home-screen / icon-pack / badged icons rendered natively on Android.
+    /// Prefers the Companion APK (`localabstract:scrcpy_companion` running in a real Android
+    /// Application context), falling back automatically to the `app_process` DEX helper.
     public func startHelperIconStream(
         serial: String,
         listenPort: Int,
         discoveredPacks: [AndroidIconPackInfo],
         detectedActivePack: AndroidIconPackInfo?,
-        includeSystemApps: Bool
+        includeSystemApps: Bool,
+        useCompanionAPK: Bool = true,
+        extraClones: [String] = []
     ) {
         let prefs = MultiWindowPreferencesStore.shared
         let helperMode: String
+        let prefixTag = useCompanionAPK ? "comp1" : "dex2"
         let namespace: String
         let initialPackLabel: String?
 
         switch prefs.iconSourceMode {
         case .originalAppIcons:
             helperMode = "orig"
-            namespace = "dex2_orig"
+            namespace = "\(prefixTag)_orig"
             initialPackLabel = nil
         case .customIconPack:
             let chosen = discoveredPacks.first { $0.packageName == prefs.selectedIconPackPackage } ?? discoveredPacks.first
             if let chosen {
                 helperMode = "custom:\(chosen.packageName)"
-                namespace = "dex2_\(chosen.packageName)"
+                namespace = "\(prefixTag)_\(chosen.packageName)"
                 initialPackLabel = chosen.displayName
             } else {
                 helperMode = "auto"
-                namespace = "dex2_auto"
+                namespace = "\(prefixTag)_auto"
                 initialPackLabel = nil
             }
         case .autoIconPack:
             helperMode = "auto"
             if let active = detectedActivePack {
-                namespace = "dex2_\(active.packageName)"
+                namespace = "\(prefixTag)_\(active.packageName)"
                 initialPackLabel = active.displayName
             } else if let firstPack = discoveredPacks.first {
-                namespace = "dex2_\(firstPack.packageName)"
+                namespace = "\(prefixTag)_\(firstPack.packageName)"
                 initialPackLabel = firstPack.displayName
             } else {
-                namespace = "dex2_auto"
+                namespace = "\(prefixTag)_auto"
                 initialPackLabel = NSLocalizedString("System Theme", comment: "System desktop icon theme badge")
             }
         }
@@ -876,9 +880,11 @@ public final class AndroidAppIconCache: ObservableObject {
         failedKeys.removeAll()
         stateLock.unlock()
 
+        let engineLabel = useCompanionAPK ? "Companion APK" : "DEX Helper"
         DispatchQueue.main.async {
             self.discoveredIconPacks = discoveredPacks
             self.activeIconPackName = initialPackLabel
+            self.helperDiagnosticSummary = "\(engineLabel) · Streaming icons (\(discoveredPacks.count) packs)..."
             self.revision &+= 1
         }
 
@@ -887,41 +893,59 @@ public final class AndroidAppIconCache: ObservableObject {
             var pendingUIUpdates = 0
             var activeNS = namespace
 
-            let streamedCount = AndroidAppHelperBridge.shared.streamRenderedIcons(
-                serial: serial,
-                listenPort: listenPort,
-                mode: helperMode,
-                iconSize: 112,
-                includeSystemApps: includeSystemApps,
-                onBegin: { packPkg, packLabel in
-                    if !packPkg.isEmpty {
-                        activeNS = "dex2_\(packPkg)"
-                        self.stateLock.lock()
-                        self.helperNamespace = activeNS
-                        self.stateLock.unlock()
-                        DispatchQueue.main.async {
-                            self.activeIconPackName = packLabel.isEmpty ? packPkg : packLabel
-                            self.revision &+= 1
-                        }
-                    }
-                },
-                onIcon: { event in
-                    guard let image = UIImage(data: event.pngData) else { return }
-                    let cacheKey = event.userId == 0
-                        ? "\(activeNS)__\(event.packageName)"
-                        : "\(activeNS)__u\(event.userId)__\(event.packageName)"
-                    self.memoryCache.setObject(image, forKey: cacheKey as NSString)
-                    try? event.pngData.write(to: self.diskURL(forCacheKey: cacheKey), options: .atomic)
-
-                    pendingUIUpdates += 1
-                    if pendingUIUpdates >= 4 {
-                        pendingUIUpdates = 0
-                        DispatchQueue.main.async {
-                            self.revision &+= 1
-                        }
+            let onBeginBlock: (String, String) -> Void = { packPkg, packLabel in
+                if !packPkg.isEmpty {
+                    activeNS = "\(prefixTag)_\(packPkg)"
+                    self.stateLock.lock()
+                    self.helperNamespace = activeNS
+                    self.stateLock.unlock()
+                    DispatchQueue.main.async {
+                        self.activeIconPackName = packLabel.isEmpty ? packPkg : packLabel
+                        self.revision &+= 1
                     }
                 }
-            )
+            }
+
+            let onIconBlock: (AndroidAppHelperIconEvent) -> Void = { event in
+                guard let image = UIImage(data: event.pngData) else { return }
+                let cacheKey = event.userId == 0
+                    ? "\(activeNS)__\(event.packageName)"
+                    : "\(activeNS)__u\(event.userId)__\(event.packageName)"
+                self.memoryCache.setObject(image, forKey: cacheKey as NSString)
+                try? event.pngData.write(to: self.diskURL(forCacheKey: cacheKey), options: .atomic)
+
+                pendingUIUpdates += 1
+                if pendingUIUpdates >= 4 {
+                    pendingUIUpdates = 0
+                    DispatchQueue.main.async {
+                        self.revision &+= 1
+                    }
+                }
+            }
+
+            let streamedCount: Int
+            if useCompanionAPK {
+                streamedCount = AndroidCompanionBridge.shared.streamRenderedIcons(
+                    serial: serial,
+                    listenPort: listenPort,
+                    mode: helperMode,
+                    iconSize: 112,
+                    includeSystemApps: includeSystemApps,
+                    extraClones: extraClones,
+                    onBegin: onBeginBlock,
+                    onIcon: onIconBlock
+                )
+            } else {
+                streamedCount = AndroidAppHelperBridge.shared.streamRenderedIcons(
+                    serial: serial,
+                    listenPort: listenPort,
+                    mode: helperMode,
+                    iconSize: 112,
+                    includeSystemApps: includeSystemApps,
+                    onBegin: onBeginBlock,
+                    onIcon: onIconBlock
+                )
+            }
 
             self.stateLock.lock()
             self.isHelperStreaming = false
@@ -929,7 +953,7 @@ public final class AndroidAppIconCache: ObservableObject {
 
             DispatchQueue.main.async {
                 let packDesc = self.activeIconPackName ?? "Original"
-                self.helperDiagnosticSummary = "DEX OK · \(streamedCount) icons · \(discoveredPacks.count) packs · \(packDesc)"
+                self.helperDiagnosticSummary = "\(engineLabel) OK · \(streamedCount) icons · \(discoveredPacks.count) packs · \(packDesc)"
                 if streamedCount > 0 {
                     self.revision &+= 1
                 }

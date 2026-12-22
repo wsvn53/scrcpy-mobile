@@ -763,9 +763,32 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(iconEvent?.packageName == "com.tencent.mm")
         #expect(iconEvent?.pngData == fakePng)
 
-        // Verify the compiled 16 KB companion DEX binary is bundled inside the host app bundle
+        // Verify the compiled companion DEX & signed Companion APK are both bundled inside the host app
         let bundledJar = Bundle.main.path(forResource: "scrcpy-app-helper", ofType: "")
             ?? Bundle.main.path(forResource: "scrcpy-app-helper", ofType: "jar")
         #expect(bundledJar != nil)
+
+        let bundledAPK = Bundle.main.path(forResource: AndroidCompanionProtocol.bundledResourceName, ofType: "")
+            ?? Bundle.main.path(forResource: AndroidCompanionProtocol.bundledResourceName, ofType: "apk")
+        #expect(bundledAPK != nil)
+
+        // Companion socket protocol framing tests
+        #expect(AndroidCompanionProtocol.buildListRequest(extraClones: ["com.tencent.mm", "bad pkg"]) == "LIST extra_clones=com.tencent.mm\n")
+        #expect(AndroidCompanionProtocol.buildIconsRequest(mode: "auto", iconSize: 112, includeSystemApps: false, extraClones: ["com.tencent.mm"]) == "ICONS mode=auto size=112 system=0 extra_clones=com.tencent.mm\n")
+        let pong = AndroidCompanionProtocol.parsePongLine("PONG\t1\tOnePlus\t35\n")
+        #expect(pong == AndroidCompanionProtocol.PongInfo(protocolVersion: 1, brand: "OnePlus", sdkInt: 35))
+    }
+
+    @Test func adbClient_localDaemonLivenessAndRecoveryKeepsADBDevicesWorking() {
+        let adb = ADBClient.shared()
+        #expect(adb.ensureADBLaunched() == true)
+        #expect(adb.listenPort >= 25037)
+        #expect(adb.isLocalADBDaemonAlive() == true)
+        #expect(adb.recoverLocalADBDaemonIfNeeded() == true)
+
+        var rc: Int32 = -1
+        let out = adb.executeADBCommand(["devices"], returnCode: &rc)
+        #expect(rc == 0)
+        #expect(out.contains("List of devices attached"))
     }
 }

@@ -957,10 +957,46 @@ public struct DeviceAppLauncherView: View {
                     _ = adb.executeADBCommand(["connect", effectiveSerial], returnCode: &rc)
                 }
 
-                // FAST PATH (Android-Dex Logic Engine Architecture):
-                // Run bundled 16 KB Android DEX helper (`scrcpy-app-helper.jar`) via `app_process`
-                // to fetch all users + cloned apps + true custom clone names (e.g. "微信 大号") +
-                // active icon packs in ~0.4s, then stream authentic Android-rendered desktop icons!
+                // PRIMARY PATH (Android-Dex Feature Hub APK Architecture):
+                // Auto-install/start our lightweight open-source Companion APK (`com.scrcpy.remote.companion`, 28 KB)
+                // running in a real Android Application context (authentic OEM theme icons + LauncherApps clone labels).
+                let cloneHintOut = Self.runShellQuery(
+                    serial: effectiveSerial,
+                    listenPort: listenPort,
+                    command: "pm list packages -3 --user 999 2>/dev/null; settings get secure clone_app_list 2>/dev/null",
+                    timeoutSeconds: 2.5
+                )
+                let extraCloneHints = Array(
+                    RemoteAppListParser.parsePackageList(cloneHintOut)
+                        .union(RemoteAppListParser.parseCloneAppListSetting(cloneHintOut))
+                )
+
+                if let companionResult = AndroidCompanionBridge.shared.fetchAppsAndProfiles(
+                    serial: effectiveSerial,
+                    listenPort: listenPort,
+                    extraClones: extraCloneHints
+                ), !companionResult.apps.isEmpty {
+                    let includeSys = MultiWindowPreferencesStore.shared.showSystemAppsByDefault
+                    DispatchQueue.main.async {
+                        self.isLoading = false
+                        self.detectedUsers = companionResult.users
+                        self.apps = companionResult.apps
+                        self.errorMessage = nil
+                    }
+
+                    AndroidAppIconCache.shared.startHelperIconStream(
+                        serial: effectiveSerial,
+                        listenPort: listenPort,
+                        discoveredPacks: companionResult.iconPacks,
+                        detectedActivePack: companionResult.activeIconPack,
+                        includeSystemApps: includeSys,
+                        useCompanionAPK: true,
+                        extraClones: extraCloneHints
+                    )
+                    return
+                }
+
+                // SECONDARY PATH (Zero-install DEX Helper via `app_process` if phone blocked USB APK install):
                 if let helperResult = AndroidAppHelperBridge.shared.fetchAppsAndProfiles(
                     serial: effectiveSerial,
                     listenPort: listenPort
@@ -973,19 +1009,21 @@ public struct DeviceAppLauncherView: View {
                         self.errorMessage = nil
                     }
 
-                    // Stream native Android Canvas-rendered icons (system UXIcon theme / third-party icon pack / clone badges)
                     AndroidAppIconCache.shared.startHelperIconStream(
                         serial: effectiveSerial,
                         listenPort: listenPort,
                         discoveredPacks: helperResult.iconPacks,
                         detectedActivePack: helperResult.activeIconPack,
-                        includeSystemApps: includeSys
+                        includeSystemApps: includeSys,
+                        useCompanionAPK: false
                     )
                     return
                 } else {
-                    let diag = AndroidAppHelperBridge.shared.lastDiagnosticError
-                    if !diag.isEmpty {
-                        AndroidAppIconCache.shared.updateHelperDiagnostic("DEX fallback: \(diag)")
+                    let compNote = AndroidCompanionBridge.shared.lastStatusNote
+                    let dexNote = AndroidAppHelperBridge.shared.lastDiagnosticError
+                    let combined = [compNote, dexNote].filter { !$0.isEmpty }.joined(separator: " | ")
+                    if !combined.isEmpty {
+                        AndroidAppIconCache.shared.updateHelperDiagnostic(combined)
                     }
                 }
 

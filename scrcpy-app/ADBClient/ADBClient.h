@@ -40,8 +40,14 @@ typedef void (^ADBClientCallback)(NSString * _Nullable output, int returnCode);
 
 + (instancetype)shared;
 
-// Ensure ADB server is launched (retries once if initial setup failed)
+// Ensure ADB server is launched (verifies local smartsocket liveness and recovers automatically if iOS reclaimed it)
 - (BOOL)ensureADBLaunched;
+
+// Fast (<1ms) loopback TCP liveness check for the in-process ADB daemon smartsocket
+- (BOOL)isLocalADBDaemonAlive;
+
+// Rebinds/relaunches the local ADB smartsocket if iOS/iPadOS reclaimed it in the background
+- (BOOL)recoverLocalADBDaemonIfNeeded;
 
 // Decode raw ADB C buffer into a valid NSString without returning nil on stray non-UTF8 bytes
 + (NSString *)lossyUTF8StringFromBytes:(const char *)bytes length:(size_t)length;
