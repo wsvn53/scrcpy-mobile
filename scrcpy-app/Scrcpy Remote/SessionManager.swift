@@ -404,6 +404,13 @@ enum SessionDeviceType: String, Codable, CaseIterable {
     /// Bonjour/mDNS service name associated with an auto-discovered wireless ADB session,
     /// used to smoothly track dynamic port changes without duplicating cards.
     var discoveryServiceName: String? = nil
+    /// Optional user-assigned folder / group name for organizing devices on the home screen.
+    var groupName: String? = nil
+
+    var normalizedGroupName: String? {
+        let trimmed = (groupName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     /// True if this session was added via mDNS auto-discovery, LAN 5555 scan, or QR pairing.
     var isAutoDiscovered: Bool {
@@ -561,6 +568,7 @@ enum SessionDeviceType: String, Codable, CaseIterable {
         self.hasCustomSessionName = try container.decodeIfPresent(Bool.self, forKey: .hasCustomSessionName)
         self.discoverySource = try container.decodeIfPresent(String.self, forKey: .discoverySource)
         self.discoveryServiceName = try container.decodeIfPresent(String.self, forKey: .discoveryServiceName)
+        self.groupName = try container.decodeIfPresent(String.self, forKey: .groupName)
         
         // Decode nested objects with error handling
         do {
@@ -595,6 +603,444 @@ enum SessionDeviceType: String, Codable, CaseIterable {
     }
 }
 
+enum SessionListSortOrder: String, CaseIterable, Identifiable {
+    case custom
+    case recentConnected
+    case nameAscending
+    case nameDescending
+    case adbFirst
+    case addressAscending
+
+    var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .custom:
+            return NSLocalizedString("Custom Order", comment: "Session list sort order")
+        case .recentConnected:
+            return NSLocalizedString("Recently Connected", comment: "Session list sort order")
+        case .nameAscending:
+            return NSLocalizedString("Name (A–Z)", comment: "Session list sort order")
+        case .nameDescending:
+            return NSLocalizedString("Name (Z–A)", comment: "Session list sort order")
+        case .adbFirst:
+            return NSLocalizedString("Protocol (ADB First)", comment: "Session list sort order")
+        case .addressAscending:
+            return NSLocalizedString("Host Address", comment: "Session list sort order")
+        }
+    }
+
+    var shortBadgeTitle: String {
+        switch self {
+        case .custom:
+            return NSLocalizedString("Custom", comment: "Short sort pill label")
+        case .recentConnected:
+            return NSLocalizedString("Recent", comment: "Short sort pill label")
+        case .nameAscending:
+            return "A–Z"
+        case .nameDescending:
+            return "Z–A"
+        case .adbFirst:
+            return "ADB"
+        case .addressAscending:
+            return NSLocalizedString("Host", comment: "Short sort pill label")
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .custom: return "line.3.horizontal"
+        case .recentConnected: return "clock.arrow.circlepath"
+        case .nameAscending: return "textformat.abc"
+        case .nameDescending: return "textformat.abc"
+        case .adbFirst: return "smartphone"
+        case .addressAscending: return "network"
+        }
+    }
+}
+
+enum SessionListGroupingMode: String, CaseIterable, Identifiable {
+    case none
+    case customGroup
+    case protocolType
+    case manufacturer
+
+    var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .none:
+            return NSLocalizedString("No Grouping", comment: "Session grouping mode")
+        case .customGroup:
+            return NSLocalizedString("Custom Groups", comment: "Session grouping mode")
+        case .protocolType:
+            return NSLocalizedString("By Protocol (ADB / VNC)", comment: "Session grouping mode")
+        case .manufacturer:
+            return NSLocalizedString("By Brand", comment: "Session grouping mode")
+        }
+    }
+
+    var shortBadgeTitle: String {
+        switch self {
+        case .none:
+            return NSLocalizedString("Group", comment: "Short group button label")
+        case .customGroup:
+            return NSLocalizedString("Groups", comment: "Short active custom group label")
+        case .protocolType:
+            return NSLocalizedString("Protocol", comment: "Short active protocol group label")
+        case .manufacturer:
+            return NSLocalizedString("Brand", comment: "Short active brand group label")
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .none: return "rectangle.grid.2x2"
+        case .customGroup: return "folder"
+        case .protocolType: return "cable.connector.horizontal"
+        case .manufacturer: return "building.2"
+        }
+    }
+}
+
+struct SessionGroupSection: Identifiable {
+    let id: String
+    let title: String
+    let symbolName: String
+    let isCustomGroup: Bool
+    let isUngroupedBucket: Bool
+    let sessions: [ScrcpySession]
+}
+
+final class SessionListPreferencesStore: ObservableObject {
+    static let shared = SessionListPreferencesStore()
+
+    private let sortModeKey = "sessions.list.sort_mode"
+    private let groupingModeKey = "sessions.list.grouping_mode"
+    private let customGroupOrderKey = "sessions.list.custom_group_order"
+    private let collapsedGroupIDsKey = "sessions.list.collapsed_group_ids"
+
+    @Published var sortOrder: SessionListSortOrder {
+        didSet { UserDefaults.standard.set(sortOrder.rawValue, forKey: sortModeKey) }
+    }
+
+    @Published var groupingMode: SessionListGroupingMode {
+        didSet { UserDefaults.standard.set(groupingMode.rawValue, forKey: groupingModeKey) }
+    }
+
+    @Published var customGroupOrder: [String] {
+        didSet { UserDefaults.standard.set(customGroupOrder, forKey: customGroupOrderKey) }
+    }
+
+    @Published var collapsedGroupIDs: Set<String> {
+        didSet { UserDefaults.standard.set(Array(collapsedGroupIDs), forKey: collapsedGroupIDsKey) }
+    }
+
+    private init() {
+        let savedSort = UserDefaults.standard.string(forKey: sortModeKey)
+        self.sortOrder = savedSort.flatMap(SessionListSortOrder.init(rawValue:)) ?? .custom
+
+        let savedGroup = UserDefaults.standard.string(forKey: groupingModeKey)
+        self.groupingMode = savedGroup.flatMap(SessionListGroupingMode.init(rawValue:)) ?? .none
+
+        self.customGroupOrder = UserDefaults.standard.stringArray(forKey: customGroupOrderKey) ?? []
+        self.collapsedGroupIDs = Set(UserDefaults.standard.stringArray(forKey: collapsedGroupIDsKey) ?? [])
+    }
+
+    func toggleCollapsed(groupID: String) {
+        if collapsedGroupIDs.contains(groupID) {
+            collapsedGroupIDs.remove(groupID)
+        } else {
+            collapsedGroupIDs.insert(groupID)
+        }
+    }
+
+    func registerCustomGroupIfNeeded(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !customGroupOrder.contains(trimmed) else { return }
+        customGroupOrder.append(trimmed)
+    }
+
+    func renameCustomGroup(from oldName: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let idx = customGroupOrder.firstIndex(of: oldName) {
+            if customGroupOrder.contains(trimmed) {
+                customGroupOrder.remove(at: idx)
+            } else {
+                customGroupOrder[idx] = trimmed
+            }
+        } else {
+            registerCustomGroupIfNeeded(trimmed)
+        }
+        let oldID = "custom:\(oldName)"
+        let newID = "custom:\(trimmed)"
+        if collapsedGroupIDs.remove(oldID) != nil {
+            collapsedGroupIDs.insert(newID)
+        }
+    }
+
+    func removeCustomGroup(_ name: String) {
+        customGroupOrder.removeAll { $0 == name }
+        collapsedGroupIDs.remove("custom:\(name)")
+    }
+
+    func moveCustomGroup(_ name: String, by delta: Int, activeGroupNames: [String]) {
+        // Sync order with all currently active custom groups first
+        var merged = customGroupOrder.filter { activeGroupNames.contains($0) }
+        for g in activeGroupNames where !merged.contains(g) {
+            merged.append(g)
+        }
+        guard let fromIdx = merged.firstIndex(of: name) else { return }
+        let targetIdx = max(0, min(merged.count - 1, fromIdx + delta))
+        guard targetIdx != fromIdx else { return }
+        let item = merged.remove(at: fromIdx)
+        merged.insert(item, at: targetIdx)
+        customGroupOrder = merged
+    }
+}
+
+enum SessionListOperations {
+    /// Returns a new array removing all sessions whose IDs are in `ids`.
+    static func removing(ids: Set<UUID>, from sessions: [ScrcpySessionModel]) -> [ScrcpySessionModel] {
+        guard !ids.isEmpty else { return sessions }
+        return sessions.filter { !ids.contains($0.id) }
+    }
+
+    /// Assigns (or clears when nil/empty) `groupName` on all sessions matching `ids`.
+    static func assigningGroup(_ groupName: String?, to ids: Set<UUID>, in sessions: [ScrcpySessionModel]) -> [ScrcpySessionModel] {
+        guard !ids.isEmpty else { return sessions }
+        let trimmed = (groupName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized: String? = trimmed.isEmpty ? nil : trimmed
+        for s in sessions where ids.contains(s.id) {
+            s.groupName = normalized
+        }
+        return sessions
+    }
+
+    /// Renames a custom group across all sessions.
+    static func renamingGroup(from oldName: String, to newName: String, in sessions: [ScrcpySessionModel]) -> [ScrcpySessionModel] {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return sessions }
+        for s in sessions where s.normalizedGroupName == oldName {
+            s.groupName = trimmed
+        }
+        return sessions
+    }
+
+    /// Clears a custom group name from all sessions belonging to it (devices remain intact).
+    static func clearingGroup(_ groupName: String, in sessions: [ScrcpySessionModel]) -> [ScrcpySessionModel] {
+        for s in sessions where s.normalizedGroupName == groupName {
+            s.groupName = nil
+        }
+        return sessions
+    }
+
+    /// Returns all unique non-empty custom group names ordered by `preferredOrder` then alphabetical.
+    static func availableCustomGroups(in sessions: [ScrcpySessionModel], preferredOrder: [String] = []) -> [String] {
+        let activeSet = Set(sessions.compactMap(\.normalizedGroupName))
+        var ordered: [String] = []
+        for g in preferredOrder where activeSet.contains(g) && !ordered.contains(g) {
+            ordered.append(g)
+        }
+        for g in activeSet.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) where !ordered.contains(g) {
+            ordered.append(g)
+        }
+        return ordered
+    }
+
+    /// Moves the session with `sourceId` to the position of `targetId`.
+    static func moving(sourceId: UUID, toTargetId targetId: UUID, in sessions: [ScrcpySessionModel]) -> [ScrcpySessionModel] {
+        guard sourceId != targetId,
+              let fromIdx = sessions.firstIndex(where: { $0.id == sourceId }),
+              let toIdx = sessions.firstIndex(where: { $0.id == targetId }) else {
+            return sessions
+        }
+        var updated = sessions
+        let item = updated.remove(at: fromIdx)
+        updated.insert(item, at: toIdx)
+        return updated
+    }
+
+    /// Moves the session with `id` by `delta` (-1 = earlier, +1 = later, Int.min = top).
+    static func moving(id: UUID, by delta: Int, in sessions: [ScrcpySessionModel]) -> [ScrcpySessionModel] {
+        guard let fromIdx = sessions.firstIndex(where: { $0.id == id }) else { return sessions }
+        let targetIdx: Int
+        if delta == Int.min {
+            targetIdx = 0
+        } else {
+            targetIdx = max(0, min(sessions.count - 1, fromIdx + delta))
+        }
+        guard targetIdx != fromIdx else { return sessions }
+        var updated = sessions
+        let item = updated.remove(at: fromIdx)
+        updated.insert(item, at: targetIdx)
+        return updated
+    }
+
+    /// Reorders `sessions` according to `orderedIds` (preserving any unlisted items at the end).
+    static func reordering(by orderedIds: [UUID], in sessions: [ScrcpySessionModel]) -> [ScrcpySessionModel] {
+        let lookup = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        var result: [ScrcpySessionModel] = []
+        var placed = Set<UUID>()
+        for id in orderedIds {
+            if let model = lookup[id], placed.insert(id).inserted {
+                result.append(model)
+            }
+        }
+        for model in sessions where !placed.contains(model.id) {
+            result.append(model)
+        }
+        return result
+    }
+
+    /// Sorts sessions using the chosen sort order (`.custom` preserves saved manual order).
+    static func sorted(_ sessions: [ScrcpySessionModel], by order: SessionListSortOrder) -> [ScrcpySessionModel] {
+        guard order != .custom else { return sessions }
+        return sessions.sorted { lhs, rhs in
+            switch order {
+            case .custom:
+                return false
+            case .nameAscending:
+                let cmp = lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle)
+                return cmp == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : cmp == .orderedAscending
+            case .nameDescending:
+                let cmp = lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle)
+                return cmp == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : cmp == .orderedDescending
+            case .recentConnected:
+                let lDate = lhs.lastConnectedAt ?? .distantPast
+                let rDate = rhs.lastConnectedAt ?? .distantPast
+                if lDate != rDate { return lDate > rDate }
+                return lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle) == .orderedAscending
+            case .adbFirst:
+                if lhs.deviceType != rhs.deviceType {
+                    return lhs.deviceType == .adb
+                }
+                return lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle) == .orderedAscending
+            case .addressAscending:
+                let lAddr = "\(lhs.hostReal):\(lhs.port)"
+                let rAddr = "\(rhs.hostReal):\(rhs.port)"
+                let cmp = lAddr.localizedStandardCompare(rAddr)
+                return cmp == .orderedSame ? lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle) == .orderedAscending : cmp == .orderedAscending
+            }
+        }
+    }
+
+    /// Groups already-sorted sessions into ordered sections according to `groupingMode`.
+    static func groupedSections(
+        sessions: [ScrcpySession],
+        groupingMode: SessionListGroupingMode,
+        customGroupOrder: [String] = []
+    ) -> [SessionGroupSection] {
+        switch groupingMode {
+        case .none:
+            return [
+                SessionGroupSection(
+                    id: "all",
+                    title: "",
+                    symbolName: "rectangle.grid.2x2",
+                    isCustomGroup: false,
+                    isUngroupedBucket: false,
+                    sessions: sessions
+                )
+            ]
+
+        case .customGroup:
+            var buckets: [String: [ScrcpySession]] = [:]
+            var ungrouped: [ScrcpySession] = []
+            for s in sessions {
+                if let g = s.sessionModel.normalizedGroupName {
+                    buckets[g, default: []].append(s)
+                } else {
+                    ungrouped.append(s)
+                }
+            }
+            let orderedNames = availableCustomGroups(
+                in: sessions.map(\.sessionModel),
+                preferredOrder: customGroupOrder
+            )
+            var result: [SessionGroupSection] = orderedNames.compactMap { name in
+                guard let items = buckets[name], !items.isEmpty else { return nil }
+                return SessionGroupSection(
+                    id: "custom:\(name)",
+                    title: name,
+                    symbolName: "folder.fill",
+                    isCustomGroup: true,
+                    isUngroupedBucket: false,
+                    sessions: items
+                )
+            }
+            if !ungrouped.isEmpty {
+                result.append(
+                    SessionGroupSection(
+                        id: "custom:__ungrouped__",
+                        title: NSLocalizedString("Ungrouped", comment: "Ungrouped devices section title"),
+                        symbolName: "tray",
+                        isCustomGroup: false,
+                        isUngroupedBucket: true,
+                        sessions: ungrouped
+                    )
+                )
+            }
+            return result
+
+        case .protocolType:
+            let adb = sessions.filter { $0.sessionModel.deviceType == .adb }
+            let vnc = sessions.filter { $0.sessionModel.deviceType == .vnc }
+            var result: [SessionGroupSection] = []
+            if !adb.isEmpty {
+                result.append(SessionGroupSection(
+                    id: "proto:adb",
+                    title: NSLocalizedString("ADB Devices", comment: "ADB group section header"),
+                    symbolName: "smartphone",
+                    isCustomGroup: false,
+                    isUngroupedBucket: false,
+                    sessions: adb
+                ))
+            }
+            if !vnc.isEmpty {
+                result.append(SessionGroupSection(
+                    id: "proto:vnc",
+                    title: NSLocalizedString("VNC Devices", comment: "VNC group section header"),
+                    symbolName: "desktopcomputer",
+                    isCustomGroup: false,
+                    isUngroupedBucket: false,
+                    sessions: vnc
+                ))
+            }
+            return result
+
+        case .manufacturer:
+            var buckets: [String: [ScrcpySession]] = [:]
+            var orderKeys: [String] = []
+            let unknownLabel = NSLocalizedString("Other Devices", comment: "Unknown brand group section header")
+            for s in sessions {
+                let key = s.deviceIdentity?.localizedManufacturerName ?? unknownLabel
+                if buckets[key] == nil {
+                    orderKeys.append(key)
+                }
+                buckets[key, default: []].append(s)
+            }
+            let sortedKeys = orderKeys.sorted { lhs, rhs in
+                if lhs == unknownLabel { return false }
+                if rhs == unknownLabel { return true }
+                return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+            }
+            return sortedKeys.compactMap { key in
+                guard let items = buckets[key], !items.isEmpty else { return nil }
+                return SessionGroupSection(
+                    id: "brand:\(key)",
+                    title: key,
+                    symbolName: "building.2.fill",
+                    isCustomGroup: false,
+                    isUngroupedBucket: key == unknownLabel,
+                    sessions: items
+                )
+            }
+        }
+    }
+}
+
 class SessionManager {
     static let shared = SessionManager()
     private let keychain = KeychainSwift()
@@ -623,6 +1069,60 @@ class SessionManager {
         sessions.append(session)
         let data = try! JSONEncoder().encode(sessions)
         keychain.set(data, forKey: sessionKey)
+    }
+
+    func saveSessions(_ sessions: [ScrcpySessionModel]) {
+        if let data = try? JSONEncoder().encode(sessions) {
+            keychain.set(data, forKey: sessionKey)
+        }
+    }
+
+    func deleteSessions(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let updated = SessionListOperations.removing(ids: ids, from: loadSessions())
+        saveSessions(updated)
+    }
+
+    func reorderSessions(orderedIds: [UUID]) {
+        let updated = SessionListOperations.reordering(by: orderedIds, in: loadSessions())
+        saveSessions(updated)
+    }
+
+    func sortSessions(by order: SessionListSortOrder) {
+        let updated = SessionListOperations.sorted(loadSessions(), by: order)
+        saveSessions(updated)
+    }
+
+    func assignGroup(_ groupName: String?, to ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let updated = SessionListOperations.assigningGroup(groupName, to: ids, in: loadSessions())
+        saveSessions(updated)
+        if let g = groupName?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            SessionListPreferencesStore.shared.registerCustomGroupIfNeeded(g)
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+        }
+    }
+
+    func renameGroup(from oldName: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, oldName != trimmed else { return }
+        let updated = SessionListOperations.renamingGroup(from: oldName, to: trimmed, in: loadSessions())
+        saveSessions(updated)
+        SessionListPreferencesStore.shared.renameCustomGroup(from: oldName, to: trimmed)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+        }
+    }
+
+    func clearGroup(_ groupName: String) {
+        let updated = SessionListOperations.clearingGroup(groupName, in: loadSessions())
+        saveSessions(updated)
+        SessionListPreferencesStore.shared.removeCustomGroup(groupName)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+        }
     }
     
     func loadSessions() -> [ScrcpySessionModel] {

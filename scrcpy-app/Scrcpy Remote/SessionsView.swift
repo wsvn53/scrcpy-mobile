@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Session Display Wrapper
 
@@ -108,6 +109,11 @@ private enum SessionFilterOption: String, CaseIterable, Identifiable {
 struct SessionsView: View {
     @Binding var savedSessions: [ScrcpySession]
     var onDeleteSession: ((UUID) -> Void)?
+    var onDeleteSessions: ((Set<UUID>) -> Void)? = nil
+    var onReorderSessions: (([UUID]) -> Void)? = nil
+    var onAssignGroup: ((String?, Set<UUID>) -> Void)? = nil
+    var onRenameGroup: ((String, String) -> Void)? = nil
+    var onClearGroup: ((String) -> Void)? = nil
     var onConnectSession: ((ScrcpySession) -> Void)?
     var onConnectVirtualDesktop: ((ScrcpySession) -> Void)? = nil
     var onOpenAppLauncher: ((ScrcpySession) -> Void)? = nil
@@ -118,6 +124,7 @@ struct SessionsView: View {
     var onOpenNearbyDevices: (() -> Void)? = nil
 
     @ObservedObject private var discoveryService = ADBDiscoveryService.shared
+    @ObservedObject private var listPrefs = SessionListPreferencesStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var searchText: String = ""
@@ -131,6 +138,15 @@ struct SessionsView: View {
     @State private var isRefreshing: Bool = false
     @State private var showingDeleteAlert = false
     @State private var sessionToDelete: ScrcpySession? = nil
+    @State private var isManagingList: Bool = false
+    @State private var selectedSessionIds: Set<UUID> = []
+    @State private var showingBatchDeleteAlert: Bool = false
+    @State private var draggingSessionId: UUID? = nil
+    @State private var showingNewGroupAlert: Bool = false
+    @State private var newGroupTargetIds: Set<UUID> = []
+    @State private var newGroupNameDraft: String = ""
+    @State private var renamingGroupOldName: String? = nil
+    @State private var renameGroupDraft: String = ""
     @State private var showingCopyConfirmation = false
     @State private var copyConfirmationTitle = ""
     @State private var copyConfirmationMessage = ""
@@ -140,15 +156,23 @@ struct SessionsView: View {
     @State private var lastSessionsHash: Int = 0
     @State private var autoTestEnabled: Bool = true
 
+    private var availableCustomGroups: [String] {
+        SessionListOperations.availableCustomGroups(
+            in: savedSessions.map(\.sessionModel),
+            preferredOrder: listPrefs.customGroupOrder
+        )
+    }
+
     private var filteredSessions: [ScrcpySession] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return savedSessions.filter { session in
+        let filtered = savedSessions.filter { session in
             guard selectedFilter.matches(session) else { return false }
             guard !query.isEmpty else { return true }
 
             let haystackParts: [String?] = [
                 session.title,
                 session.sessionModel.sessionName,
+                session.sessionModel.normalizedGroupName,
                 session.sessionModel.hostReal,
                 session.sessionModel.port,
                 session.protocolDisplayName,
@@ -160,6 +184,17 @@ struct SessionsView: View {
             ]
             return haystackParts.compactMap { $0?.lowercased() }.contains { $0.contains(query) }
         }
+        guard listPrefs.sortOrder != .custom else { return filtered }
+        let sortedModels = SessionListOperations.sorted(filtered.map(\.sessionModel), by: listPrefs.sortOrder)
+        return sortedModels.map { ScrcpySession(sessionModel: $0) }
+    }
+
+    private var groupedSections: [SessionGroupSection] {
+        SessionListOperations.groupedSections(
+            sessions: filteredSessions,
+            groupingMode: listPrefs.groupingMode,
+            customGroupOrder: listPrefs.customGroupOrder
+        )
     }
 
     private var availableFilters: [SessionFilterOption] {
@@ -204,11 +239,47 @@ struct SessionsView: View {
         .onAppear {
             triggerAutoLatencyTestIfNeeded()
         }
-        .onChange(of: savedSessions.map(\.id)) { _ in
+        .onChange(of: savedSessions.map(\.id)) { newIds in
             if !availableFilters.contains(selectedFilter) {
                 selectedFilter = .all
             }
+            let validSet = Set(newIds)
+            selectedSessionIds = selectedSessionIds.intersection(validSet)
+            if savedSessions.isEmpty {
+                isManagingList = false
+            }
             triggerAutoLatencyTestIfNeeded()
+        }
+        .alert("Delete Selected Sessions", isPresented: $showingBatchDeleteAlert) {
+            Button(
+                String(
+                    format: NSLocalizedString("Delete (%d)", comment: "Confirm batch delete button"),
+                    selectedSessionIds.count
+                ),
+                role: .destructive
+            ) {
+                let idsToDelete = selectedSessionIds
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    savedSessions.removeAll { idsToDelete.contains($0.id) }
+                    selectedSessionIds.removeAll()
+                    if savedSessions.isEmpty {
+                        isManagingList = false
+                    }
+                }
+                if let onDeleteSessions {
+                    onDeleteSessions(idsToDelete)
+                } else {
+                    for id in idsToDelete {
+                        onDeleteSession?(id)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text(String(
+                format: NSLocalizedString("Are you sure you want to delete %d selected session(s)?\n\nThis action cannot be undone.", comment: "Batch delete sessions confirmation"),
+                selectedSessionIds.count
+            ))
         }
         .alert("Delete Session", isPresented: $showingDeleteAlert) {
             Button("Delete", role: .destructive) {
@@ -226,6 +297,46 @@ struct SessionsView: View {
                 format: NSLocalizedString("Are you sure you want to delete '%@'?\n\nThis action cannot be undone.", comment: "Delete session confirmation"),
                 sessionToDelete?.title ?? ""
             ))
+        }
+        .alert("New Group", isPresented: $showingNewGroupAlert) {
+            TextField("Group name (e.g. Daily Phones)", text: $newGroupNameDraft)
+            Button("Save") {
+                let trimmed = newGroupNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    assignGroupToSessions(trimmed, ids: newGroupTargetIds)
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        listPrefs.groupingMode = .customGroup
+                    }
+                }
+                newGroupNameDraft = ""
+                newGroupTargetIds = []
+            }
+            Button("Cancel", role: .cancel) {
+                newGroupNameDraft = ""
+                newGroupTargetIds = []
+            }
+        } message: {
+            Text("Enter a group name to organize the selected device(s).")
+        }
+        .alert("Rename Group", isPresented: Binding(
+            get: { renamingGroupOldName != nil },
+            set: { if !$0 { renamingGroupOldName = nil } }
+        )) {
+            TextField("Group name", text: $renameGroupDraft)
+            Button("Save") {
+                let trimmed = renameGroupDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let oldName = renamingGroupOldName, !trimmed.isEmpty, oldName != trimmed {
+                    renameCustomGroup(from: oldName, to: trimmed)
+                }
+                renamingGroupOldName = nil
+                renameGroupDraft = ""
+            }
+            Button("Cancel", role: .cancel) {
+                renamingGroupOldName = nil
+                renameGroupDraft = ""
+            }
+        } message: {
+            Text("Rename this device group.")
         }
         .alert(copyConfirmationTitle, isPresented: $showingCopyConfirmation) {
             Button("OK") { }
@@ -251,68 +362,142 @@ struct SessionsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: isRegular ? 16 : 14) {
-                    if shouldShowDiscoveryBanner {
+                    if shouldShowDiscoveryBanner && !isManagingList {
                         discoveryStatusBanner
                     }
 
-                    if availableFilters.count > 2 {
-                        filterStrip
+                    if isManagingList {
+                        batchManagementBar
+                    } else {
+                        listControlsToolbarRow
                     }
 
                     if filteredSessions.isEmpty {
                         filteredEmptyView
                     } else {
-                        LazyVGrid(columns: columns, spacing: isRegular ? 16 : ScrcpyDesign.gridSpacing) {
-                            ForEach(filteredSessions) { session in
-                                SessionHomeCardView(
-                                    session: session,
-                                    latencyMs: latencyResults[session.id],
-                                    hasLatencyError: latencyErrors[session.id] != nil,
-                                    isTestingLatency: testingLatencySessionId == session.id,
-                                    isProbingIdentity: probingIdentitySessionIds.contains(session.id),
-                                    identityFeedback: identityFeedbacks[session.id],
-                                    onConnect: {
-                                        onConnectSession?(session)
-                                    },
-                                    onConnectVirtualDesktop: {
-                                        onConnectVirtualDesktop?(session)
-                                    },
-                                    onOpenAppLauncher: {
-                                        onOpenAppLauncher?(session)
-                                    },
-                                    onTapLatency: {
-                                        guard testingLatencySessionId == nil else { return }
-                                        ScrcpyHaptics.lightImpact()
-                                        testLatency(for: session)
-                                    },
-                                    onEdit: {
-                                        ScrcpyHaptics.lightImpact()
-                                        onEditSession?(session)
-                                    },
-                                    onRefreshIdentity: {
-                                        ScrcpyHaptics.lightImpact()
-                                        refreshDeviceIdentity(for: session)
-                                    },
-                                    onDismissFeedback: {
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            identityFeedbacks.removeValue(forKey: session.id)
-                                        }
-                                    },
-                                    onCopyAddress: {
-                                        copyAddress(for: session)
-                                    },
-                                    onDuplicate: {
-                                        ScrcpyHaptics.lightImpact()
-                                        onDuplicateSession?(createDuplicateSession(from: session))
-                                    },
-                                    onCopyURLScheme: {
-                                        copyURLScheme(for: session)
-                                    },
-                                    onDelete: {
-                                        sessionToDelete = session
-                                        showingDeleteAlert = true
+                        let sections = groupedSections
+                        let customGroupNames = sections.filter(\.isCustomGroup).map(\.title)
+                        VStack(alignment: .leading, spacing: isRegular ? 20 : 16) {
+                            ForEach(sections) { section in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    if listPrefs.groupingMode != .none {
+                                        groupSectionHeader(section: section, activeCustomGroupNames: customGroupNames)
                                     }
-                                )
+
+                                    if listPrefs.groupingMode == .none || !listPrefs.collapsedGroupIDs.contains(section.id) {
+                                        let sectionIds = section.sessions.map(\.id)
+                                        LazyVGrid(columns: columns, spacing: isRegular ? 16 : ScrcpyDesign.gridSpacing) {
+                                            ForEach(Array(section.sessions.enumerated()), id: \.element.id) { index, session in
+                                                SessionHomeCardView(
+                                                    session: session,
+                                                    latencyMs: latencyResults[session.id],
+                                                    hasLatencyError: latencyErrors[session.id] != nil,
+                                                    isTestingLatency: testingLatencySessionId == session.id,
+                                                    isProbingIdentity: probingIdentitySessionIds.contains(session.id),
+                                                    identityFeedback: identityFeedbacks[session.id],
+                                                    isManagingList: isManagingList,
+                                                    isSelected: selectedSessionIds.contains(session.id),
+                                                    canMoveEarlier: index > 0,
+                                                    canMoveLater: index < sectionIds.count - 1,
+                                                    availableCustomGroups: availableCustomGroups,
+                                                    onToggleSelect: {
+                                                        ScrcpyHaptics.selectionChanged()
+                                                        if selectedSessionIds.contains(session.id) {
+                                                            selectedSessionIds.remove(session.id)
+                                                        } else {
+                                                            selectedSessionIds.insert(session.id)
+                                                        }
+                                                    },
+                                                    onMoveTop: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        moveSessionWithinSection(id: session.id, sectionIds: sectionIds, by: Int.min)
+                                                    },
+                                                    onMoveEarlier: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        moveSessionWithinSection(id: session.id, sectionIds: sectionIds, by: -1)
+                                                    },
+                                                    onMoveLater: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        moveSessionWithinSection(id: session.id, sectionIds: sectionIds, by: 1)
+                                                    },
+                                                    onAssignGroup: { group in
+                                                        ScrcpyHaptics.selectionChanged()
+                                                        assignGroupToSessions(group, ids: [session.id])
+                                                    },
+                                                    onCreateNewGroupForSession: {
+                                                        newGroupTargetIds = [session.id]
+                                                        newGroupNameDraft = ""
+                                                        showingNewGroupAlert = true
+                                                    },
+                                                    onEnterManageMode: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                                            isManagingList = true
+                                                            selectedSessionIds = [session.id]
+                                                        }
+                                                    },
+                                                    onConnect: {
+                                                        onConnectSession?(session)
+                                                    },
+                                                    onConnectVirtualDesktop: {
+                                                        onConnectVirtualDesktop?(session)
+                                                    },
+                                                    onOpenAppLauncher: {
+                                                        onOpenAppLauncher?(session)
+                                                    },
+                                                    onTapLatency: {
+                                                        guard testingLatencySessionId == nil else { return }
+                                                        ScrcpyHaptics.lightImpact()
+                                                        testLatency(for: session)
+                                                    },
+                                                    onEdit: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        onEditSession?(session)
+                                                    },
+                                                    onRefreshIdentity: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        refreshDeviceIdentity(for: session)
+                                                    },
+                                                    onDismissFeedback: {
+                                                        withAnimation(.easeOut(duration: 0.2)) {
+                                                            identityFeedbacks.removeValue(forKey: session.id)
+                                                        }
+                                                    },
+                                                    onCopyAddress: {
+                                                        copyAddress(for: session)
+                                                    },
+                                                    onDuplicate: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        onDuplicateSession?(createDuplicateSession(from: session))
+                                                    },
+                                                    onCopyURLScheme: {
+                                                        copyURLScheme(for: session)
+                                                    },
+                                                    onDelete: {
+                                                        sessionToDelete = session
+                                                        showingDeleteAlert = true
+                                                    }
+                                                )
+                                                .onDrag {
+                                                    guard isManagingList else { return NSItemProvider() }
+                                                    draggingSessionId = session.id
+                                                    return NSItemProvider(object: session.id.uuidString as NSString)
+                                                }
+                                                .onDrop(
+                                                    of: [UTType.plainText],
+                                                    delegate: SessionReorderDropDelegate(
+                                                        targetSessionId: session.id,
+                                                        isEnabled: isManagingList,
+                                                        draggingSessionId: $draggingSessionId,
+                                                        onMove: { sourceId, targetId in
+                                                            moveSession(sourceId: sourceId, toTargetId: targetId)
+                                                        }
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -326,6 +511,420 @@ struct SessionsView: View {
             .refreshable {
                 await performManualRefresh()
             }
+        }
+    }
+
+    // MARK: - List Controls (Filters + Grouping + Sort + Multi-Select Management)
+
+    private var listControlsToolbarRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if availableFilters.count > 2 {
+                filterStrip
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // Grouping mode picker
+                    Menu {
+                        ForEach(SessionListGroupingMode.allCases) { mode in
+                            Button {
+                                ScrcpyHaptics.selectionChanged()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    listPrefs.groupingMode = mode
+                                }
+                            } label: {
+                                HStack {
+                                    Label(mode.localizedTitle, systemImage: mode.symbolName)
+                                    if listPrefs.groupingMode == mode {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: listPrefs.groupingMode == .none ? "folder" : "folder.fill")
+                                .font(.caption.weight(.semibold))
+                            Text(listPrefs.groupingMode.shortBadgeTitle)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(listPrefs.groupingMode == .none ? .primary : .white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(
+                            tint: listPrefs.groupingMode == .none ? nil : .accentColor,
+                            interactive: true
+                        )
+                    }
+
+                    // Dynamic Sort mode picker (Custom / Recently Connected / Name / Protocol / Host)
+                    Menu {
+                        ForEach(SessionListSortOrder.allCases) { order in
+                            Button {
+                                ScrcpyHaptics.selectionChanged()
+                                selectSortMode(order)
+                            } label: {
+                                HStack {
+                                    Label(order.localizedTitle, systemImage: order.symbolName)
+                                    if listPrefs.sortOrder == order {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            enterCustomReorderMode()
+                        } label: {
+                            Label("Custom Order (Drag / Move)", systemImage: "arrow.up.and.down.text.horizontal")
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.caption.weight(.semibold))
+                            Text(listPrefs.sortOrder.shortBadgeTitle)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(listPrefs.sortOrder == .recentConnected ? .white : .primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(
+                            tint: listPrefs.sortOrder == .recentConnected ? .teal : nil,
+                            interactive: true
+                        )
+                    }
+
+                    // Multi-select & Reorder mode entry
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            selectedSessionIds.removeAll()
+                            isManagingList = true
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.caption.weight(.semibold))
+                            Text("Select")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private var batchManagementBar: some View {
+        let visibleIds = Set(filteredSessions.map(\.id))
+        let allVisibleSelected = !visibleIds.isEmpty && visibleIds.isSubset(of: selectedSessionIds)
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    ScrcpyHaptics.selectionChanged()
+                    if allVisibleSelected {
+                        selectedSessionIds.subtract(visibleIds)
+                    } else {
+                        selectedSessionIds.formUnion(visibleIds)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: allVisibleSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(allVisibleSelected ? .accentColor : .secondary)
+                        Text(allVisibleSelected ? "Deselect All" : "Select All")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .adaptiveGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                // Batch assign group menu
+                Menu {
+                    if !availableCustomGroups.isEmpty {
+                        ForEach(availableCustomGroups, id: \.self) { group in
+                            Button {
+                                ScrcpyHaptics.selectionChanged()
+                                assignGroupToSessions(group, ids: selectedSessionIds)
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    listPrefs.groupingMode = .customGroup
+                                }
+                            } label: {
+                                Label(group, systemImage: "folder.fill")
+                            }
+                        }
+                        Divider()
+                    }
+                    Button {
+                        newGroupTargetIds = selectedSessionIds
+                        newGroupNameDraft = ""
+                        showingNewGroupAlert = true
+                    } label: {
+                        Label("New Group...", systemImage: "folder.badge.plus")
+                    }
+                    Button(role: .destructive) {
+                        ScrcpyHaptics.selectionChanged()
+                        assignGroupToSessions(nil, ids: selectedSessionIds)
+                    } label: {
+                        Label("Remove from Group", systemImage: "folder.badge.minus")
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.caption.weight(.semibold))
+                        Text("Group")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundColor(selectedSessionIds.isEmpty ? .secondary : .accentColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .adaptiveGlassCapsule(interactive: true)
+                }
+                .disabled(selectedSessionIds.isEmpty)
+
+                Button {
+                    ScrcpyHaptics.mediumImpact()
+                    showingBatchDeleteAlert = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "trash.fill")
+                            .font(.caption.weight(.semibold))
+                        Text(
+                            selectedSessionIds.isEmpty
+                                ? NSLocalizedString("Delete", comment: "Delete button")
+                                : String(format: NSLocalizedString("Delete (%d)", comment: "Delete selected count button"), selectedSessionIds.count)
+                        )
+                        .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundColor(selectedSessionIds.isEmpty ? .secondary : .white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule()
+                            .fill(selectedSessionIds.isEmpty ? Color(UIColor.tertiarySystemFill) : Color.red)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedSessionIds.isEmpty)
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        isManagingList = false
+                        selectedSessionIds.removeAll()
+                        draggingSessionId = nil
+                    }
+                } label: {
+                    Text("Done")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func groupSectionHeader(section: SessionGroupSection, activeCustomGroupNames: [String]) -> some View {
+        let isCollapsed = listPrefs.collapsedGroupIDs.contains(section.id)
+        let customIdx = activeCustomGroupNames.firstIndex(of: section.title)
+
+        HStack(spacing: 8) {
+            Button {
+                ScrcpyHaptics.selectionChanged()
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                    listPrefs.toggleCollapsed(groupID: section.id)
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 12)
+
+                    Image(systemName: section.symbolName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(section.isUngroupedBucket ? .secondary : .accentColor)
+
+                    Text(section.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+
+                    Text("\(section.sessions.count)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color(UIColor.tertiarySystemFill)))
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            if section.isCustomGroup {
+                if isManagingList, let idx = customIdx {
+                    HStack(spacing: 4) {
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                listPrefs.moveCustomGroup(section.title, by: -1, activeGroupNames: activeCustomGroupNames)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(idx > 0 ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 26, height: 26)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(idx <= 0)
+
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                listPrefs.moveCustomGroup(section.title, by: 1, activeGroupNames: activeCustomGroupNames)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(idx < activeCustomGroupNames.count - 1 ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 26, height: 26)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(idx >= activeCustomGroupNames.count - 1)
+                    }
+                }
+
+                Menu {
+                    Button {
+                        renamingGroupOldName = section.title
+                        renameGroupDraft = section.title
+                    } label: {
+                        Label("Rename Group", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        ScrcpyHaptics.lightImpact()
+                        clearCustomGroup(section.title)
+                    } label: {
+                        Label("Ungroup Devices", systemImage: "folder.badge.minus")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 28, height: 26)
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    private func selectSortMode(_ order: SessionListSortOrder) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            listPrefs.sortOrder = order
+        }
+    }
+
+    private func enterCustomReorderMode() {
+        // Materialize current display order into savedSessions before switching to .custom
+        // so dragging/moving starts smoothly from what the user currently sees.
+        if listPrefs.sortOrder != .custom {
+            let materialized = SessionListOperations.sorted(savedSessions.map(\.sessionModel), by: listPrefs.sortOrder)
+            savedSessions = materialized.map { ScrcpySession(sessionModel: $0) }
+            onReorderSessions?(materialized.map(\.id))
+            listPrefs.sortOrder = .custom
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            isManagingList = true
+        }
+    }
+
+    private func ensureCustomOrderMaterialized() {
+        guard listPrefs.sortOrder != .custom else { return }
+        let materialized = SessionListOperations.sorted(savedSessions.map(\.sessionModel), by: listPrefs.sortOrder)
+        savedSessions = materialized.map { ScrcpySession(sessionModel: $0) }
+        listPrefs.sortOrder = .custom
+    }
+
+    private func moveSessionWithinSection(id: UUID, sectionIds: [UUID], by delta: Int) {
+        ensureCustomOrderMaterialized()
+        guard let localIdx = sectionIds.firstIndex(of: id) else { return }
+        let targetLocalIdx: Int = (delta == Int.min)
+            ? 0
+            : max(0, min(sectionIds.count - 1, localIdx + delta))
+        guard targetLocalIdx != localIdx else { return }
+        let targetId = sectionIds[targetLocalIdx]
+        moveSession(sourceId: id, toTargetId: targetId)
+    }
+
+    private func moveSession(sourceId: UUID, toTargetId targetId: UUID) {
+        ensureCustomOrderMaterialized()
+        let models = savedSessions.map(\.sessionModel)
+        let reordered = SessionListOperations.moving(sourceId: sourceId, toTargetId: targetId, in: models)
+        let orderedIds = reordered.map(\.id)
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            savedSessions = reordered.map { ScrcpySession(sessionModel: $0) }
+        }
+        onReorderSessions?(orderedIds)
+    }
+
+    private func assignGroupToSessions(_ groupName: String?, ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let models = savedSessions.map(\.sessionModel)
+        let updated = SessionListOperations.assigningGroup(groupName, to: ids, in: models)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            savedSessions = updated.map { ScrcpySession(sessionModel: $0) }
+        }
+        if let onAssignGroup {
+            onAssignGroup(groupName, ids)
+        } else {
+            SessionManager.shared.assignGroup(groupName, to: ids)
+        }
+    }
+
+    private func renameCustomGroup(from oldName: String, to newName: String) {
+        let models = savedSessions.map(\.sessionModel)
+        let updated = SessionListOperations.renamingGroup(from: oldName, to: newName, in: models)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            savedSessions = updated.map { ScrcpySession(sessionModel: $0) }
+        }
+        if let onRenameGroup {
+            onRenameGroup(oldName, newName)
+        } else {
+            SessionManager.shared.renameGroup(from: oldName, to: newName)
+        }
+    }
+
+    private func clearCustomGroup(_ groupName: String) {
+        let models = savedSessions.map(\.sessionModel)
+        let updated = SessionListOperations.clearingGroup(groupName, in: models)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            savedSessions = updated.map { ScrcpySession(sessionModel: $0) }
+        }
+        if let onClearGroup {
+            onClearGroup(groupName)
+        } else {
+            SessionManager.shared.clearGroup(groupName)
         }
     }
 
@@ -868,6 +1467,31 @@ private struct IdentityFeedbackBanner: Equatable {
     let message: String
 }
 
+// MARK: - Drag-to-Reorder Drop Delegate
+
+private struct SessionReorderDropDelegate: DropDelegate {
+    let targetSessionId: UUID
+    let isEnabled: Bool
+    @Binding var draggingSessionId: UUID?
+    let onMove: (UUID, UUID) -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard isEnabled,
+              let sourceId = draggingSessionId,
+              sourceId != targetSessionId else { return }
+        onMove(sourceId, targetSessionId)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: isEnabled ? .move : .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingSessionId = nil
+        return isEnabled
+    }
+}
+
 // MARK: - Modern Home Session Card
 
 private struct SessionHomeCardView: View {
@@ -877,7 +1501,19 @@ private struct SessionHomeCardView: View {
     let isTestingLatency: Bool
     let isProbingIdentity: Bool
     let identityFeedback: IdentityFeedbackBanner?
+    let isManagingList: Bool
+    let isSelected: Bool
+    let canMoveEarlier: Bool
+    let canMoveLater: Bool
+    let availableCustomGroups: [String]
 
+    let onToggleSelect: () -> Void
+    let onMoveTop: () -> Void
+    let onMoveEarlier: () -> Void
+    let onMoveLater: () -> Void
+    let onAssignGroup: (String?) -> Void
+    let onCreateNewGroupForSession: () -> Void
+    let onEnterManageMode: () -> Void
     let onConnect: () -> Void
     let onConnectVirtualDesktop: () -> Void
     let onOpenAppLauncher: () -> Void
@@ -907,8 +1543,15 @@ private struct SessionHomeCardView: View {
         VStack(alignment: .leading, spacing: 14) {
             // Tappable upper/body info area opens the session directly without swallowing bottom control buttons
             VStack(alignment: .leading, spacing: 14) {
-                // Top Row: Brand Badge + Device Title & Identity Subtitle + Latency Pill
+                // Top Row: Optional Multi-Select Checkbox + Brand Badge + Device Title & Identity Subtitle + Latency Pill
                 HStack(alignment: .top, spacing: 12) {
+                    if isManagingList {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundColor(isSelected ? .accentColor : .secondary.opacity(0.65))
+                            .padding(.top, 12)
+                    }
+
                     deviceBrandBadge
 
                     VStack(alignment: .leading, spacing: 3) {
@@ -992,7 +1635,11 @@ private struct SessionHomeCardView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                onConnect()
+                if isManagingList {
+                    onToggleSelect()
+                } else {
+                    onConnect()
+                }
             }
 
             if let feedback = identityFeedback {
@@ -1023,7 +1670,55 @@ private struct SessionHomeCardView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            // Bottom Action Bar: Secondary Actions + Direct Identify Button + Primary One-Tap Connect Button
+            // Bottom Action Bar: Reorder Bar when Managing List, or Standard Connect Bar
+            if isManagingList {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.caption.weight(.semibold))
+                        Text("Drag to reorder")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Button(action: onMoveTop) {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(canMoveEarlier ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 32, height: 32)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canMoveEarlier)
+                        .accessibilityLabel(Text("Move to Top"))
+
+                        Button(action: onMoveEarlier) {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(canMoveEarlier ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 32, height: 32)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canMoveEarlier)
+                        .accessibilityLabel(Text("Move Up"))
+
+                        Button(action: onMoveLater) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(canMoveLater ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 32, height: 32)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canMoveLater)
+                        .accessibilityLabel(Text("Move Down"))
+                    }
+                }
+            } else {
             HStack(spacing: 10) {
                 AdaptiveGlassContainer(spacing: 8) {
                     HStack(spacing: 8) {
@@ -1082,6 +1777,44 @@ private struct SessionHomeCardView: View {
                                 }
                                 Divider()
                             }
+                            if canMoveEarlier {
+                                Button(action: onMoveTop) {
+                                    Label("Move to Top", systemImage: "arrow.up.to.line")
+                                }
+                            }
+                            Menu {
+                                ForEach(availableCustomGroups, id: \.self) { group in
+                                    Button {
+                                        onAssignGroup(group)
+                                    } label: {
+                                        HStack {
+                                            Label(group, systemImage: "folder.fill")
+                                            if session.sessionModel.normalizedGroupName == group {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                                if !availableCustomGroups.isEmpty {
+                                    Divider()
+                                }
+                                Button(action: onCreateNewGroupForSession) {
+                                    Label("New Group...", systemImage: "folder.badge.plus")
+                                }
+                                if session.sessionModel.normalizedGroupName != nil {
+                                    Button(role: .destructive) {
+                                        onAssignGroup(nil)
+                                    } label: {
+                                        Label("Remove from Group", systemImage: "folder.badge.minus")
+                                    }
+                                }
+                            } label: {
+                                Label("Move to Group", systemImage: "folder")
+                            }
+                            Button(action: onEnterManageMode) {
+                                Label("Select / Reorder", systemImage: "checkmark.circle")
+                            }
+                            Divider()
                             Button(action: onRefreshIdentity) {
                                 Label("Identify Device", systemImage: "sparkles")
                             }
@@ -1128,11 +1861,16 @@ private struct SessionHomeCardView: View {
                 .adaptiveProminentCapsuleButton(tint: brand.accentColor)
                 .controlSize(.regular)
             }
+            }
         }
         .padding(16)
         .elevatedCardSurface(
             cornerRadius: ScrcpyDesign.cardCornerRadius,
-            accentColor: brand.accentColor
+            accentColor: isSelected ? .accentColor : brand.accentColor
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ScrcpyDesign.cardCornerRadius, style: .continuous)
+                .stroke(isManagingList && isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
         )
         .contentShape(RoundedRectangle(cornerRadius: ScrcpyDesign.cardCornerRadius, style: .continuous))
         .adaptivePointerHover(.highlight)
@@ -1148,6 +1886,44 @@ private struct SessionHomeCardView: View {
                     Label("Open in Virtual Desktop (DeX)", systemImage: "macwindow.on.rectangle")
                 }
             }
+            if canMoveEarlier {
+                Button(action: onMoveTop) {
+                    Label("Move to Top", systemImage: "arrow.up.to.line")
+                }
+            }
+            Menu {
+                ForEach(availableCustomGroups, id: \.self) { group in
+                    Button {
+                        onAssignGroup(group)
+                    } label: {
+                        HStack {
+                            Label(group, systemImage: "folder.fill")
+                            if session.sessionModel.normalizedGroupName == group {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                if !availableCustomGroups.isEmpty {
+                    Divider()
+                }
+                Button(action: onCreateNewGroupForSession) {
+                    Label("New Group...", systemImage: "folder.badge.plus")
+                }
+                if session.sessionModel.normalizedGroupName != nil {
+                    Button(role: .destructive) {
+                        onAssignGroup(nil)
+                    } label: {
+                        Label("Remove from Group", systemImage: "folder.badge.minus")
+                    }
+                }
+            } label: {
+                Label("Move to Group", systemImage: "folder")
+            }
+            Button(action: onEnterManageMode) {
+                Label("Select / Reorder", systemImage: "checkmark.circle")
+            }
+            Divider()
             Button(action: onRefreshIdentity) {
                 Label("Identify Device", systemImage: "sparkles")
             }
@@ -1202,6 +1978,15 @@ private struct SessionHomeCardView: View {
                     systemImage: session.sessionModel.deviceType == .adb ? "cable.connector.horizontal" : "display",
                     tint: session.sessionModel.deviceType == .adb ? .green : .blue
                 )
+
+                // Custom group badge if assigned
+                if let group = session.sessionModel.normalizedGroupName {
+                    MetadataCapsuleTag(
+                        group,
+                        systemImage: "folder.fill",
+                        tint: .accentColor
+                    )
+                }
 
                 // Recognized manufacturer tag (clean text capsule, avoiding redundant/incongruous building icon)
                 if let mfr = session.deviceIdentity?.localizedManufacturerName {

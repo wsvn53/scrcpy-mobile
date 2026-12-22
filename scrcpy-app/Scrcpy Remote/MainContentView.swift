@@ -227,6 +227,32 @@ struct MainContentView: View {
                     SessionManager.shared.deleteSession(id: id)
                     reloadSessions()
                 },
+                onDeleteSessions: { ids in
+                    print("Batch deleting sessions:", ids.count)
+                    for id in ids {
+                        if let deleted = SessionManager.shared.getSession(id: id) {
+                            ADBDiscoveryService.shared.markSessionDeleted(deleted)
+                        }
+                    }
+                    SessionManager.shared.deleteSessions(ids: ids)
+                    reloadSessions()
+                },
+                onReorderSessions: { orderedIds in
+                    SessionManager.shared.reorderSessions(orderedIds: orderedIds)
+                    reloadSessions()
+                },
+                onAssignGroup: { groupName, ids in
+                    SessionManager.shared.assignGroup(groupName, to: ids)
+                    reloadSessions()
+                },
+                onRenameGroup: { oldName, newName in
+                    SessionManager.shared.renameGroup(from: oldName, to: newName)
+                    reloadSessions()
+                },
+                onClearGroup: { groupName in
+                    SessionManager.shared.clearGroup(groupName)
+                    reloadSessions()
+                },
                 onConnectSession: { session in
                     connectToSession(session)
                 },

@@ -13,6 +13,7 @@ struct SessionCreateView: View {
     // Local input state so device type reacts instantly
     @State private var hostInput: String = ""
     @State private var portInput: String = ""
+    @State private var groupNameInput: String = ""
     @Environment(\.dismiss) var dismiss
     @EnvironmentObject var appSettings: AppSettings
     @State private var showingTailscaleAuth = false
@@ -80,6 +81,7 @@ struct SessionCreateView: View {
         _sessionModel = State(initialValue: sessionModel)
         _hostInput = State(initialValue: sessionModel.host)
         _portInput = State(initialValue: sessionModel.port)
+        _groupNameInput = State(initialValue: sessionModel.groupName ?? "")
         _selectedCompressionLevel = State(initialValue: sessionModel.vncOptions.compressionLevel)
         _selectedQualityLevel = State(initialValue: sessionModel.vncOptions.qualityLevel)
         _selectedVideoCodec = State(initialValue: sessionModel.adbOptions.videoCodec)
@@ -301,6 +303,43 @@ struct SessionCreateView: View {
             }) {
                 TextField("Session Name (Optional)", text: $sessionModel.sessionName)
                     .autocorrectionDisabled()
+                TextField("Group Name (Optional)", text: $groupNameInput)
+                    .autocorrectionDisabled()
+
+                let existingGroups = SessionListOperations.availableCustomGroups(
+                    in: SessionManager.shared.loadSessions(),
+                    preferredOrder: SessionListPreferencesStore.shared.customGroupOrder
+                )
+                if !existingGroups.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(existingGroups, id: \.self) { group in
+                                let isChosen = groupNameInput.trimmingCharacters(in: .whitespacesAndNewlines) == group
+                                Button {
+                                    ScrcpyHaptics.selectionChanged()
+                                    groupNameInput = isChosen ? "" : group
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "folder.fill")
+                                            .font(.system(size: 10))
+                                        Text(group)
+                                            .font(.caption.weight(.medium))
+                                    }
+                                    .foregroundColor(isChosen ? .white : .accentColor)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule()
+                                            .fill(isChosen ? Color.accentColor : Color.accentColor.opacity(0.12))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 TextField("Host or vnc://host or adb://host", text: $hostInput)
                     .textContentType(.URL)
                     .autocorrectionDisabled()
@@ -1058,6 +1097,11 @@ struct SessionCreateView: View {
         let trimmedName = sessionModel.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
         sessionModel.sessionName = trimmedName
         sessionModel.hasCustomSessionName = !trimmedName.isEmpty
+        let trimmedGroup = groupNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessionModel.groupName = trimmedGroup.isEmpty ? nil : trimmedGroup
+        if !trimmedGroup.isEmpty {
+            SessionListPreferencesStore.shared.registerCustomGroupIfNeeded(trimmedGroup)
+        }
         if sessionModel.deviceIdentity == nil,
            let inferred = DeviceIdentityResolver.inferFromHost(sessionModel.host, deviceType: effectiveDeviceType) {
             sessionModel.deviceIdentity = inferred
