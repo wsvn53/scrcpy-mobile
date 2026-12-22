@@ -18,6 +18,7 @@
 //  8. Multi-touch viewport coordinate mapping & debounced resize threshold checks.
 //
 
+import AVFoundation
 import CoreMedia
 import Foundation
 import Testing
@@ -773,11 +774,11 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(bundledAPK != nil)
 
         // Companion socket protocol framing tests
-        #expect(AndroidCompanionProtocol.expectedVersionCode == 2)
+        #expect(AndroidCompanionProtocol.expectedVersionCode == 3)
         #expect(AndroidCompanionProtocol.buildListRequest(extraClones: ["com.tencent.mm", "bad pkg"]) == "LIST extra_clones=com.tencent.mm\n")
         #expect(AndroidCompanionProtocol.buildIconsRequest(mode: "auto", iconSize: 112, includeSystemApps: false, extraClones: ["com.tencent.mm"]) == "ICONS mode=auto size=112 system=0 extra_clones=com.tencent.mm\n")
-        let pong = AndroidCompanionProtocol.parsePongLine("PONG\t2\tOnePlus\t36\n")
-        #expect(pong == AndroidCompanionProtocol.PongInfo(protocolVersion: 2, brand: "OnePlus", sdkInt: 36))
+        let pong = AndroidCompanionProtocol.parsePongLine("PONG\t3\tOnePlus\t36\n")
+        #expect(pong == AndroidCompanionProtocol.PongInfo(protocolVersion: 3, brand: "OnePlus", sdkInt: 36))
 
         // Concise clone badges (user 999 / user 998 / Profile N) & deduplicated fullDisplayName
         let p999 = AndroidUserProfile(userId: 999, name: "MultiApp")
@@ -806,6 +807,103 @@ struct NativeMultiWindowVirtualAppTests {
         AndroidAppIconCache.shared.injectPreviewIcon(testImg, forPackage: testPkg, userId: 0)
         #expect(AndroidAppIconCache.shared.cachedIcon(forPackage: testPkg, userId: 0) != nil)
         #expect(AndroidAppIconCache.shared.cachedIcon(forPackage: testPkg, userId: 999) != nil)
+    }
+
+    @Test func virtualDisplayDPI_audioProtocol_andCompanionHubV3Parser() {
+        // 1. Per-app DPI memory & global default priority
+        let suiteName = "com.scrcpy.test.dpi.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let store = MultiWindowPreferencesStore(userDefaults: ud)
+
+        #expect(store.resolvedPreferredDPI(forPackage: "com.tencent.mm", userId: 0) == nil)
+        store.setGlobalDefaultDPI(240)
+        #expect(store.resolvedPreferredDPI(forPackage: "com.tencent.mm", userId: 0) == 240)
+        store.setCustomDPI(180, forPackage: "com.tencent.mm", userId: 999)
+        #expect(store.resolvedPreferredDPI(forPackage: "com.tencent.mm", userId: 999) == 180)
+        #expect(store.resolvedPreferredDPI(forPackage: "com.tencent.mm", userId: 0) == 240)
+        store.setCustomDPI(nil, forPackage: "com.tencent.mm", userId: 999)
+        #expect(store.resolvedPreferredDPI(forPackage: "com.tencent.mm", userId: 999) == 240)
+
+        // 2. Shell wm density -d & am force-stop builders
+        let densityCmd = VirtualDisplayShellControlBuilder.buildSetDensityCommand(dpi: 280, displayId: "12")
+        #expect(densityCmd.contains("wm density 280 -d 12"))
+        #expect(VirtualDisplayShellControlBuilder.didDensityCommandSucceed(output: "Physical density: 220\nOverride density: 280\n", expectedDPI: 280) == true)
+        #expect(VirtualDisplayShellControlBuilder.didDensityCommandSucceed(output: "SecurityException: Permission denial", expectedDPI: 280) == false)
+
+        let forceStop0 = VirtualDisplayShellControlBuilder.buildForceStopCommand(packageName: "com.tencent.mm", userId: 0)
+        #expect(forceStop0.contains("am force-stop com.tencent.mm"))
+        let forceStop999 = VirtualDisplayShellControlBuilder.buildForceStopCommand(packageName: "com.tencent.mm", userId: 999)
+        #expect(forceStop999.contains("am force-stop --user 999 com.tencent.mm"))
+
+        // 3. On-demand raw PCM audio protocol & LE16 -> Float32 conversion
+        let audioCmd = ScrcpyRawAudioProtocol.buildAudioServerCommand(scid: 0x0012_3456)
+        #expect(audioCmd.contains("video=false"))
+        #expect(audioCmd.contains("audio=true"))
+        #expect(audioCmd.contains("audio_codec=raw"))
+        #expect(audioCmd.contains("control=false"))
+
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)!
+        // 1 stereo frame: Left = +16384 (~0.5), Right = -16384 (~-0.5) in little-endian Int16
+        let pcmBytes = Data([0x00, 0x40, 0x00, 0xC0])
+        let buf = ScrcpyRawAudioProtocol.makeFloat32PCMBuffer(fromLE16Interleaved: pcmBytes, format: fmt)
+        #expect(buf != nil)
+        if let buf, let ch = buf.floatChannelData {
+            #expect(buf.frameLength == 1)
+            #expect(abs(ch[0][0] - 0.5) < 0.001)
+            #expect(abs(ch[1][0] + 0.5) < 0.001)
+        }
+
+        // 4. Companion v3 JSON-Lines event parsing (telemetry, notifications, media, permissions) & CMD framing
+        let telJSON = """
+        {"type":"telemetry","battery":{"percentage":82,"charging":true,"plugged":2,"temperature":32.5,"voltage":4.2,"current_ma":900,"battery_saver":false},"states":{"wifi":true,"wifi_name":"Home5G","bluetooth":true,"airplane":false,"mute":false,"rotation_lock":false,"screen_on":true},"volumes":[{"stream":"music","current":9,"max":15}]}
+        """
+        if case let .telemetry(snap)? = CompanionHubProtocolParser.parseEventLine(telJSON) {
+            #expect(snap.battery.percentage == 82)
+            #expect(snap.battery.charging == true)
+            #expect(snap.states.wifiName == "Home5G")
+            #expect(snap.volumes.first?.stream == "music")
+            #expect(snap.volumes.first?.current == 9)
+        } else {
+            Issue.record("Failed to parse telemetry JSON")
+        }
+
+        let notifJSON = """
+        {"type":"notifications","enabled":true,"items":[{"key":"0|com.tencent.mm|1|null|100","package":"com.tencent.mm","app_name":"微信","title":"Alice","text":"晚上吃啥","post_time":1700000000000,"ongoing":false,"clearable":true}]}
+        """
+        if case let .notifications(enabled, items)? = CompanionHubProtocolParser.parseEventLine(notifJSON) {
+            #expect(enabled == true)
+            #expect(items.count == 1)
+            #expect(items[0].packageName == "com.tencent.mm")
+            #expect(items[0].title == "Alice")
+        } else {
+            Issue.record("Failed to parse notifications JSON")
+        }
+
+        let mediaJSON = """
+        {"type":"media","active":true,"package":"com.netease.cloudmusic","app_name":"网易云音乐","title":"晴天","artist":"周杰伦","album":"叶惠美","playing":true,"position_ms":45000,"duration_ms":269000,"artwork_b64":""}
+        """
+        if case let .media(media)? = CompanionHubProtocolParser.parseEventLine(mediaJSON) {
+            #expect(media.active == true)
+            #expect(media.title == "晴天")
+            #expect(media.isPlaying == true)
+        } else {
+            Issue.record("Failed to parse media JSON")
+        }
+
+        let permsJSON = """
+        {"type":"permissions","notification_listener":true,"post_notifications":true,"companion_version":3}
+        """
+        if case let .permissions(perms)? = CompanionHubProtocolParser.parseEventLine(permsJSON) {
+            #expect(perms.notificationListenerEnabled == true)
+            #expect(perms.companionVersion == 3)
+        } else {
+            Issue.record("Failed to parse permissions JSON")
+        }
+
+        #expect(CompanionHubProtocolParser.buildAllowNotificationListenerShellCommand().contains("cmd notification allow_listener"))
+        let cmdLine = CompanionHubProtocolParser.buildCommandLine(action: "set_volume", extras: ["stream": "music", "value": 10])
+        #expect(cmdLine.hasPrefix("CMD {") && cmdLine.contains("set_volume") && cmdLine.hasSuffix("\n"))
     }
 
     @Test func adbClient_localDaemonLivenessAndRecoveryKeepsADBDevicesWorking() {

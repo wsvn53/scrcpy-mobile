@@ -26,7 +26,7 @@ public enum AndroidCompanionProtocol {
     public static let socketName = "scrcpy_companion"
     public static let bundledResourceName = "scrcpy-companion-apk"
     public static let remoteTmpApkPath = "/data/local/tmp/scrcpy-companion.apk"
-    public static let expectedVersionCode = 2
+    public static let expectedVersionCode = 3
 
     public static func buildListRequest(extraClones: [String] = []) -> String {
         if extraClones.isEmpty {

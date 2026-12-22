@@ -560,6 +560,14 @@ public struct DeviceAppLauncherView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if !isSwitchMode && demoApps == nil {
+                    DeviceControlCenterBar(serial: activeSerial) { pkg, appName in
+                        let target = resolvedAppsWithAliases.first(where: { $0.packageName == pkg && $0.userId == 0 })
+                            ?? RemoteAndroidApp(packageName: pkg, displayName: appName, isSystemApp: false)
+                        openInNewWindow(target, forceStop: forceReopenInVirtualDisplay)
+                    }
+                }
+
                 if supportsMultiWindow && !isSwitchMode && !dragTipDismissed {
                     multiWindowDragTipBanner
                 }

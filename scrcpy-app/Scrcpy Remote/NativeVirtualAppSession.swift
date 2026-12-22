@@ -426,6 +426,75 @@ public final class NativeVirtualAppWindowTracker: ObservableObject {
     }
 }
 
+// MARK: - 3.5 Live DPI & Reconnection Helpers (Pure & Testable)
+
+public enum VirtualAppDPISaveScope: String, CaseIterable, Identifiable {
+    case currentApp = "current_app"
+    case globalDefault = "global_default"
+
+    public var id: String { rawValue }
+}
+
+public enum VirtualAppReconnectionPhase: Equatable {
+    case idle
+    case phase1QuickReconnect(attempt: Int)
+    case phase2FullRestart(attempt: Int, maxAttempts: Int)
+    case failed(String)
+
+    public var isRecovering: Bool {
+        switch self {
+        case .phase1QuickReconnect, .phase2FullRestart:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var localizedHeadline: String {
+        switch self {
+        case .idle:
+            return ""
+        case .phase1QuickReconnect:
+            return NSLocalizedString("Quick Reconnecting...", comment: "Reconnection phase 1 title")
+        case .phase2FullRestart(let attempt, let maxAttempts):
+            return String(
+                format: NSLocalizedString("Full Recovery (Attempt %d/%d)...", comment: "Reconnection phase 2 title"),
+                attempt, maxAttempts
+            )
+        case .failed:
+            return NSLocalizedString("Reconnection Failed", comment: "Reconnection failed title")
+        }
+    }
+}
+
+public enum VirtualDisplayShellControlBuilder {
+    public static func buildSetDensityCommand(dpi: Int, displayId: String) -> String {
+        let clamped = max(120, min(640, dpi))
+        let safeId = displayId.filter(\.isNumber)
+        return "wm density \(clamped) -d \(safeId) 2>&1 && wm density -d \(safeId) 2>&1"
+    }
+
+    public static func buildForceStopCommand(packageName: String, userId: Int) -> String {
+        let safePkg = packageName.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
+        if userId > 0 {
+            return "am force-stop --user \(userId) \(safePkg) 2>/dev/null || am force-stop \(safePkg) 2>&1"
+        }
+        return "am force-stop \(safePkg) 2>&1"
+    }
+
+    public static func didDensityCommandSucceed(output: String, expectedDPI: Int) -> Bool {
+        let lower = output.lowercased()
+        if lower.contains("securityexception")
+            || lower.contains("permission denial")
+            || lower.contains("unknown option")
+            || lower.contains("error:")
+            || lower.contains("exception") {
+            return false
+        }
+        return output.contains("Override density: \(expectedDPI)") || output.contains("Physical density: \(expectedDPI)")
+    }
+}
+
 // MARK: - 4. Native Multi-Instance Virtual App Session
 
 @MainActor
@@ -445,6 +514,16 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     @Published public private(set) var currentFPS: Int = 0
     @Published public var isAutoResizeEnabled: Bool = true
     @Published public private(set) var resolvedSerial: String = ""
+    @Published public private(set) var audioState: VirtualAppAudioState = .muted
+    @Published public private(set) var reconnectionPhase: VirtualAppReconnectionPhase = .idle
+    @Published public private(set) var isApplyingDPI: Bool = false
+
+    private let audioPlayer = NativeVirtualAppAudioPlayer()
+    private var explicitOverrideDPI: Int? = nil
+    private var hasEverStreamed: Bool = false
+    private var reconnectWorkItem: DispatchWorkItem? = nil
+    private var reconnectAttemptCount: Int = 0
+    private let maxPhase2Attempts: Int = 2
 
     /// Callback invoked DIRECTLY on the background `videoReadQueue` (zero main-thread hop!)
     /// whenever a hardware-decoded `CVPixelBuffer` `CMSampleBuffer` is ready for immediate display.
@@ -618,10 +697,15 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             }
             self.isAutoResizeEnabled = saved.adbOptions.virtualDisplayAutoFitWindow
         }
+
+        self.audioPlayer.onStateChanged = { [weak self] newState in
+            self?.audioState = newState
+        }
     }
 
     deinit {
         let scidToRelease = scid
+        audioPlayer.stop()
         shellSocket?.close()
         videoSocket?.close()
         controlSocket?.close()
@@ -644,18 +728,28 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         guard state == .idle || state.isDisconnectedOrFailed else { return }
 
         setStoppedFlag(false)
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
         hasStartedInitialApp = false
         lastViewportPoints = initialViewportSizePoints
         lastViewportScale = max(1.0, scale)
 
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let rememberedDPI = explicitOverrideDPI
+            ?? MultiWindowPreferencesStore.shared.resolvedPreferredDPI(
+                forPackage: currentPackageName,
+                userId: currentUserId
+            )
+        let dpiMode: VirtualDisplayDPIMode = (rememberedDPI != nil) ? .custom : .autoTablet
+
         // Cap virtual window long edge at 1280px (or 1440px max) for silky 60fps low-latency multi-window streaming
         let initialSpec = VirtualDisplayResolutionCalculator.calculateSpec(
             forWindowSize: initialViewportSizePoints.width > 120 && initialViewportSizePoints.height > 120
                 ? initialViewportSizePoints
                 : (isPad ? CGSize(width: 560, height: 740) : UIScreen.main.bounds.size),
             scale: lastViewportScale,
-            dpiMode: .autoTablet,
+            dpiMode: dpiMode,
+            customDPI: rememberedDPI,
             maxLongEdge: isPad ? 1280 : 1152,
             isPad: isPad
         )
@@ -705,14 +799,23 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     public func restart() {
         let viewport = lastViewportPoints
         let scale = lastViewportScale
+        reconnectAttemptCount = 0
+        reconnectionPhase = .idle
         stop(silent: true)
         start(initialViewportSizePoints: viewport, scale: scale)
     }
 
     public func stop(silent: Bool = false) {
         setStoppedFlag(true)
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
         resizeDebounceWorkItem?.cancel()
         resizeDebounceWorkItem = nil
+        audioPlayer.stop()
+        if !silent {
+            reconnectionPhase = .idle
+            hasEverStreamed = false
+        }
 
         let ctrl = controlSocket
         let vid = videoSocket
@@ -1029,6 +1132,9 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 self.deviceName = parsedDeviceName
                 self.videoSize = initSize
                 self.state = .streaming
+                self.hasEverStreamed = true
+                self.reconnectAttemptCount = 0
+                self.reconnectionPhase = .idle
                 self.launchInitialAppIfNeeded()
             }
 
@@ -1107,7 +1213,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 let msg = tail.isEmpty ? error.localizedDescription : tail
                 Task { @MainActor [weak self] in
                     guard let self, !self.checkStopped() else { return }
-                    self.state = .disconnected(msg)
+                    self.handleUnexpectedStreamLoss(reason: msg)
                 }
             }
         }
@@ -1383,6 +1489,247 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         } else {
             enqueueControlData(ScrcpyV4ControlMessageEncoder.rotateDevice())
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+    }
+
+    // MARK: - Live Virtual Display DPI Control (`wm density -d` + Rebuild Fallback)
+
+    /// Applies a new virtual display DPI (`nil` restores Auto tablet/phone density).
+    /// Tries zero-interruption hot update via `wm density <dpi> -d <virtualDisplayId>` first,
+    /// falling back seamlessly to an in-place virtual display rebuild if the OEM blocks it.
+    public func applyDPI(
+        _ targetDPI: Int?,
+        scope: VirtualAppDPISaveScope,
+        inWindow window: UIWindow?
+    ) {
+        let prefs = MultiWindowPreferencesStore.shared
+        switch scope {
+        case .currentApp:
+            prefs.setCustomDPI(targetDPI, forPackage: currentPackageName, userId: currentUserId)
+        case .globalDefault:
+            prefs.setGlobalDefaultDPI(targetDPI)
+            prefs.setCustomDPI(nil, forPackage: currentPackageName, userId: currentUserId)
+        }
+
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let curW = Int(videoSize.width > 0 ? videoSize.width : max(480, lastRequestedPixelSize.width))
+        let curH = Int(videoSize.height > 0 ? videoSize.height : max(480, lastRequestedPixelSize.height))
+        let resolvedDPI = targetDPI ?? VirtualDisplayResolutionCalculator.resolveDPI(
+            mode: .autoTablet,
+            customDPI: nil,
+            pixelWidth: curW,
+            pixelHeight: curH,
+            isPad: isPad
+        )
+        explicitOverrideDPI = targetDPI
+
+        guard state.isStreaming else {
+            activeDPI = resolvedDPI
+            return
+        }
+
+        let serial = resolvedSerial
+        let existingVDId = virtualDisplayId
+        let listenPort = Int(ADBClient.shared().listenPort)
+        guard !serial.isEmpty, listenPort > 0 else {
+            activeDPI = resolvedDPI
+            restart()
+            return
+        }
+
+        isApplyingDPI = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let vdId = existingVDId ?? Self.resolveVirtualDisplayIdViaSocket(serial: serial, listenPort: listenPort)
+            var hotSucceeded = false
+            if let vdId, !vdId.isEmpty {
+                let cmd = VirtualDisplayShellControlBuilder.buildSetDensityCommand(dpi: resolvedDPI, displayId: vdId)
+                let output = Self.runShellOutput(serial: serial, listenPort: listenPort, command: cmd, timeoutSeconds: 4.0)
+                hotSucceeded = VirtualDisplayShellControlBuilder.didDensityCommandSucceed(output: output, expectedDPI: resolvedDPI)
+            }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isApplyingDPI = false
+                self.activeDPI = resolvedDPI
+                if hotSucceeded {
+                    let msg = String(
+                        format: NSLocalizedString("Virtual display DPI updated to %d", comment: "Hot DPI updated toast"),
+                        resolvedDPI
+                    )
+                    RemoteScreenshotController.showToast(
+                        message: msg,
+                        systemImage: "textformat.size",
+                        tint: .systemGreen,
+                        in: window
+                    )
+                } else {
+                    let msg = String(
+                        format: NSLocalizedString("Reapplying virtual display at %d DPI...", comment: "Rebuild DPI fallback toast"),
+                        resolvedDPI
+                    )
+                    RemoteScreenshotController.showToast(
+                        message: msg,
+                        systemImage: "arrow.triangle.2.circlepath",
+                        tint: .systemCyan,
+                        in: window
+                    )
+                    self.restart()
+                }
+            }
+        }
+    }
+
+    // MARK: - Per-Window Independent On-Demand Audio Control
+
+    public func toggleAudio(inWindow window: UIWindow?) {
+        if audioState.isActive {
+            audioPlayer.stop()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            RemoteScreenshotController.showToast(
+                message: NSLocalizedString("Window audio muted", comment: "Virtual window audio muted toast"),
+                systemImage: "speaker.slash.fill",
+                tint: .systemGray,
+                in: window
+            )
+            return
+        }
+
+        let serial = resolvedSerial
+        let listenPort = Int(ADBClient.shared().listenPort)
+        guard !serial.isEmpty, listenPort > 0 else { return }
+
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        audioPlayer.start(serial: serial, listenPort: listenPort)
+        RemoteScreenshotController.showToast(
+            message: NSLocalizedString("Starting window audio...", comment: "Virtual window audio starting toast"),
+            systemImage: "speaker.wave.2.fill",
+            tint: .systemBlue,
+            in: window
+        )
+    }
+
+    // MARK: - Force Stop Current App (Shell Logic Engine Command)
+
+    public func forceStopCurrentApp(inWindow window: UIWindow?) {
+        let serial = resolvedSerial
+        let pkg = currentPackageName
+        let uid = currentUserId
+        let appTitle = currentAppLabel
+        let listenPort = Int(ADBClient.shared().listenPort)
+        guard !serial.isEmpty, !pkg.isEmpty, listenPort > 0 else { return }
+
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let cmd = VirtualDisplayShellControlBuilder.buildForceStopCommand(packageName: pkg, userId: uid)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = Self.runShellOutput(serial: serial, listenPort: listenPort, command: cmd, timeoutSeconds: 4.0)
+            DispatchQueue.main.async {
+                let msg = String(
+                    format: NSLocalizedString("Force-stopped %@", comment: "Force stop app toast"),
+                    appTitle
+                )
+                RemoteScreenshotController.showToast(
+                    message: msg,
+                    systemImage: "xmark.octagon.fill",
+                    tint: .systemOrange,
+                    in: window
+                )
+            }
+        }
+    }
+
+    // MARK: - Two-Phase Auto-Healing Reconnection Manager (Android-Dex Inspired)
+
+    public func handleSceneBecameActive() {
+        if state.isStreaming {
+            resetVideo()
+        } else if hasEverStreamed && !reconnectionPhase.isRecovering && state.isDisconnectedOrFailed {
+            triggerAutoReconnect(reason: NSLocalizedString("Resuming session after background...", comment: "Resume auto-reconnect reason"))
+        }
+    }
+
+    private func handleUnexpectedStreamLoss(reason: String) {
+        audioPlayer.stop()
+        if hasEverStreamed {
+            triggerAutoReconnect(reason: reason)
+        } else {
+            state = .disconnected(reason)
+        }
+    }
+
+    private func triggerAutoReconnect(reason: String) {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+
+        let nextAttempt = reconnectAttemptCount + 1
+        let maxTotalAttempts = 1 + maxPhase2Attempts // Phase 1 (1 try) + Phase 2 (2 tries)
+        guard nextAttempt <= maxTotalAttempts else {
+            reconnectionPhase = .failed(reason)
+            state = .disconnected(reason)
+            return
+        }
+
+        reconnectAttemptCount = nextAttempt
+        let isPhase1 = (nextAttempt == 1)
+        if isPhase1 {
+            reconnectionPhase = .phase1QuickReconnect(attempt: 1)
+        } else {
+            reconnectionPhase = .phase2FullRestart(attempt: nextAttempt - 1, maxAttempts: maxPhase2Attempts)
+        }
+        state = .connecting(reconnectionPhase.localizedHeadline)
+
+        let targetSerial = resolvedSerial
+        let delaySeconds: TimeInterval = isPhase1 ? 0.65 : 1.6
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.checkStopped() else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                // Phase 1 & 2: ensure local ADB daemon survived iPadOS backgrounding + reconnect device
+                let adb = ADBClient.shared()
+                _ = adb.recoverLocalADBDaemonIfNeeded()
+                if !targetSerial.isEmpty {
+                    var rc: Int32 = -1
+                    _ = adb.executeADBCommand(["connect", targetSerial], returnCode: &rc)
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.checkStopped() else { return }
+                    let savedPhase = self.reconnectionPhase
+                    let savedAttempt = self.reconnectAttemptCount
+                    let vp = self.lastViewportPoints
+                    let sc = self.lastViewportScale
+                    self.stop(silent: true)
+                    self.reconnectionPhase = savedPhase
+                    self.reconnectAttemptCount = savedAttempt
+                    self.start(initialViewportSizePoints: vp, scale: sc)
+                }
+            }
+        }
+        reconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds, execute: work)
+    }
+
+    private static func runShellOutput(
+        serial: String,
+        listenPort: Int,
+        command: String,
+        timeoutSeconds: Double = 4.0
+    ) -> String {
+        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: timeoutSeconds) else {
+            return ""
+        }
+        defer { sock.close() }
+        do {
+            try sock.switchTransport(serial: serial)
+            try sock.sendADBRequest("shell:\(command)")
+            var out = Data()
+            while let chunk = sock.readChunk(maxBytes: 4096) {
+                out.append(chunk)
+                if out.count > 16_384 { break }
+            }
+            return String(decoding: out, as: UTF8.self)
+        } catch {
+            return ""
         }
     }
 

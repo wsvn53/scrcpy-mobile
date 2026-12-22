@@ -10,6 +10,10 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
+import android.provider.Settings;
+
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -21,6 +25,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -30,18 +35,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * Zero Wi-Fi port exposure, zero `adb reverse` needed: iPad connects directly over the
  * existing ADB transport (`localabstract:scrcpy_companion`) to query authentic home-screen
- * themed icons, cloned/multi-user apps, and custom clone labels.
+ * themed icons, cloned/multi-user apps, custom clone labels, real-time telemetry,
+ * notifications, media controls, and volume controls.
  *
- * Modular design: copy these 3 Java classes into `scrcpy-android-cam` later to merge!
+ * Modular design: copy these Java classes into `scrcpy-android-cam` later to merge!
  */
 public final class CompanionService extends Service {
 
     public static final String SOCKET_NAME = "scrcpy_companion";
-    public static final int PROTOCOL_VERSION = 2;
+    public static final int PROTOCOL_VERSION = 3;
     private static final String CHANNEL_ID = "scrcpy_companion_channel";
     private static final int NOTIFICATION_ID = 41021;
+    private static final long SUBSCRIBE_TICK_MS = 2500L;
+    private static final long EVENT_COALESCE_MS = 40L;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final CopyOnWriteArraySet<Runnable> telemetryWakeups = new CopyOnWriteArraySet<>();
     private LocalServerSocket serverSocket;
     private Thread acceptThread;
     private ExecutorService clientPool;
@@ -68,6 +77,7 @@ public final class CompanionService extends Service {
     @Override
     public void onDestroy() {
         running.set(false);
+        notifyTelemetrySubscribers();
         try {
             if (serverSocket != null) serverSocket.close();
         } catch (Throwable ignored) {}
@@ -158,6 +168,15 @@ public final class CompanionService extends Service {
             } else if ("ICONS".equals(cmd)) {
                 CompanionAppScanner.ScanSnapshot snap = CompanionAppScanner.scanAll(this, extraClones);
                 writeIconsResponse(writer, snap, opts);
+            } else if ("SUBSCRIBE".equals(cmd)) {
+                handleSubscribe(reader, writer);
+            } else if ("CMD".equals(cmd)) {
+                String jsonPayload = "";
+                int firstSpace = trimmed.indexOf(' ');
+                if (firstSpace > 0 && firstSpace + 1 < trimmed.length()) {
+                    jsonPayload = trimmed.substring(firstSpace + 1).trim();
+                }
+                handleCmd(writer, jsonPayload);
             } else if ("STOP".equals(cmd)) {
                 writer.write("BYE\n");
                 writer.flush();
@@ -167,6 +186,246 @@ public final class CompanionService extends Service {
                 writer.flush();
             }
         } catch (Throwable ignored) {}
+    }
+
+    private void handleSubscribe(BufferedReader reader, BufferedWriter writer) throws Exception {
+        final AtomicBoolean alive = new AtomicBoolean(true);
+        final AtomicBoolean notifOrMediaDirty = new AtomicBoolean(false);
+        final AtomicBoolean telemetryDirty = new AtomicBoolean(false);
+        final Object signalLock = new Object();
+
+        Runnable onNotifOrMediaChanged = () -> {
+            notifOrMediaDirty.set(true);
+            synchronized (signalLock) {
+                signalLock.notifyAll();
+            }
+        };
+        Runnable onTelemetryChanged = () -> {
+            telemetryDirty.set(true);
+            synchronized (signalLock) {
+                signalLock.notifyAll();
+            }
+        };
+
+        // Watch client socket EOF in background so disconnect wakes the push loop immediately
+        ExecutorService pool = clientPool;
+        if (pool != null && !pool.isShutdown()) {
+            try {
+                pool.execute(() -> {
+                    try {
+                        while (running.get() && alive.get()) {
+                            int ch = reader.read();
+                            if (ch == -1) break;
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        alive.set(false);
+                        synchronized (signalLock) {
+                            signalLock.notifyAll();
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+
+        CompanionNotificationListener.addChangeListener(onNotifOrMediaChanged);
+        telemetryWakeups.add(onTelemetryChanged);
+        try {
+            // Initial full snapshot: permissions, telemetry, notifications, media
+            writeJsonLine(writer, CompanionTelemetryCollector.buildPermissionsJson(this));
+            writeJsonLine(writer, CompanionTelemetryCollector.buildTelemetryJson(this));
+            writeJsonLine(writer, CompanionTelemetryCollector.buildNotificationsJson(this));
+            writeJsonLine(writer, CompanionTelemetryCollector.buildMediaJson(this));
+
+            long lastPeriodicMs = SystemClock.elapsedRealtime();
+
+            while (running.get() && alive.get()) {
+                long now = SystemClock.elapsedRealtime();
+                long waitMs = SUBSCRIBE_TICK_MS - (now - lastPeriodicMs);
+
+                if (!notifOrMediaDirty.get() && !telemetryDirty.get() && waitMs > 0L) {
+                    synchronized (signalLock) {
+                        if (running.get() && alive.get() && !notifOrMediaDirty.get() && !telemetryDirty.get()) {
+                            try {
+                                signalLock.wait(waitMs);
+                            } catch (InterruptedException ignored) {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!running.get() || !alive.get()) {
+                    break;
+                }
+
+                boolean pushedMediaThisCycle = false;
+                boolean pushedTelemetryThisCycle = false;
+
+                if (notifOrMediaDirty.getAndSet(false)) {
+                    // Brief coalescing window for bursty notification/media callbacks
+                    try {
+                        Thread.sleep(EVENT_COALESCE_MS);
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                    notifOrMediaDirty.set(false);
+                    if (!running.get() || !alive.get()) break;
+
+                    writeJsonLine(writer, CompanionTelemetryCollector.buildNotificationsJson(this));
+                    writeJsonLine(writer, CompanionTelemetryCollector.buildMediaJson(this));
+                    pushedMediaThisCycle = true;
+                }
+
+                if (telemetryDirty.getAndSet(false)) {
+                    if (!running.get() || !alive.get()) break;
+                    writeJsonLine(writer, CompanionTelemetryCollector.buildTelemetryJson(this));
+                    pushedTelemetryThisCycle = true;
+                }
+
+                now = SystemClock.elapsedRealtime();
+                if (now - lastPeriodicMs >= SUBSCRIBE_TICK_MS) {
+                    lastPeriodicMs = now;
+                    if (!pushedTelemetryThisCycle) {
+                        writeJsonLine(writer, CompanionTelemetryCollector.buildTelemetryJson(this));
+                    }
+                    if (!pushedMediaThisCycle) {
+                        writeJsonLine(writer, CompanionTelemetryCollector.buildMediaJson(this));
+                    }
+                    writeJsonLine(writer, CompanionTelemetryCollector.buildPermissionsJson(this));
+                }
+            }
+        } finally {
+            alive.set(false);
+            CompanionNotificationListener.removeChangeListener(onNotifOrMediaChanged);
+            telemetryWakeups.remove(onTelemetryChanged);
+        }
+    }
+
+    private void handleCmd(BufferedWriter writer, String jsonPayload) throws Exception {
+        if (jsonPayload == null || jsonPayload.isEmpty()) {
+            writeCmdError(writer, "Empty CMD JSON payload");
+            return;
+        }
+        try {
+            JSONObject req = new JSONObject(jsonPayload);
+            String action = req.optString("action", "").trim();
+            if (action.isEmpty()) {
+                writeCmdError(writer, "Missing action");
+                return;
+            }
+
+            if ("media_play_pause".equals(action)) {
+                boolean ok = CompanionNotificationListener.dispatchMediaAction(this, "play_pause");
+                if (ok) {
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Failed to dispatch media_play_pause");
+                }
+            } else if ("media_play".equals(action)) {
+                boolean ok = CompanionNotificationListener.dispatchMediaAction(this, "play");
+                if (ok) {
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Failed to dispatch media_play");
+                }
+            } else if ("media_pause".equals(action)) {
+                boolean ok = CompanionNotificationListener.dispatchMediaAction(this, "pause");
+                if (ok) {
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Failed to dispatch media_pause");
+                }
+            } else if ("media_next".equals(action)) {
+                boolean ok = CompanionNotificationListener.dispatchMediaAction(this, "next");
+                if (ok) {
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Failed to dispatch media_next");
+                }
+            } else if ("media_prev".equals(action)) {
+                boolean ok = CompanionNotificationListener.dispatchMediaAction(this, "previous");
+                if (ok) {
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Failed to dispatch media_prev");
+                }
+            } else if ("set_volume".equals(action)) {
+                String stream = req.optString("stream", "").trim();
+                if (stream.isEmpty() || !req.has("value")) {
+                    writeCmdError(writer, "Missing stream or value");
+                    return;
+                }
+                int value = req.getInt("value");
+                boolean ok = CompanionTelemetryCollector.setStreamVolume(this, stream, value);
+                if (ok) {
+                    notifyTelemetrySubscribers();
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Failed to set volume for stream: " + stream);
+                }
+            } else if ("dismiss_notification".equals(action)) {
+                String key = req.optString("key", "");
+                if (key.isEmpty()) {
+                    writeCmdError(writer, "Missing notification key");
+                    return;
+                }
+                boolean ok = CompanionNotificationListener.dismissNotification(key);
+                if (ok) {
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Notification listener not active or dismiss failed");
+                }
+            } else if ("clear_all_notifications".equals(action)) {
+                boolean ok = CompanionNotificationListener.dismissAllNotifications();
+                if (ok) {
+                    writeCmdOk(writer, action);
+                } else {
+                    writeCmdError(writer, "Notification listener not active or clear_all failed");
+                }
+            } else if ("open_notification_settings".equals(action)) {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                    writeCmdOk(writer, action);
+                } catch (Throwable t) {
+                    writeCmdError(writer, "Failed to open notification settings: " + t.getMessage());
+                }
+            } else {
+                writeCmdError(writer, "Unknown action: " + action);
+            }
+        } catch (Throwable t) {
+            writeCmdError(writer, "Invalid CMD JSON: " + t.getMessage());
+        }
+    }
+
+    private void notifyTelemetrySubscribers() {
+        for (Runnable r : telemetryWakeups) {
+            try {
+                r.run();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void writeJsonLine(BufferedWriter writer, String json) throws Exception {
+        writer.write(json);
+        writer.write('\n');
+        writer.flush();
+    }
+
+    private static void writeCmdOk(BufferedWriter writer, String action) throws Exception {
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("action", action);
+        writeJsonLine(writer, resp.toString());
+    }
+
+    private static void writeCmdError(BufferedWriter writer, String error) throws Exception {
+        JSONObject resp = new JSONObject();
+        resp.put("ok", false);
+        resp.put("error", error != null ? error : "Unknown error");
+        writeJsonLine(writer, resp.toString());
     }
 
     private void writeListResponse(BufferedWriter writer, CompanionAppScanner.ScanSnapshot snap) throws Exception {

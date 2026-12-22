@@ -141,6 +141,10 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
     case home = "home"
     case recents = "recents"
     case rotate = "rotate"
+    case dpi = "dpi"
+    case audio = "audio"
+    case notifications = "notifications"
+    case forceStop = "force_stop"
     case switchApp = "switch_app"
     case textInput = "text_input"
     case pasteClipboard = "paste_clipboard"
@@ -157,7 +161,9 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
         .back,
         .home,
         .recents,
-        .rotate
+        .rotate,
+        .dpi,
+        .audio
     ]
 
     public var localizedTitle: String {
@@ -170,6 +176,14 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
             return NSLocalizedString("App Switcher", comment: "Floating control item")
         case .rotate:
             return NSLocalizedString("Rotate Display", comment: "Floating control item")
+        case .dpi:
+            return NSLocalizedString("Display DPI", comment: "Floating control item")
+        case .audio:
+            return NSLocalizedString("Window Audio", comment: "Floating control item")
+        case .notifications:
+            return NSLocalizedString("Notifications", comment: "Floating control item")
+        case .forceStop:
+            return NSLocalizedString("Force Stop App", comment: "Floating control item")
         case .switchApp:
             return NSLocalizedString("Switch App", comment: "Floating control item")
         case .textInput:
@@ -197,6 +211,10 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
         case .home: return "house.fill"
         case .recents: return "square.on.square"
         case .rotate: return "rotate.right"
+        case .dpi: return "textformat.size"
+        case .audio: return "speaker.wave.2.fill"
+        case .notifications: return "bell.badge.fill"
+        case .forceStop: return "xmark.octagon.fill"
         case .switchApp: return "square.grid.2x2"
         case .textInput: return "keyboard"
         case .pasteClipboard: return "doc.on.clipboard"
@@ -238,6 +256,8 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let floatingPrimaryItems = "settings.multiwindow.floating.primary_items"
         static let floatingPosRatioX = "settings.multiwindow.floating.pos_ratio_x"
         static let floatingPosRatioY = "settings.multiwindow.floating.pos_ratio_y"
+        static let defaultVirtualDPI = "settings.multiwindow.virtual_display.default_dpi"
+        static let perAppVirtualDPIs = "settings.multiwindow.virtual_display.per_app_dpis"
     }
 
     private let defaults: UserDefaults
@@ -287,6 +307,16 @@ public final class MultiWindowPreferencesStore: ObservableObject {
             let rawList = primaryFloatingControls.map(\.rawValue)
             defaults.set(rawList, forKey: Keys.floatingPrimaryItems)
         }
+    }
+
+    /// Global default virtual display DPI (`0` means Auto tablet/phone density).
+    @Published public var defaultVirtualDisplayDPI: Int {
+        didSet { defaults.set(defaultVirtualDisplayDPI, forKey: Keys.defaultVirtualDPI) }
+    }
+
+    /// Per-app remembered virtual display DPI keyed by `"<packageName>"` (user 0) or `"<packageName>#u<userId>"`.
+    @Published public var perAppVirtualDisplayDPIs: [String: Int] {
+        didSet { defaults.set(perAppVirtualDisplayDPIs, forKey: Keys.perAppVirtualDPIs) }
     }
 
     public var secondaryFloatingControls: [FloatingControlItem] {
@@ -360,6 +390,10 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         } else {
             self.primaryFloatingControls = FloatingControlItem.defaultPrimaryItems
         }
+
+        let storedDefaultDPI = userDefaults.integer(forKey: Keys.defaultVirtualDPI)
+        self.defaultVirtualDisplayDPI = (120...640).contains(storedDefaultDPI) ? storedDefaultDPI : 0
+        self.perAppVirtualDisplayDPIs = (userDefaults.dictionary(forKey: Keys.perAppVirtualDPIs) as? [String: Int]) ?? [:]
     }
 
     public static func sanitizedPrimaryItems(from rawValues: [String]) -> [FloatingControlItem] {
@@ -406,6 +440,52 @@ public final class MultiWindowPreferencesStore: ObservableObject {
             customAppAliases.removeValue(forKey: appID)
         } else {
             customAppAliases[appID] = trimmed
+        }
+    }
+
+    // MARK: - Virtual Display DPI Memory (Per-App & Global Default)
+
+    public static func appDPIKey(packageName: String, userId: Int) -> String {
+        userId == 0 ? packageName : "\(packageName)#u\(userId)"
+    }
+
+    public func customDPI(forPackage packageName: String, userId: Int = 0) -> Int? {
+        let key = Self.appDPIKey(packageName: packageName, userId: userId)
+        if let specific = perAppVirtualDisplayDPIs[key], (120...640).contains(specific) {
+            return specific
+        }
+        if userId != 0, let base = perAppVirtualDisplayDPIs[packageName], (120...640).contains(base) {
+            return base
+        }
+        return nil
+    }
+
+    public func setCustomDPI(_ dpi: Int?, forPackage packageName: String, userId: Int = 0) {
+        let key = Self.appDPIKey(packageName: packageName, userId: userId)
+        if let dpi, (120...640).contains(dpi) {
+            perAppVirtualDisplayDPIs[key] = dpi
+        } else {
+            perAppVirtualDisplayDPIs.removeValue(forKey: key)
+        }
+    }
+
+    /// Resolves the effective DPI override for a virtual app window:
+    /// 1) Per-app remembered DPI -> 2) Global default DPI -> 3) nil (Auto tablet/phone density).
+    public func resolvedPreferredDPI(forPackage packageName: String, userId: Int = 0) -> Int? {
+        if let perApp = customDPI(forPackage: packageName, userId: userId) {
+            return perApp
+        }
+        if (120...640).contains(defaultVirtualDisplayDPI) {
+            return defaultVirtualDisplayDPI
+        }
+        return nil
+    }
+
+    public func setGlobalDefaultDPI(_ dpi: Int?) {
+        if let dpi, (120...640).contains(dpi) {
+            defaultVirtualDisplayDPI = dpi
+        } else {
+            defaultVirtualDisplayDPI = 0
         }
     }
 

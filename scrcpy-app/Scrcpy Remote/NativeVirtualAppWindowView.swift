@@ -114,6 +114,8 @@ public struct NativeVirtualAppWindowView: View {
     @State private var showTextInputSheet: Bool = false
     @State private var pendingInputText: String = ""
     @State private var showAppSwitcherSheet: Bool = false
+    @State private var showDPISheet: Bool = false
+    @State private var showNotificationsSheet: Bool = false
     @State private var hasStartedSession: Bool = false
 
     // Compact draggable floating handle & two-level menu state
@@ -201,8 +203,8 @@ public struct NativeVirtualAppWindowView: View {
                 session.stop()
             }
             .onChange(of: scenePhase) { newPhase in
-                if newPhase == .active && session.state.isStreaming {
-                    session.resetVideo()
+                if newPhase == .active {
+                    session.handleSceneBecameActive()
                 }
             }
         }
@@ -212,6 +214,38 @@ public struct NativeVirtualAppWindowView: View {
         }
         .sheet(isPresented: $showAppSwitcherSheet) {
             inWindowAppSwitcherSheet
+        }
+        .sheet(isPresented: $showDPISheet) {
+            VirtualDisplayDPISheet(session: session, hostWindow: hostWindow)
+        }
+        .sheet(isPresented: $showNotificationsSheet) {
+            let hub = AndroidCompanionHubRegistry.shared.client(forSerial: session.resolvedSerial)
+            DeviceNotificationsSheet(
+                hub: hub,
+                serial: session.resolvedSerial,
+                onOpenAppPackage: { pkg, appName in
+                    showNotificationsSheet = false
+                    let targetPayload = VirtualAppWindowPayload(
+                        sessionID: payload.sessionID,
+                        host: payload.host,
+                        port: payload.port,
+                        packageName: pkg,
+                        appLabel: appName,
+                        deviceDisplayName: payload.deviceDisplayName,
+                        useTailscale: payload.useTailscale,
+                        forceStopBeforeStart: true,
+                        userId: 0
+                    )
+                    MultiWindowVirtualAppOpener.open(payload: targetPayload) { _ in
+                        session.switchApp(
+                            to: RemoteAndroidApp(packageName: pkg, displayName: appName, isSystemApp: false),
+                            forceStop: true
+                        )
+                    }
+                }
+            )
+            .onAppear { hub.retainSubscription() }
+            .onDisappear { hub.releaseSubscription() }
         }
     }
 
@@ -509,14 +543,28 @@ public struct NativeVirtualAppWindowView: View {
         .accessibilityLabel(Text("More Controls"))
     }
 
+    private func effectiveSymbolName(for item: FloatingControlItem) -> String {
+        if item == .audio {
+            return session.audioState.isActive ? "speaker.wave.2.fill" : "speaker.slash.fill"
+        }
+        return item.symbolName
+    }
+
+    private func isControlHighlighted(_ item: FloatingControlItem) -> Bool {
+        if item == .autoFit { return session.isAutoResizeEnabled }
+        if item == .audio { return session.audioState.isActive }
+        return false
+    }
+
     private func floatingControlButton(_ item: FloatingControlItem, compact: Bool) -> some View {
-        let isHighlighted = (item == .autoFit && session.isAutoResizeEnabled)
-        return Image(systemName: item.symbolName)
+        let isHighlighted = isControlHighlighted(item)
+        let activeColor: Color = (item == .audio) ? .green : .cyan
+        return Image(systemName: effectiveSymbolName(for: item))
             .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(isHighlighted ? .cyan : .white)
+            .foregroundColor(isHighlighted ? activeColor : .white)
             .frame(width: compact ? 36 : 40, height: compact ? 36 : 40)
             .background(
-                (isHighlighted ? Color.cyan.opacity(0.22) : Color.white.opacity(0.11)),
+                (isHighlighted ? activeColor.opacity(0.22) : Color.white.opacity(0.11)),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -532,12 +580,13 @@ public struct NativeVirtualAppWindowView: View {
     }
 
     private func floatingSecondaryTile(_ item: FloatingControlItem) -> some View {
-        let isHighlighted = (item == .autoFit && session.isAutoResizeEnabled)
+        let isHighlighted = isControlHighlighted(item)
+        let activeColor: Color = (item == .audio) ? .green : .cyan
         return VStack(spacing: 4) {
-            Image(systemName: item.symbolName)
+            Image(systemName: effectiveSymbolName(for: item))
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(isHighlighted ? .cyan : .white)
-            Text(item.localizedTitle)
+                .foregroundColor(isHighlighted ? activeColor : .white)
+            Text(item == .dpi ? "\(session.activeDPI) DPI" : item.localizedTitle)
                 .font(.system(size: 9, weight: .medium))
                 .foregroundColor(.white.opacity(0.88))
                 .lineLimit(1)
@@ -545,7 +594,7 @@ public struct NativeVirtualAppWindowView: View {
         }
         .frame(width: 64, height: 48)
         .background(
-            (isHighlighted ? Color.cyan.opacity(0.20) : Color.white.opacity(0.09)),
+            (isHighlighted ? activeColor.opacity(0.20) : Color.white.opacity(0.09)),
             in: RoundedRectangle(cornerRadius: 11, style: .continuous)
         )
         .contentShape(Rectangle())
@@ -570,7 +619,7 @@ public struct NativeVirtualAppWindowView: View {
                 .lineLimit(1)
             Spacer(minLength: 4)
             if session.videoSize.width > 0 {
-                Text("\(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · \(session.currentFPS)fps")
+                Text("\(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · \(session.activeDPI)dpi · \(session.currentFPS)fps")
                     .font(.system(size: 9, weight: .medium).monospacedDigit())
                     .foregroundColor(.white.opacity(0.65))
                     .lineLimit(1)
@@ -631,6 +680,17 @@ public struct NativeVirtualAppWindowView: View {
             session.sendAppSwitcher()
         case .rotate:
             session.rotateDisplay(inWindow: hostWindow)
+        case .dpi:
+            collapseFloatingMenu()
+            showDPISheet = true
+        case .audio:
+            session.toggleAudio(inWindow: hostWindow)
+        case .notifications:
+            collapseFloatingMenu()
+            showNotificationsSheet = true
+        case .forceStop:
+            collapseFloatingMenu()
+            session.forceStopCurrentApp(inWindow: hostWindow)
         case .switchApp:
             collapseFloatingMenu()
             showAppSwitcherSheet = true
@@ -736,13 +796,23 @@ public struct NativeVirtualAppWindowView: View {
                 .padding(.top, 4)
 
             case .connecting(let msg):
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .tint(.white)
-                    Text(msg.isEmpty ? NSLocalizedString("Starting virtual window...", comment: "Starting virtual window") : msg)
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.85))
-                        .multilineTextAlignment(.center)
+                VStack(spacing: 10) {
+                    if session.reconnectionPhase.isRecovering {
+                        Label(session.reconnectionPhase.localizedHeadline, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                    }
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                        Text(msg.isEmpty ? NSLocalizedString("Starting virtual window...", comment: "Starting virtual window") : msg)
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                    }
                 }
                 .padding(.top, 4)
 
