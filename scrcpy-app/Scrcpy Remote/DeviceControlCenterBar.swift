@@ -597,7 +597,7 @@ public struct VirtualDisplayDPIOverlay: View {
     @State private var sliderDPI: Double
     @State private var selectedScope: VirtualAppDPISaveScope = .currentApp
     @State private var dockAtTop: Bool = false
-    @State private var livePreviewWorkItem: DispatchWorkItem? = nil
+    @State private var lastAppliedDPI: Int? = nil
 
     private let presets: [(label: String, dpi: Int?)] = [
         (NSLocalizedString("Auto", comment: "Auto DPI preset"), nil),
@@ -642,10 +642,6 @@ public struct VirtualDisplayDPIOverlay: View {
                 sliderDPI = clamped
             }
         }
-        .onDisappear {
-            livePreviewWorkItem?.cancel()
-            livePreviewWorkItem = nil
-        }
     }
 
     private var overlayPanel: some View {
@@ -677,9 +673,29 @@ public struct VirtualDisplayDPIOverlay: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.green.opacity(0.18), in: Capsule())
+                } else if session.supportsHotDPI == false {
+                    Text(NSLocalizedString("Rebuild", comment: "DPI rebuild mode badge"))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
                 }
 
                 Spacer(minLength: 4)
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    session.forceRefreshVideoFrame()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(NSLocalizedString("Refresh Frame", comment: "Force video IDR refresh")))
 
                 Button {
                     ScrcpyHaptics.selectionChanged()
@@ -722,17 +738,14 @@ public struct VirtualDisplayDPIOverlay: View {
                     step: 10,
                     onEditingChanged: { editing in
                         if !editing {
-                            livePreviewWorkItem?.cancel()
                             let target = Int(sliderDPI.rounded())
+                            lastAppliedDPI = target
+                            // Apply once on release so rapid drags never bombard Android apps with repeated wm density reloads.
                             session.applyDPI(target, scope: selectedScope, inWindow: hostWindow, silentToast: true)
                         }
                     }
                 )
                 .tint(.cyan)
-                .onChange(of: sliderDPI) { newValue in
-                    guard session.supportsHotDPI == true else { return }
-                    scheduleHotPreview(dpi: Int(newValue.rounded()))
-                }
 
                 Text("480")
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
@@ -750,11 +763,12 @@ public struct VirtualDisplayDPIOverlay: View {
                         }()
                         Button {
                             ScrcpyHaptics.selectionChanged()
-                            livePreviewWorkItem?.cancel()
                             if let d = preset.dpi {
                                 sliderDPI = Double(d)
+                                lastAppliedDPI = d
                                 session.applyDPI(d, scope: selectedScope, inWindow: hostWindow, silentToast: true)
                             } else {
+                                lastAppliedDPI = nil
                                 session.applyDPI(nil, scope: selectedScope, inWindow: hostWindow, silentToast: true)
                             }
                         } label: {
@@ -787,9 +801,26 @@ public struct VirtualDisplayDPIOverlay: View {
 
                 Button {
                     ScrcpyHaptics.mediumImpact()
-                    livePreviewWorkItem?.cancel()
                     let target = Int(sliderDPI.rounded())
-                    session.applyDPI(target, scope: selectedScope, inWindow: hostWindow, silentToast: false)
+                    lastAppliedDPI = target
+                    session.applyDPI(target, scope: selectedScope, inWindow: hostWindow, silentToast: false, preferRebuild: true)
+                } label: {
+                    Text(NSLocalizedString("Safe Rebuild", comment: "Clean rebuild virtual display at DPI"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.orange.opacity(0.18)))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    ScrcpyHaptics.mediumImpact()
+                    let target = Int(sliderDPI.rounded())
+                    if lastAppliedDPI != target {
+                        lastAppliedDPI = target
+                        session.applyDPI(target, scope: selectedScope, inWindow: hostWindow, silentToast: false)
+                    }
                     onClose()
                 } label: {
                     Text(NSLocalizedString("Done", comment: "Done adjusting DPI"))
@@ -830,15 +861,6 @@ public struct VirtualDisplayDPIOverlay: View {
                 )
         }
         .buttonStyle(.plain)
-    }
-
-    private func scheduleHotPreview(dpi: Int) {
-        livePreviewWorkItem?.cancel()
-        let work = DispatchWorkItem {
-            session.applyDPI(dpi, scope: selectedScope, inWindow: hostWindow, silentToast: true)
-        }
-        livePreviewWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
     }
 }
 

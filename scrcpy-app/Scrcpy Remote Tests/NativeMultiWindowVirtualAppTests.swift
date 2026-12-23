@@ -1148,4 +1148,17 @@ struct NativeMultiWindowVirtualAppTests {
         decoder.invalidate()
         #expect(resetCallbacks == 0)
     }
+
+    @Test func hotDPIWatchdog_validatesVirtualDisplayIdAndDetectsStalledFrames() {
+        #expect(VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(nil) == false)
+        #expect(VirtualDisplayShellControlBuilder.isValidVirtualDisplayId("") == false)
+        #expect(VirtualDisplayShellControlBuilder.isValidVirtualDisplayId("0") == false)
+        #expect(VirtualDisplayShellControlBuilder.isValidVirtualDisplayId("7") == true)
+        #expect(VirtualDisplayShellControlBuilder.isValidVirtualDisplayId("id=12") == true)
+
+        #expect(VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: 100, framesAfter: 100) == true)
+        #expect(VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: 100, framesAfter: 101) == true)
+        #expect(VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: 100, framesAfter: 102) == false)
+        #expect(VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: 100, framesAfter: 150) == false)
+    }
 }

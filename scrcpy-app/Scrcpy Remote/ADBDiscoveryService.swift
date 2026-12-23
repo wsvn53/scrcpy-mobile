@@ -614,6 +614,7 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
 
     private var knownGUIDByHost: [String: String] = [:]
     private var knownIdentityByEndpoint: [String: DeviceIdentity] = [:]
+    private var knownMDNSConnectableHosts: Set<String> = []
 
     func recordPairedDeviceGUID(_ guid: String?, forHost host: String) {
         guard let guid = DeviceIdentityResolver.sanitizeValue(guid) else { return }
@@ -1205,7 +1206,17 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
             $0.hostReal.lowercased() == host.lowercased() && $0.port == "5555"
         }
 
+        // Skip speculative TCP 5555 `adb connect` on hosts already advertising mDNS ADB
+        // (avoids unnecessary offline reconnect storms on Android 11+ wireless debugging devices).
+        stateLock.lock()
+        let hasMDNSForHost = knownMDNSConnectableHosts.contains(host.lowercased())
+        stateLock.unlock()
+        if hasMDNSForHost && !alreadySaved {
+            return
+        }
+
         var isConfirmedADB = alreadySaved
+        var attemptedADBConnect = false
 
         if !isConfirmedADB {
             guard ADBClient.shared().ensureADBLaunched() else { return }
@@ -1222,6 +1233,7 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         }
 
         if !isConfirmedADB {
+            attemptedADBConnect = true
             final class StringOutcomeBox: @unchecked Sendable {
                 private let lock = NSLock()
                 var value: String = ""
@@ -1266,6 +1278,11 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         }
 
         guard isConfirmedADB else {
+            // Immediately disconnect failed speculative endpoints so libadb never spins in a
+            // tight `Connection reset by peer` reconnect loop spamming logs and CPU.
+            if attemptedADBConnect {
+                ADBClient.shared().executeADBCommandAsync(["disconnect", serial]) { _, _ in }
+            }
             print("ℹ️ [ADBDiscovery] Host \(serial) has TCP 5555 open but did not verify as ADB; skipping.")
             return
         }
@@ -1292,6 +1309,14 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
             enriched.adbGUID = cachedGUID
         }
         servicesByKey[enriched.id] = enriched
+        let mdnsHosts = Set(
+            servicesByKey.values
+                .filter { $0.kind.isConnectable && $0.kind != .lanPort5555 }
+                .map { $0.host.lowercased() }
+        )
+        stateLock.lock()
+        knownMDNSConnectableHosts = mdnsHosts
+        stateLock.unlock()
         publishSortedServicesOnMain()
 
         if enriched.kind.isConnectable {

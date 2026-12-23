@@ -722,6 +722,24 @@ public enum VirtualAppReconnectionPhase: Equatable {
 public enum VirtualDisplayShellControlBuilder {
     private static let plausiblePhoneOverrideRange = 320...700
 
+    /// Returns true strictly for non-zero numeric virtual display IDs (protects Display 0).
+    public static func isValidVirtualDisplayId(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let safeId = raw.filter(\.isNumber)
+        return !safeId.isEmpty && safeId != "0"
+    }
+
+    /// Returns true when too few new frames arrived after a hot `wm density -d` + `resetVideo`
+    /// cycle, indicating a stalled or black virtual display that needs self-healing.
+    public static func shouldRecoverAfterHotDPI(
+        framesBefore: UInt64,
+        framesAfter: UInt64,
+        minimumNewFrames: UInt64 = 2
+    ) -> Bool {
+        let delta = framesAfter >= framesBefore ? (framesAfter - framesBefore) : 0
+        return delta < minimumNewFrames
+    }
+
     public static func buildSetDensityCommand(dpi: Int, displayId: String) -> String {
         let clamped = max(120, min(640, dpi))
         let safeId = displayId.filter(\.isNumber)
@@ -899,6 +917,11 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
     private let audioPlayer = NativeVirtualAppAudioPlayer()
     private var explicitOverrideDPI: Int? = nil
+    private var forceNoStopOnNextLaunch: Bool = false
+    private var isDPIOperationInFlight: Bool = false
+    private var pendingDPITarget: (dpi: Int?, scope: VirtualAppDPISaveScope, silentToast: Bool, preferRebuild: Bool)? = nil
+    private weak var lastDPIOverlayWindow: UIWindow? = nil
+    private var dpiWatchdogWorkItem: DispatchWorkItem? = nil
     private var hasEverStreamed: Bool = false
     private var reconnectWorkItem: DispatchWorkItem? = nil
     private var reconnectAttemptCount: Int = 0
@@ -936,6 +959,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         private var videoSize: CGSize = .zero
         private var controlSocket: ADBPOSIXSocket?
         private weak var activeDecoder: NativeHardwareVideoDecoder?
+        private var decodedFrameCount: UInt64 = 0
         private var onDecodedSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
         private var pendingMovePackets: [UInt64: Data] = [:]
         private var moveDrainScheduled = false
@@ -960,6 +984,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let active = (!stopped && generation == expected)
             lock.unlock()
             return active
+        }
+
+        func currentGeneration() -> UInt64 {
+            lock.lock()
+            let g = generation
+            lock.unlock()
+            return g
         }
 
         func setStopped(_ value: Bool) {
@@ -1025,6 +1056,19 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let d = activeDecoder
             lock.unlock()
             return d
+        }
+
+        func incrementDecodedFrameCount() {
+            lock.lock()
+            decodedFrameCount &+= 1
+            lock.unlock()
+        }
+
+        func currentDecodedFrameCount() -> UInt64 {
+            lock.lock()
+            let count = decodedFrameCount
+            lock.unlock()
+            return count
         }
 
         func setSampleBufferHandler(_ handler: ((CMSampleBuffer, Bool) -> Void)?) {
@@ -1324,6 +1368,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         reconnectWorkItem = nil
         resizeDebounceWorkItem?.cancel()
         resizeDebounceWorkItem = nil
+        dpiWatchdogWorkItem?.cancel()
+        dpiWatchdogWorkItem = nil
+        isDPIOperationInFlight = false
+        pendingDPITarget = nil
         audioPlayer.stop()
         if !silent {
             reconnectionPhase = .idle
@@ -1747,6 +1795,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             hwDecoder.onDecodedSampleBuffer = { [weak self] decodedSample in
                 guard let self, self.isGenerationActive(generation) else { return }
                 let shouldFlush = pendingSessionFlush.consume()
+                self.runtimeState.incrementDecodedFrameCount()
                 // Enqueue DIRECTLY on background decode thread — zero MainActor queueing lag!
                 self.runtimeState.deliverSampleBuffer(decodedSample, flushFirst: shouldFlush)
 
@@ -1826,11 +1875,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         hasStartedInitialApp = true
         let pkg = currentPackageName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pkg.isEmpty else { return }
+        let shouldForceStop = forceNoStopOnNextLaunch ? false : payload.forceStopBeforeStart
+        forceNoStopOnNextLaunch = false
         launchAppOnVirtualDisplay(
             packageName: pkg,
             userId: currentUserId,
             launcherActivity: currentLauncherActivity,
-            forceStop: payload.forceStopBeforeStart
+            forceStop: shouldForceStop
         )
     }
 
@@ -2088,16 +2139,25 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: - Live Virtual Display DPI Control (`wm density -d` + Rebuild Fallback)
+    // MARK: - Live Virtual Display DPI Control (Safe Hot Update + Frame Watchdog + Clean Rebuild)
+
+    /// Re-syncs decoder and encoder immediately to clear stalled/black frames without restarting the window.
+    public func forceRefreshVideoFrame() {
+        runtimeState.currentActiveDecoder()?.invalidate()
+        onRequestLayerFlush?()
+        resetVideo()
+    }
 
     /// Applies a new virtual display DPI (`nil` restores Auto tablet/phone density).
-    /// Tries zero-interruption hot update via `wm density <dpi> -d <virtualDisplayId>` first,
-    /// falling back seamlessly to an in-place virtual display rebuild if the OEM blocks it.
+    /// Serializes requests so rapid drags never bombard Android with overlapping `wm density` calls,
+    /// triggers `invalidate() + resetVideo()` after hot updates, and runs a frame watchdog that
+    /// auto-recovers stalled/black screens via task relaunch or clean native `new_display=WxH/DPI` rebuild.
     public func applyDPI(
         _ targetDPI: Int?,
         scope: VirtualAppDPISaveScope,
         inWindow window: UIWindow?,
-        silentToast: Bool = false
+        silentToast: Bool = false,
+        preferRebuild: Bool = false
     ) {
         let prefs = MultiWindowPreferencesStore.shared
         switch scope {
@@ -2119,9 +2179,20 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             isPad: isPad
         )
         explicitOverrideDPI = targetDPI
+        lastDPIOverlayWindow = window
 
         guard state.isStreaming else {
             activeDPI = resolvedDPI
+            return
+        }
+
+        if isDPIOperationInFlight {
+            pendingDPITarget = (targetDPI, scope, silentToast, preferRebuild)
+            return
+        }
+
+        if preferRebuild || supportsHotDPI == false {
+            rebuildForDPI(resolvedDPI: resolvedDPI, inWindow: window, silentToast: silentToast)
             return
         }
 
@@ -2129,57 +2200,160 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let existingVDId = virtualDisplayId
         let listenPort = Int(ADBClient.shared().listenPort)
         guard !serial.isEmpty, listenPort > 0 else {
-            activeDPI = resolvedDPI
-            restart()
+            rebuildForDPI(resolvedDPI: resolvedDPI, inWindow: window, silentToast: silentToast)
             return
         }
 
+        isDPIOperationInFlight = true
         isApplyingDPI = true
+        dpiWatchdogWorkItem?.cancel()
+        dpiWatchdogWorkItem = nil
         if !silentToast {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
 
+        let activeGen = runtimeState.currentGeneration()
+        let framesBeforeChange = runtimeState.currentDecodedFrameCount()
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let vdId = existingVDId ?? Self.resolveVirtualDisplayIdViaSocket(serial: serial, listenPort: listenPort)
             var hotSucceeded = false
-            if let vdId, !vdId.isEmpty {
+            if let vdId, VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(vdId) {
                 let cmd = VirtualDisplayShellControlBuilder.buildSetDensityCommand(dpi: resolvedDPI, displayId: vdId)
                 let output = Self.runShellOutput(serial: serial, listenPort: listenPort, command: cmd, timeoutSeconds: 4.0)
                 hotSucceeded = VirtualDisplayShellControlBuilder.didDensityCommandSucceed(output: output, expectedDPI: resolvedDPI)
             }
 
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.isApplyingDPI = false
+                guard let self, self.isGenerationActive(activeGen) else { return }
+                self.isDPIOperationInFlight = false
                 self.activeDPI = resolvedDPI
-                self.supportsHotDPI = hotSucceeded
+
+                // Drain latest queued target before running watchdog if user picked a newer DPI meanwhile
+                if let next = self.pendingDPITarget {
+                    self.pendingDPITarget = nil
+                    self.isApplyingDPI = false
+                    self.applyDPI(next.dpi, scope: next.scope, inWindow: self.lastDPIOverlayWindow, silentToast: next.silentToast, preferRebuild: next.preferRebuild)
+                    return
+                }
+
                 if hotSucceeded {
-                    if !silentToast {
-                        let msg = String(
-                            format: NSLocalizedString("Virtual display DPI updated to %d", comment: "Hot DPI updated toast"),
-                            resolvedDPI
-                        )
-                        RemoteScreenshotController.showToast(
-                            message: msg,
-                            systemImage: "textformat.size",
-                            tint: .systemGreen,
-                            in: window
-                        )
+                    // Kick SurfaceEncoder & VideoToolbox cleanly after Android finishes display density reconfig.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                        guard let self, self.isGenerationActive(activeGen), self.state.isStreaming else { return }
+                        self.forceRefreshVideoFrame()
                     }
+                    self.scheduleHotDPIFrameWatchdog(
+                        generation: activeGen,
+                        resolvedDPI: resolvedDPI,
+                        vdId: vdId,
+                        framesBefore: framesBeforeChange,
+                        inWindow: window,
+                        silentToast: silentToast
+                    )
                 } else {
-                    let msg = String(
-                        format: NSLocalizedString("Reapplying virtual display at %d DPI...", comment: "Rebuild DPI fallback toast"),
-                        resolvedDPI
-                    )
-                    RemoteScreenshotController.showToast(
-                        message: msg,
-                        systemImage: "arrow.triangle.2.circlepath",
-                        tint: .systemCyan,
-                        in: window
-                    )
-                    self.restart()
+                    self.isApplyingDPI = false
+                    self.supportsHotDPI = false
+                    self.rebuildForDPI(resolvedDPI: resolvedDPI, inWindow: window, silentToast: silentToast)
                 }
             }
+        }
+    }
+
+    private func scheduleHotDPIFrameWatchdog(
+        generation: UInt64,
+        resolvedDPI: Int,
+        vdId: String?,
+        framesBefore: UInt64,
+        inWindow window: UIWindow?,
+        silentToast: Bool
+    ) {
+        dpiWatchdogWorkItem?.cancel()
+        let stage1 = DispatchWorkItem { [weak self] in
+            guard let self, self.isGenerationActive(generation), self.state.isStreaming else { return }
+            let framesNow = self.runtimeState.currentDecodedFrameCount()
+            if !VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: framesBefore, framesAfter: framesNow) {
+                self.isApplyingDPI = false
+                self.supportsHotDPI = true
+                if !silentToast {
+                    RemoteScreenshotController.showToast(
+                        message: String(format: NSLocalizedString("Virtual display DPI updated to %d", comment: "Hot DPI updated toast"), resolvedDPI),
+                        systemImage: "textformat.size",
+                        tint: .systemGreen,
+                        in: window
+                    )
+                }
+                return
+            }
+
+            // Stage 1 self-heal: ensure the app task survived density change and request a fresh IDR keyframe.
+            let serial = self.resolvedSerial
+            let pkg = self.currentPackageName
+            let uid = self.currentUserId
+            let act = self.currentLauncherActivity
+            let listenPort = Int(ADBClient.shared().listenPort)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                if !serial.isEmpty, listenPort > 0, let vdId, VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(vdId), !pkg.isEmpty {
+                    let dump = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys activity activities 2>/dev/null", timeoutSeconds: 3.0)
+                    if VirtualDisplayShellControlBuilder.parseTaskID(forPackage: pkg, displayId: vdId, fromActivitiesDump: dump) == nil {
+                        let relaunch = Self.buildClonedAppLaunchShellCommand(
+                            packageName: pkg,
+                            userId: uid,
+                            launcherActivity: act,
+                            displayId: vdId,
+                            forceStop: false
+                        )
+                        _ = Self.runShellOutput(serial: serial, listenPort: listenPort, command: relaunch, timeoutSeconds: 4.0)
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isGenerationActive(generation), self.state.isStreaming else { return }
+                    self.forceRefreshVideoFrame()
+
+                    // Stage 2: if frames STILL stall after task relaunch + IDR reset, mark hot DPI unsupported
+                    // and fall back to a clean native `new_display=WxH/DPI` rebuild.
+                    let stage2 = DispatchWorkItem { [weak self] in
+                        guard let self, self.isGenerationActive(generation), self.state.isStreaming else { return }
+                        let framesAfterHeal = self.runtimeState.currentDecodedFrameCount()
+                        self.isApplyingDPI = false
+                        if VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: framesBefore, framesAfter: framesAfterHeal) {
+                            self.supportsHotDPI = false
+                            self.rebuildForDPI(resolvedDPI: resolvedDPI, inWindow: window, silentToast: false)
+                        } else {
+                            self.supportsHotDPI = true
+                        }
+                    }
+                    self.dpiWatchdogWorkItem = stage2
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: stage2)
+                }
+            }
+        }
+        dpiWatchdogWorkItem = stage1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: stage1)
+    }
+
+    private func rebuildForDPI(resolvedDPI: Int, inWindow window: UIWindow?, silentToast: Bool) {
+        let viewport = lastViewportPoints
+        let scale = lastViewportScale
+        activeDPI = resolvedDPI
+        isApplyingDPI = false
+        if !silentToast {
+            RemoteScreenshotController.showToast(
+                message: String(
+                    format: NSLocalizedString("Reapplying virtual display at %d DPI...", comment: "Rebuild DPI fallback toast"),
+                    resolvedDPI
+                ),
+                systemImage: "arrow.triangle.2.circlepath",
+                tint: .systemCyan,
+                in: window
+            )
+        }
+        stop(silent: true, skipCachedProcessKill: true)
+        forceNoStopOnNextLaunch = true
+        // Wait briefly so the previous scrcpy-server exits cleanly and frees the hardware encoder slot.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.state == .idle else { return }
+            self.start(initialViewportSizePoints: viewport, scale: scale)
         }
     }
 
