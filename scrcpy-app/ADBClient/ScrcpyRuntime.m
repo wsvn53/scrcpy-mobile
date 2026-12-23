@@ -48,6 +48,120 @@ NSString * const ScrcpyRemoteOrientationChangedNotification = @"ScrcpyRemoteOrie
 // Latest hardware-decoded video frame retained for instant, overlay-free remote screenshots.
 static os_unfair_lock g_latestFrameLock = OS_UNFAIR_LOCK_INIT;
 static CVPixelBufferRef g_latestPixelBuffer = NULL;
+static int g_consecutiveDropCount = 0;
+static int g_totalDropCount = 0;
+
+// Live stream telemetry aggregator for the default (SDL3) mirroring session.
+#define kTelemetrySubmitQueueSize 16
+static os_unfair_lock g_telemetryLock = OS_UNFAIR_LOCK_INIT;
+static int g_telWidth = 0;
+static int g_telHeight = 0;
+static uint64_t g_telTotalFrames = 0;
+static uint64_t g_telWindowFrames = 0;
+static int64_t g_telWindowBytes = 0;
+static uint64_t g_telWindowStartNs = 0;
+static uint64_t g_telLastFrameNs = 0;
+static double g_telFPS = 0.0;
+static double g_telBitrateKbps = 0.0;
+static double g_telEmaFrameIntervalMs = 0.0;
+static double g_telEmaDecodeLatencyMs = 0.0;
+static uint64_t g_telSubmitQueue[kTelemetrySubmitQueueSize];
+static uint32_t g_telSubmitHead = 0;
+static uint32_t g_telSubmitCount = 0;
+
+static uint64_t ScrcpyTelemetryNowNs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+void ScrcpyResetStreamTelemetry(void) {
+    os_unfair_lock_lock(&g_telemetryLock);
+    g_telWidth = 0;
+    g_telHeight = 0;
+    g_telTotalFrames = 0;
+    g_telWindowFrames = 0;
+    g_telWindowBytes = 0;
+    g_telWindowStartNs = 0;
+    g_telLastFrameNs = 0;
+    g_telFPS = 0.0;
+    g_telBitrateKbps = 0.0;
+    g_telEmaFrameIntervalMs = 0.0;
+    g_telEmaDecodeLatencyMs = 0.0;
+    g_telSubmitHead = 0;
+    g_telSubmitCount = 0;
+    os_unfair_lock_unlock(&g_telemetryLock);
+    g_totalDropCount = 0;
+    g_consecutiveDropCount = 0;
+}
+
+void ScrcpyTelemetryOnVideoPacketSubmitted(int packetBytes, uint64_t submitTimeNs) {
+    if (packetBytes <= 0) {
+        return;
+    }
+    os_unfair_lock_lock(&g_telemetryLock);
+    if (g_telWindowStartNs == 0) {
+        g_telWindowStartNs = submitTimeNs;
+    }
+    g_telWindowBytes += packetBytes;
+    if (g_telSubmitCount < kTelemetrySubmitQueueSize) {
+        uint32_t tail = (g_telSubmitHead + g_telSubmitCount) % kTelemetrySubmitQueueSize;
+        g_telSubmitQueue[tail] = submitTimeNs;
+        g_telSubmitCount++;
+    } else {
+        g_telSubmitQueue[g_telSubmitHead] = submitTimeNs;
+        g_telSubmitHead = (g_telSubmitHead + 1) % kTelemetrySubmitQueueSize;
+    }
+    os_unfair_lock_unlock(&g_telemetryLock);
+}
+
+void ScrcpyTelemetryOnVideoFrameDecoded(int width, int height, uint64_t decodeTimeNs) {
+    os_unfair_lock_lock(&g_telemetryLock);
+    if (width > 0 && height > 0) {
+        g_telWidth = width;
+        g_telHeight = height;
+    }
+    g_telTotalFrames++;
+    g_telWindowFrames++;
+
+    if (g_telLastFrameNs > 0 && decodeTimeNs > g_telLastFrameNs) {
+        double intervalMs = (double)(decodeTimeNs - g_telLastFrameNs) / 1e6;
+        if (intervalMs > 0.5 && intervalMs < 1000.0) {
+            g_telEmaFrameIntervalMs = (g_telEmaFrameIntervalMs == 0.0)
+                ? intervalMs
+                : (g_telEmaFrameIntervalMs * 0.8 + intervalMs * 0.2);
+        }
+    }
+    g_telLastFrameNs = decodeTimeNs;
+
+    if (g_telSubmitCount > 0) {
+        uint64_t submitNs = g_telSubmitQueue[g_telSubmitHead];
+        g_telSubmitHead = (g_telSubmitHead + 1) % kTelemetrySubmitQueueSize;
+        g_telSubmitCount--;
+        if (decodeTimeNs >= submitNs) {
+            double decodeMs = (double)(decodeTimeNs - submitNs) / 1e6;
+            if (decodeMs >= 0.05 && decodeMs < 2000.0) {
+                g_telEmaDecodeLatencyMs = (g_telEmaDecodeLatencyMs == 0.0)
+                    ? decodeMs
+                    : (g_telEmaDecodeLatencyMs * 0.75 + decodeMs * 0.25);
+            }
+        }
+    }
+
+    if (g_telWindowStartNs == 0) {
+        g_telWindowStartNs = decodeTimeNs;
+    } else if (decodeTimeNs > g_telWindowStartNs) {
+        double elapsedSec = (double)(decodeTimeNs - g_telWindowStartNs) / 1e9;
+        if (elapsedSec >= 1.0) {
+            g_telFPS = (double)g_telWindowFrames / elapsedSec;
+            g_telBitrateKbps = ((double)g_telWindowBytes * 8.0) / elapsedSec / 1000.0;
+            g_telWindowFrames = 0;
+            g_telWindowBytes = 0;
+            g_telWindowStartNs = decodeTimeNs;
+        }
+    }
+    os_unfair_lock_unlock(&g_telemetryLock);
+}
 
 // Preferred target UIWindowScene for multi-window iPadOS sessions
 static __weak UIWindowScene *g_preferredWindowScene = nil;
@@ -288,8 +402,7 @@ UIImage * _Nullable ScrcpyCaptureLatestADBFrameImage(void) {
 // continuously for kStallBeforeRecoverySeconds. A counter of consecutive drops
 // cannot express that, because its meaning depends on frame rate (5 frames is
 // ~83ms at 60fps but ~200ms at 25fps). Time is the honest unit here.
-static int g_consecutiveDropCount = 0;
-static int g_totalDropCount = 0;
+// moved g_consecutiveDropCount / g_totalDropCount above telemetry reset helper
 static CFAbsoluteTime g_lastRecoveryTime = 0;
 // Throttle for the display-layer-failed log below. The failure status is sticky
 // until the layer is flushed and a frame is accepted again, so without this the
@@ -357,8 +470,45 @@ void ResetScrcpyOrientationTracking(void) {
     lastFrameHeight = 0;
     lastWasLandscape = NO;
     ScrcpyClearLatestVideoFrame();
+    ScrcpyResetStreamTelemetry();
     ScrcpyResetDisplayLayer();
     NSLog(@"📱 [ScrcpyRuntime] Orientation tracking state reset");
+}
+
+BOOL ScrcpyGetLiveStreamTelemetry(int * _Nullable outWidth,
+                                  int * _Nullable outHeight,
+                                  double * _Nullable outFPS,
+                                  double * _Nullable outBitrateKbps,
+                                  double * _Nullable outFrameIntervalMs,
+                                  double * _Nullable outDecodeLatencyMs,
+                                  int * _Nullable outDroppedFrames,
+                                  uint64_t * _Nullable outFrameCount) {
+    uint64_t nowNs = ScrcpyTelemetryNowNs();
+    os_unfair_lock_lock(&g_telemetryLock);
+    BOOL hasFrames = (g_telTotalFrames > 0);
+    int w = g_telWidth;
+    int h = g_telHeight;
+    double fps = g_telFPS;
+    double kbps = g_telBitrateKbps;
+    double frameMs = g_telEmaFrameIntervalMs;
+    double decodeMs = g_telEmaDecodeLatencyMs;
+    uint64_t frames = g_telTotalFrames;
+    if (g_telLastFrameNs > 0 && nowNs > g_telLastFrameNs && (nowNs - g_telLastFrameNs) > 2500000000ULL) {
+        // Stream idle (e.g., static screen or paused): report zero rate cleanly.
+        fps = 0.0;
+        kbps = 0.0;
+    }
+    os_unfair_lock_unlock(&g_telemetryLock);
+
+    if (outWidth) *outWidth = w;
+    if (outHeight) *outHeight = h;
+    if (outFPS) *outFPS = fps;
+    if (outBitrateKbps) *outBitrateKbps = kbps;
+    if (outFrameIntervalMs) *outFrameIntervalMs = frameMs;
+    if (outDecodeLatencyMs) *outDecodeLatencyMs = decodeMs;
+    if (outDroppedFrames) *outDroppedFrames = g_totalDropCount;
+    if (outFrameCount) *outFrameCount = frames;
+    return hasFrames;
 }
 
 BOOL IsRemoteOrientationKnown(void) {

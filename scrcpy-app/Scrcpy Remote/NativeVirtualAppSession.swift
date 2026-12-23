@@ -1352,9 +1352,11 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: longEdge)
         )
         let maxFPSCopy = maxFPS
+        let effectiveDesktopMode = prefs.vdDesktopMode && !forceDisableDesktopModeForSession
+        activeSessionDesktopMode = effectiveDesktopMode
         let compatSnapshot = VirtualDisplayCompatSnapshot(
             vdSystemDecorations: prefs.vdSystemDecorations,
-            vdDesktopMode: prefs.vdDesktopMode,
+            vdDesktopMode: effectiveDesktopMode,
             flexDisplay: prefs.vdFlexDisplayEnabled,
             ignoreVideoEncoderConstraints: prefs.vdIgnoreEncoderConstraints,
             vdDestroyContent: prefs.vdDestroyContentOnClose
@@ -1409,6 +1411,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         resizeDebounceWorkItem = nil
         dpiWatchdogWorkItem?.cancel()
         dpiWatchdogWorkItem = nil
+        appLaunchVerifyWorkItem?.cancel()
+        appLaunchVerifyWorkItem = nil
         stopTransportRTTProbe()
         isDPIOperationInFlight = false
         pendingDPITarget = nil
@@ -1682,6 +1686,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
                     self.recordServerLogLine(trimmed)
+                    if Self.serverLogIndicatesAppLaunchFailure(trimmed) {
+                        NSLog("[NativeVirtualAppSession] App launch error from server log: %@", trimmed)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isGenerationActive(generation) else { return }
+                            self.handleDetectedAppLaunchFailure(reason: trimmed, generation: generation)
+                        }
+                    }
                     if let parsedVDId = ScrcpyV4ServerLaunchConfig.parseVirtualDisplayId(fromServerLogLine: trimmed) {
                         Task { @MainActor [weak self] in
                             guard let self, self.isGenerationActive(generation) else { return }
@@ -1971,6 +1982,59 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     }
 
     private var pendingClonedAppLaunch: (packageName: String, userId: Int, activity: String?, forceStop: Bool)? = nil
+    private var forceDisableDesktopModeForSession = false
+    private var activeSessionDesktopMode = false
+    private var desktopModeFallbackTriggered = false
+    private var desktopModeFallbackAttemptedForPkg: String? = nil
+    private var appLaunchVerifyWorkItem: DispatchWorkItem? = nil
+
+    nonisolated public static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    nonisolated public static func serverLogIndicatesAppLaunchFailure(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        let markers = [
+            "securityexception",
+            "safeactivityoptions",
+            "could not invoke method",
+            "no known display id",
+            "no app found",
+            "cannot create launch intent"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    nonisolated public static func shellOutputIndicatesAMStartFailure(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        guard !lower.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        // Benign informational warning when intent is already foregrounded.
+        if lower.contains("warning: activity not started, intent has been delivered") && !lower.contains("error:") && !lower.contains("exception") {
+            return false
+        }
+        let markers = [
+            "error:",
+            "securityexception",
+            "exception",
+            "does not exist",
+            "unable to resolve",
+            "error type",
+            "failure ["
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    nonisolated public static func shouldFallbackFromDesktopMode(
+        desktopModeActive: Bool,
+        hasTargetPackage: Bool,
+        launchErrorObserved: Bool,
+        taskVisibleOnVirtualDisplay: Bool
+    ) -> Bool {
+        guard desktopModeActive, hasTargetPackage else { return false }
+        return launchErrorObserved || !taskVisibleOnVirtualDisplay
+    }
 
     private func launchInitialAppIfNeeded() {
         guard !hasStartedInitialApp else { return }
@@ -1995,16 +2059,27 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     ) {
         let recentKey = userId == 0 ? packageName : "\(packageName)#u\(userId)"
         RemoteAppLaunchService.shared.recordRecent(packageName: recentKey)
+        appLaunchVerifyWorkItem?.cancel()
+        appLaunchVerifyWorkItem = nil
+        desktopModeFallbackAttemptedForPkg = nil
 
         if userId == 0 {
             sendStartApp(packageName: packageName, forceStop: forceStop)
+            if activeSessionDesktopMode {
+                scheduleDesktopModeLaunchVerification(
+                    packageName: packageName,
+                    userId: 0,
+                    launcherActivity: launcherActivity,
+                    generation: runtimeState.currentGeneration()
+                )
+            }
             return
         }
 
         // Cloned / multi-user app (e.g. user 999 dual WeChat or user 10 work profile):
         // scrcpy's built-in START_APP targets user 0 only, so launch directly onto this
         // window's exact virtualDisplayId via `am start --user <uid> --display <vdId>`.
-        if let vdId = virtualDisplayId, !vdId.isEmpty {
+        if let vdId = virtualDisplayId, VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(vdId) {
             pendingClonedAppLaunch = nil
             launchClonedAppViaAM(
                 packageName: packageName,
@@ -2019,6 +2094,142 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
+    private func handleDetectedAppLaunchFailure(reason: String, generation: UInt64) {
+        let pkg = currentPackageName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pkg.isEmpty else { return }
+
+        if activeSessionDesktopMode && !desktopModeFallbackTriggered {
+            fallbackOutOfDesktopModeAndRestart(packageName: pkg, reason: reason)
+            return
+        }
+
+        // Non-desktop-mode fallback: attempt direct `am start --display <vdId>` once per package.
+        guard desktopModeFallbackAttemptedForPkg != pkg else { return }
+        desktopModeFallbackAttemptedForPkg = pkg
+        if let vdId = virtualDisplayId, VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(vdId) {
+            launchClonedAppViaAM(
+                packageName: pkg,
+                userId: currentUserId,
+                launcherActivity: currentLauncherActivity,
+                displayId: vdId,
+                forceStop: false
+            )
+        } else {
+            let serial = resolvedSerial
+            let listenPort = Int(ADBClient.shared().listenPort)
+            let userId = currentUserId
+            let activity = currentLauncherActivity
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let resolvedVD = Self.resolveVirtualDisplayIdViaSocket(serial: serial, listenPort: listenPort),
+                      VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(resolvedVD) else {
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    guard let self, self.isGenerationActive(generation) else { return }
+                    self.virtualDisplayId = resolvedVD
+                    self.launchClonedAppViaAM(
+                        packageName: pkg,
+                        userId: userId,
+                        launcherActivity: activity,
+                        displayId: resolvedVD,
+                        forceStop: false
+                    )
+                }
+            }
+        }
+    }
+
+    private func scheduleDesktopModeLaunchVerification(
+        packageName: String,
+        userId: Int,
+        launcherActivity: String?,
+        generation: UInt64
+    ) {
+        let serial = resolvedSerial
+        let listenPort = Int(ADBClient.shared().listenPort)
+        guard !serial.isEmpty, listenPort > 0 else { return }
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isGenerationActive(generation), self.activeSessionDesktopMode else { return }
+            let knownVD = self.virtualDisplayId
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let vdId: String?
+                if let knownVD, VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(knownVD) {
+                    vdId = knownVD
+                } else {
+                    vdId = Self.resolveVirtualDisplayIdViaSocket(serial: serial, listenPort: listenPort)
+                }
+                guard let vdId, VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(vdId) else {
+                    return
+                }
+                let dump = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys activity activities 2>/dev/null", timeoutSeconds: 5.0)
+                let taskOnVD = VirtualDisplayShellControlBuilder.parseTaskID(forPackage: packageName, displayId: vdId, fromActivitiesDump: dump) != nil
+                if taskOnVD {
+                    return
+                }
+
+                // Step 1: retry via explicit shell `am start --user <uid> --display <vdId>` (no force-stop)
+                let amCmd = Self.buildClonedAppLaunchShellCommand(
+                    packageName: packageName,
+                    userId: userId,
+                    launcherActivity: launcherActivity,
+                    displayId: vdId,
+                    forceStop: false
+                )
+                let amOut = amCmd.isEmpty ? "Error: invalid displayId" : Self.runShellOutput(serial: serial, listenPort: listenPort, command: amCmd, timeoutSeconds: 6.0)
+                let amFailed = Self.shellOutputIndicatesAMStartFailure(amOut)
+                if !amFailed {
+                    usleep(900_000)
+                    let dump2 = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys activity activities 2>/dev/null", timeoutSeconds: 5.0)
+                    if VirtualDisplayShellControlBuilder.parseTaskID(forPackage: packageName, displayId: vdId, fromActivitiesDump: dump2) != nil {
+                        return
+                    }
+                }
+
+                // Step 2: Android 17 / OEM ROM blocked or ignored app launch in desktop mode -> auto fallback.
+                Task { @MainActor [weak self] in
+                    guard let self, self.isGenerationActive(generation) else { return }
+                    if Self.shouldFallbackFromDesktopMode(
+                        desktopModeActive: self.activeSessionDesktopMode,
+                        hasTargetPackage: !packageName.isEmpty,
+                        launchErrorObserved: amFailed,
+                        taskVisibleOnVirtualDisplay: false
+                    ) && !self.desktopModeFallbackTriggered {
+                        self.fallbackOutOfDesktopModeAndRestart(
+                            packageName: packageName,
+                            reason: amOut.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                    }
+                }
+            }
+        }
+        appLaunchVerifyWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: item)
+    }
+
+    private func fallbackOutOfDesktopModeAndRestart(packageName: String, reason: String) {
+        guard !desktopModeFallbackTriggered else { return }
+        desktopModeFallbackTriggered = true
+        forceDisableDesktopModeForSession = true
+        appLaunchVerifyWorkItem?.cancel()
+        appLaunchVerifyWorkItem = nil
+        NSLog("[NativeVirtualAppSession] Desktop mode blocked launching %@ (%@); falling back to vd_desktop_mode=false", packageName, reason)
+        let viewport = lastViewportPoints
+        let scale = lastViewportScale
+        RemoteScreenshotController.showToast(
+            message: NSLocalizedString("Desktop Mode blocked launching this app; switching to compatible mode...", comment: "Desktop mode fallback toast"),
+            systemImage: "arrow.triangle.2.circlepath",
+            tint: .systemOrange,
+            in: nil
+        )
+        stop(silent: true, skipCachedProcessKill: true)
+        forceNoStopOnNextLaunch = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.state == .idle else { return }
+            self.start(initialViewportSizePoints: viewport, scale: scale)
+        }
+    }
+
     private func launchClonedAppViaAM(
         packageName: String,
         userId: Int,
@@ -2029,16 +2240,27 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let serial = resolvedSerial
         let listenPort = Int(ADBClient.shared().listenPort)
         guard !serial.isEmpty, listenPort > 0 else { return }
+        let cmd = Self.buildClonedAppLaunchShellCommand(
+            packageName: packageName,
+            userId: userId,
+            launcherActivity: launcherActivity,
+            displayId: displayId,
+            forceStop: forceStop
+        )
+        guard !cmd.isEmpty else { return }
+        let gen = runtimeState.currentGeneration()
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            let cmd = Self.buildClonedAppLaunchShellCommand(
-                packageName: packageName,
-                userId: userId,
-                launcherActivity: launcherActivity,
-                displayId: displayId,
-                forceStop: forceStop
-            )
-            _ = Self.runShellCheck(serial: serial, listenPort: listenPort, command: cmd)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let out = Self.runShellOutput(serial: serial, listenPort: listenPort, command: cmd, timeoutSeconds: 8.0)
+            if Self.shellOutputIndicatesAMStartFailure(out) {
+                NSLog("[NativeVirtualAppSession] am start failed for %@ (u%d, d%@): %@", packageName, userId, displayId, out)
+                Task { @MainActor [weak self] in
+                    guard let self, self.isGenerationActive(gen) else { return }
+                    if self.activeSessionDesktopMode && !self.desktopModeFallbackTriggered {
+                        self.fallbackOutOfDesktopModeAndRestart(packageName: packageName, reason: out)
+                    }
+                }
+            }
         }
     }
 
@@ -2049,16 +2271,22 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         displayId: String,
         forceStop: Bool
     ) -> String {
+        guard VirtualDisplayShellControlBuilder.isValidVirtualDisplayId(displayId) else {
+            return ""
+        }
         let safeDisplay = displayId.filter(\.isNumber)
+        let safePkg = packageName.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
+        guard !safePkg.isEmpty else { return "" }
         var parts: [String] = []
         if forceStop {
-            parts.append("am force-stop --user \(userId) \(packageName) 2>/dev/null || true")
+            parts.append("am force-stop --user \(userId) \(safePkg) 2>/dev/null || true")
         }
         if let act = launcherActivity, !act.isEmpty {
-            let component = act.contains("/") ? act : "\(packageName)/\(act)"
-            parts.append("am start --user \(userId) --display \(safeDisplay) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n \(component)")
+            let component = act.contains("/") ? act : "\(safePkg)/\(act)"
+            let quotedComponent = shellSingleQuote(component)
+            parts.append("am start --user \(userId) --display \(safeDisplay) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n \(quotedComponent) 2>&1")
         } else {
-            parts.append("COMP=$(cmd package resolve-activity --brief --user \(userId) \(packageName) 2>/dev/null | tail -n 1); if [ -n \"$COMP\" ] && [ \"$COMP\" != \"No activity found\" ]; then am start --user \(userId) --display \(safeDisplay) -n \"$COMP\"; else am start --user \(userId) --display \(safeDisplay) -p \(packageName) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER; fi")
+            parts.append("COMP=$(cmd package resolve-activity --brief --user \(userId) \(safePkg) 2>/dev/null | tail -n 1); if [ -n \"$COMP\" ] && [ \"$COMP\" != \"No activity found\" ]; then am start --user \(userId) --display \(safeDisplay) -n \"$COMP\" 2>&1; else am start --user \(userId) --display \(safeDisplay) -p \(safePkg) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>&1; fi")
         }
         return parts.joined(separator: "; ")
     }
@@ -2672,7 +2900,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         rttProbeTimer = nil
     }
 
-    nonisolated private static func measureTCPConnectRTTMs(host: String, port: Int, timeoutMs: Int32) -> Double? {
+    nonisolated public static func measureTCPConnectRTTMs(host: String, port: Int, timeoutMs: Int32) -> Double? {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -2802,7 +3030,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds, execute: work)
     }
 
-    private static func runShellOutput(
+    nonisolated private static func runShellOutput(
         serial: String,
         listenPort: Int,
         command: String,
@@ -2979,46 +3207,23 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     }
 
     nonisolated private static func runShellCheck(serial: String, listenPort: Int, command: String) -> Bool {
-        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 8.0) else {
-            return false
-        }
-        defer { sock.close() }
-        do {
-            try sock.switchTransport(serial: serial)
-            try sock.sendADBRequest("shell:\(command)")
-            var out = Data()
-            while let chunk = sock.readChunk(maxBytes: 1024) {
-                out.append(chunk)
-                if out.count > 8192 { break }
-            }
-            let text = String(decoding: out, as: UTF8.self)
-            return text.contains("SCRCPY_SHOT_OK") || !command.contains("SCRCPY_SHOT_OK")
-        } catch {
-            return false
-        }
+        let text = runShellOutput(serial: serial, listenPort: listenPort, command: command, timeoutSeconds: 8.0)
+        return text.contains("SCRCPY_SHOT_OK") || !command.contains("SCRCPY_SHOT_OK")
     }
 
     nonisolated private static func resolveVirtualDisplayIdViaSocket(serial: String, listenPort: Int) -> String? {
-        guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 4.0) else {
-            return nil
+        let sf = runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys SurfaceFlinger --display-id 2>/dev/null", timeoutSeconds: 4.0)
+        if let parsed = AndroidScreenshotCommandBuilder.parseScrcpyVirtualDisplayId(
+            surfaceFlingerOutput: sf,
+            dumpsysDisplayOutput: ""
+        ) {
+            return parsed
         }
-        defer { sock.close() }
-        do {
-            try sock.switchTransport(serial: serial)
-            try sock.sendADBRequest("shell:dumpsys SurfaceFlinger --display-id")
-            var out = Data()
-            while let chunk = sock.readChunk(maxBytes: 4096) {
-                out.append(chunk)
-                if out.count > 65536 { break }
-            }
-            let sf = String(decoding: out, as: UTF8.self)
-            return AndroidScreenshotCommandBuilder.parseScrcpyVirtualDisplayId(
-                surfaceFlingerOutput: sf,
-                dumpsysDisplayOutput: ""
-            )
-        } catch {
-            return nil
-        }
+        let dispDump = runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys display 2>/dev/null", timeoutSeconds: 4.0)
+        return AndroidScreenshotCommandBuilder.parseScrcpyVirtualDisplayId(
+            surfaceFlingerOutput: sf,
+            dumpsysDisplayOutput: dispDump
+        )
     }
 
     private static func parseBitrateString(_ raw: String) -> Int? {

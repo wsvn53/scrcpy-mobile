@@ -27,6 +27,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) UIView *capsuleView;
 @property (nonatomic, strong) UIView *capsuleBackgroundView;
 @property (nonatomic, strong) UIImageView *capsuleHandleIcon;
+@property (nonatomic, strong) UIView *capsuleStatusDot;
+@property (nonatomic, strong) UILabel *capsuleTelemetryLabel;
+@property (nonatomic, strong) UIView *telemetryHeaderView;
+@property (nonatomic, strong) UILabel *telemetryHeaderLine1;
+@property (nonatomic, strong) UILabel *telemetryHeaderLine2;
+@property (nonatomic, strong, nullable) NSTimer *telemetryTimer;
 @property (nonatomic, strong) UIView *menuView;
 @property (nonatomic, strong) UIButton *backButton;
 @property (nonatomic, strong) UIButton *homeButton;

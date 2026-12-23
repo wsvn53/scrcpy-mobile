@@ -118,17 +118,32 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
                                                  selector:@selector(handleNavBarStyleChanged:)
                                                      name:kNotificationNavBarStyleChanged
                                                    object:nil];
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleLiveTelemetryPreferenceChanged:)
+                                                     name:@"ScrcpyLiveTelemetryPreferenceChangedNotification"
+                                                   object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self stopTelemetryMonitoring];
+    [self.telemetryHeaderView removeFromSuperview];
 
     // Clean up gestures
     [self removePinchGesture];
     [self removeDragGesture];
     [self removeTapGesture];
+}
+
+- (void)willMoveToSuperview:(UIView *)newSuperview {
+    [super willMoveToSuperview:newSuperview];
+    if (!newSuperview) {
+        [self stopTelemetryMonitoring];
+        [self.telemetryHeaderView removeFromSuperview];
+    }
 }
 
 - (void)orientationDidChange:(NSNotification *)notification {
@@ -322,9 +337,57 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     self.capsuleHandleIcon.tintColor = [UIColor colorWithWhite:1.0 alpha:1.0];
     self.capsuleHandleIcon.contentMode = UIViewContentModeScaleAspectFit;
 
+    // Live telemetry elements inside collapsed capsule (ADB mirroring mode)
+    self.capsuleStatusDot = [[UIView alloc] initWithFrame:CGRectMake(10, (kCapsuleHeight - 6) / 2.0, 6, 6)];
+    self.capsuleStatusDot.layer.cornerRadius = 3;
+    self.capsuleStatusDot.backgroundColor = [UIColor systemGreenColor];
+    self.capsuleStatusDot.hidden = YES;
+
+    self.capsuleTelemetryLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.capsuleTelemetryLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    self.capsuleTelemetryLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.96];
+    self.capsuleTelemetryLabel.textAlignment = NSTextAlignmentLeft;
+    self.capsuleTelemetryLabel.lineBreakMode = NSLineBreakByClipping;
+    self.capsuleTelemetryLabel.hidden = YES;
+
+    // Expanded telemetry pill rendered just above (or below) the expanded menu bar
+    self.telemetryHeaderView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 260, 38)];
+    self.telemetryHeaderView.layer.cornerRadius = 12;
+    self.telemetryHeaderView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.telemetryHeaderView.clipsToBounds = YES;
+    self.telemetryHeaderView.userInteractionEnabled = NO;
+    self.telemetryHeaderView.hidden = YES;
+    self.telemetryHeaderView.alpha = 0;
+
+    UIVisualEffectView *telEffectView = [self createAdaptiveGlassBackgroundViewWithFrame:self.telemetryHeaderView.bounds
+                                                                            cornerRadius:12
+                                                                             interactive:NO];
+    telEffectView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.telemetryHeaderView addSubview:telEffectView];
+
+    self.telemetryHeaderLine1 = [[UILabel alloc] initWithFrame:CGRectMake(12, 4, 236, 15)];
+    self.telemetryHeaderLine1.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
+    self.telemetryHeaderLine1.textColor = [UIColor whiteColor];
+    self.telemetryHeaderLine1.textAlignment = NSTextAlignmentCenter;
+    self.telemetryHeaderLine1.adjustsFontSizeToFitWidth = YES;
+    self.telemetryHeaderLine1.minimumScaleFactor = 0.78;
+    self.telemetryHeaderLine1.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.telemetryHeaderView addSubview:self.telemetryHeaderLine1];
+
+    self.telemetryHeaderLine2 = [[UILabel alloc] initWithFrame:CGRectMake(12, 19, 236, 14)];
+    self.telemetryHeaderLine2.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightRegular];
+    self.telemetryHeaderLine2.textColor = [UIColor colorWithWhite:1.0 alpha:0.82];
+    self.telemetryHeaderLine2.textAlignment = NSTextAlignmentCenter;
+    self.telemetryHeaderLine2.adjustsFontSizeToFitWidth = YES;
+    self.telemetryHeaderLine2.minimumScaleFactor = 0.78;
+    self.telemetryHeaderLine2.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.telemetryHeaderView addSubview:self.telemetryHeaderLine2];
+
     // Add subviews to capsule view
     [self.capsuleView addSubview:self.capsuleBackgroundView];
     [self.capsuleView addSubview:self.capsuleHandleIcon];
+    [self.capsuleView addSubview:self.capsuleStatusDot];
+    [self.capsuleView addSubview:self.capsuleTelemetryLabel];
     [ScrcpyIPadLayoutBridge installPointerHoverOn:self.capsuleView];
     [self addSubview:self.capsuleView];
 
@@ -587,6 +650,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     self.switchButton.accessibilityIdentifier = kButtonTypeSwitch;
 
     [self updateButtonLayout];
+    [self updateTelemetryMonitoringState];
 }
 
 #pragma mark - Setup Gestures
@@ -693,11 +757,14 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         [UIView animateWithDuration:kAnimationDuration animations:^{
             self.menuView.alpha = 0;
             self.menuView.transform = CGAffineTransformMakeScale(0.5, 0.5);
-            self.capsuleBackgroundView.alpha = kCapsuleAlphaIdle;
+            self.telemetryHeaderView.alpha = 0;
+            self.capsuleBackgroundView.alpha = self.capsuleTelemetryLabel.hidden ? kCapsuleAlphaIdle : 0.65f;
         } completion:^(BOOL finished) {
             self.menuView.hidden = YES;
             self.menuView.transform = CGAffineTransformIdentity;
             [self.menuView removeFromSuperview];
+            self.telemetryHeaderView.hidden = YES;
+            [self.telemetryHeaderView removeFromSuperview];
         }];
 
         [self.maskView hide];
@@ -707,6 +774,10 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         self.menuView.hidden = NO;
         self.menuView.alpha = 0;
         self.menuView.transform = CGAffineTransformMakeScale(0.5, 0.5);
+
+        BOOL showHeader = [self shouldShowExpandedTelemetryHeader];
+        self.telemetryHeaderView.hidden = !showHeader;
+        self.telemetryHeaderView.alpha = 0;
 
         UIWindow *window = [self activeWindow];
         if (!self.maskView && window) {
@@ -719,6 +790,10 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         if (window) {
             [self.maskView showInView:window];
             [window addSubview:self.menuView];
+            if (showHeader) {
+                [window addSubview:self.telemetryHeaderView];
+                [self updateTelemetryHeaderPosition];
+            }
         }
 
         [UIView animateWithDuration:kMenuAnimationDuration
@@ -729,6 +804,9 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
                          animations:^{
             self.menuView.alpha = 1.0;
             self.menuView.transform = CGAffineTransformIdentity;
+            if (showHeader) {
+                self.telemetryHeaderView.alpha = 1.0;
+            }
             self.capsuleBackgroundView.alpha = kCapsuleAlphaExpanded;
         } completion:nil];
     }
@@ -823,7 +901,167 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
         [self updateButtonLayout];
     }
 
+    [self updateTelemetryHeaderPosition];
     [self updateHardwareKeyPanelPositionIfVisible];
+}
+
+#pragma mark - Live Stream Telemetry
+
+- (void)handleLiveTelemetryPreferenceChanged:(NSNotification *)notification {
+    [self updateTelemetryMonitoringState];
+}
+
+- (BOOL)shouldShowExpandedTelemetryHeader {
+    return self.currentDeviceType == ScrcpyDeviceTypeADB &&
+           [ScrcpyMainStreamTelemetryBridge isEnabled] &&
+           self.telemetryHeaderLine1.text.length > 0;
+}
+
+- (void)updateTelemetryMonitoringState {
+    BOOL shouldMonitor = (self.currentDeviceType == ScrcpyDeviceTypeADB) && [ScrcpyMainStreamTelemetryBridge isEnabled];
+    if (shouldMonitor) {
+        if (!self.telemetryTimer) {
+            [[ScrcpyMainStreamTelemetryBridge shared] startRTTProbe];
+            self.telemetryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                                   target:self
+                                                                 selector:@selector(refreshLiveTelemetry)
+                                                                 userInfo:nil
+                                                                  repeats:YES];
+        }
+        [self refreshLiveTelemetry];
+    } else {
+        [self stopTelemetryMonitoring];
+        [self applyCapsuleSize:CGSizeMake(kCapsuleWidth, kCapsuleHeight) showingTelemetry:NO text:nil];
+        self.telemetryHeaderView.hidden = YES;
+        [self.telemetryHeaderView removeFromSuperview];
+    }
+}
+
+- (void)stopTelemetryMonitoring {
+    if (self.telemetryTimer) {
+        [self.telemetryTimer invalidate];
+        self.telemetryTimer = nil;
+    }
+    [[ScrcpyMainStreamTelemetryBridge shared] stopRTTProbe];
+}
+
+- (void)applyCapsuleSize:(CGSize)targetSize showingTelemetry:(BOOL)showing text:(NSString *)text {
+    BOOL sizeChanged = (fabs(self.frame.size.width - targetSize.width) > 1.0 ||
+                        fabs(self.frame.size.height - targetSize.height) > 1.0);
+    if (showing) {
+        self.capsuleHandleIcon.hidden = YES;
+        self.capsuleStatusDot.hidden = NO;
+        self.capsuleTelemetryLabel.hidden = NO;
+        self.capsuleTelemetryLabel.text = text;
+        self.capsuleStatusDot.frame = CGRectMake(10.0, (targetSize.height - 6.0) / 2.0, 6.0, 6.0);
+        self.capsuleTelemetryLabel.frame = CGRectMake(21.0, 0, MAX(0, targetSize.width - 31.0), targetSize.height);
+        if (!self.isExpanded && self.capsuleBackgroundView.alpha < 0.6f) {
+            self.capsuleBackgroundView.alpha = 0.65f;
+        }
+    } else {
+        self.capsuleHandleIcon.hidden = NO;
+        self.capsuleStatusDot.hidden = YES;
+        self.capsuleTelemetryLabel.hidden = YES;
+        self.capsuleTelemetryLabel.text = nil;
+    }
+
+    if (sizeChanged) {
+        CGPoint oldCenter = self.center;
+        CGRect newBounds = CGRectMake(0, 0, targetSize.width, targetSize.height);
+        self.capsuleView.frame = newBounds;
+        self.capsuleBackgroundView.frame = newBounds;
+        for (UIView *sub in self.capsuleBackgroundView.subviews) {
+            sub.frame = newBounds;
+        }
+        self.frame = CGRectMake(oldCenter.x - targetSize.width / 2.0,
+                                oldCenter.y - targetSize.height / 2.0,
+                                targetSize.width,
+                                targetSize.height);
+        [self updatePositionFromRatio];
+    }
+}
+
+- (void)refreshLiveTelemetry {
+    if (self.currentDeviceType != ScrcpyDeviceTypeADB || ![ScrcpyMainStreamTelemetryBridge isEnabled]) {
+        return;
+    }
+
+    int width = 0, height = 0, dropped = 0;
+    double fps = 0.0, bitrateKbps = 0.0, frameIntervalMs = 0.0, decodeLatencyMs = 0.0;
+    uint64_t frameCount = 0;
+    BOOL hasFrames = ScrcpyGetLiveStreamTelemetry(&width, &height, &fps, &bitrateKbps,
+                                                  &frameIntervalMs, &decodeLatencyMs,
+                                                  &dropped, &frameCount);
+    double rttMs = [[ScrcpyMainStreamTelemetryBridge shared] currentRTTMs];
+
+    if (!hasFrames && rttMs <= 0.0) {
+        [self applyCapsuleSize:CGSizeMake(kCapsuleWidth, kCapsuleHeight) showingTelemetry:NO text:nil];
+        return;
+    }
+
+    NSString *compact = [ScrcpyMainStreamTelemetryBridge formatCompactTextWithFps:fps
+                                                                      bitrateKbps:bitrateKbps
+                                                                            rttMs:rttMs
+                                                                  decodeLatencyMs:decodeLatencyMs];
+    NSDictionary *attrs = @{NSFontAttributeName: self.capsuleTelemetryLabel.font};
+    CGFloat textWidth = ceil([compact sizeWithAttributes:attrs].width);
+    CGFloat targetWidth = MIN(220.0, MAX(kCapsuleWidth, 21.0 + textWidth + 11.0));
+    [self applyCapsuleSize:CGSizeMake(targetWidth, kCapsuleHeight) showingTelemetry:YES text:compact];
+
+    self.capsuleStatusDot.backgroundColor = hasFrames ? [UIColor systemGreenColor] : [UIColor systemYellowColor];
+
+    NSString *line1 = [ScrcpyMainStreamTelemetryBridge formatHeaderPrimaryWithWidth:width
+                                                                             height:height
+                                                                                fps:fps
+                                                                        bitrateKbps:bitrateKbps
+                                                                      droppedFrames:dropped];
+    NSString *line2 = [ScrcpyMainStreamTelemetryBridge formatHeaderSecondaryWithDecodeLatencyMs:decodeLatencyMs
+                                                                                frameIntervalMs:frameIntervalMs
+                                                                                          rttMs:rttMs];
+    self.telemetryHeaderLine1.text = line1;
+    self.telemetryHeaderLine2.text = line2;
+    self.telemetryHeaderLine2.hidden = (line2.length == 0);
+
+    if (self.isExpanded) {
+        UIWindow *window = [self activeWindow];
+        if (window && !self.telemetryHeaderView.superview) {
+            [window addSubview:self.telemetryHeaderView];
+        }
+        self.telemetryHeaderView.hidden = NO;
+        self.telemetryHeaderView.alpha = 1.0;
+        [self updateTelemetryHeaderPosition];
+    }
+}
+
+- (void)updateTelemetryHeaderPosition {
+    if (!self.telemetryHeaderView || self.telemetryHeaderView.hidden || !self.telemetryHeaderView.superview) {
+        return;
+    }
+    UIWindow *window = [self activeWindow];
+    if (!window) return;
+
+    BOOL hasLine2 = !self.telemetryHeaderLine2.hidden && self.telemetryHeaderLine2.text.length > 0;
+    CGFloat headerH = hasLine2 ? 38.0 : 24.0;
+    CGFloat maxHeaderW = MIN(MAX(220.0, self.menuView.frame.size.width), window.bounds.size.width - 24.0);
+    CGFloat headerW = MIN(320.0, maxHeaderW);
+
+    CGRect menuFrame = self.menuView.frame;
+    CGFloat x = CGRectGetMidX(menuFrame) - headerW / 2.0;
+    UIEdgeInsets safeInsets = UIEdgeInsetsZero;
+    if (@available(iOS 11.0, *)) {
+        safeInsets = window.safeAreaInsets;
+    }
+    CGFloat y = menuFrame.origin.y - headerH - 6.0;
+    if (y < safeInsets.top + 6.0) {
+        y = CGRectGetMaxY(menuFrame) + 6.0;
+    }
+    CGRect clamped = [ScrcpyIPadLayoutBridge clampedRect:CGRectMake(x, y, headerW, headerH)
+                                            withinBounds:window.bounds
+                                          safeAreaInsets:safeInsets
+                                                  margin:8.0];
+    self.telemetryHeaderView.frame = clamped;
+    self.telemetryHeaderLine1.frame = CGRectMake(12, hasLine2 ? 4 : 4, clamped.size.width - 24, 15);
+    self.telemetryHeaderLine2.frame = CGRectMake(12, 19, clamped.size.width - 24, 14);
 }
 
 #pragma mark - Fade Timer
@@ -836,7 +1074,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
 - (void)fadeCapsule {
     if (!self.isExpanded) {
         [UIView animateWithDuration:kAnimationDuration animations:^{
-            self.capsuleBackgroundView.alpha = kCapsuleAlphaIdle;
+            self.capsuleBackgroundView.alpha = self.capsuleTelemetryLabel.hidden ? kCapsuleAlphaIdle : 0.65f;
         }];
     }
 }
@@ -1199,6 +1437,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     self.capsuleBackgroundView.alpha = kCapsuleAlphaIdle;
 
     [window addSubview:self];
+    [self updateTelemetryMonitoringState];
 }
 
 - (void)updateLayout {
@@ -1299,6 +1538,7 @@ static const CGFloat kDynamicIslandWidth = 100.0f;
     }
 
     [self updateButtonLayout];
+    [self updateTelemetryMonitoringState];
 }
 
 - (NSArray<UIButton *> *)visibleMenuButtons {

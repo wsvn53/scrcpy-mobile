@@ -1249,4 +1249,74 @@ struct NativeMultiWindowVirtualAppTests {
             #expect(freshCache.isFresh(loaded, ttl: 300, now: now.addingTimeInterval(360)) == false)
         }
     }
+
+    @Test func mainStreamTelemetry_encoderProbeHelpers_andDesktopModeAppLaunchFallback() {
+        // 1. Main stream (SDL3) floating bar telemetry formatting
+        #expect(ScrcpyMainStreamTelemetryBridge.formatCompactText(
+            fps: 60.0, bitrateKbps: 8460.0, rttMs: 11.2, decodeLatencyMs: 3.1
+        ) == "60fps · 8.5M · 11ms")
+        #expect(ScrcpyMainStreamTelemetryBridge.formatCompactText(
+            fps: 30.0, bitrateKbps: 0, rttMs: 0, decodeLatencyMs: 4.2
+        ) == "30fps · 4.2ms")
+        #expect(ScrcpyMainStreamTelemetryBridge.formatHeaderPrimary(
+            width: 1080, height: 2400, fps: 60.0, bitrateKbps: 12000.0, droppedFrames: 0
+        ) == "1080×2400 · 60fps · 12.0 Mbps")
+
+        // 2. Encoder probe endpoint normalization & validation
+        #expect(ADBMediaEncoderProbeService.normalizeHost("adb://192.168.1.50") == "192.168.1.50")
+        #expect(ADBMediaEncoderProbeService.normalizeHost("ADB://192.168.1.50/extra") == "192.168.1.50")
+        #expect(ADBMediaEncoderProbeService.normalizeHost("vnc://[fe80::1]") == "fe80::1")
+        #expect(ADBMediaEncoderProbeService.formatSerial(host: "adb://192.168.1.50", port: 41234) == "192.168.1.50:41234")
+        #expect(ADBMediaEncoderProbeService.formatSerial(host: "fe80::1", port: 5555) == "[fe80::1]:5555")
+        #expect(ADBMediaEncoderProbeService.parseValidPort("5555") == 5555)
+        #expect(ADBMediaEncoderProbeService.parseValidPort("0") == nil)
+        #expect(ADBMediaEncoderProbeService.parseValidPort("70000") == nil)
+        #expect(ADBMediaEncoderProbeService.parseValidPort("999999999999") == nil)
+        #expect(ADBMediaEncoderProbeService.connectOutputIndicatesFailure("failed to connect to '192.168.1.50:5555': Connection refused") == true)
+        #expect(ADBMediaEncoderProbeService.connectOutputIndicatesFailure("connected to 192.168.1.50:5555") == false)
+        #expect(ADBMediaEncoderProbeService.connectOutputIndicatesFailure("already connected to 192.168.1.50:5555") == false)
+
+        // 3. Desktop mode app-launch shell quoting, displayId guard, and fallback detection
+        let quotedCmd = NativeVirtualAppSession.buildClonedAppLaunchShellCommand(
+            packageName: "com.example.app",
+            userId: 999,
+            launcherActivity: "com.example.app/.Main$InnerActivity",
+            displayId: "7",
+            forceStop: false
+        )
+        #expect(quotedCmd.contains("-n 'com.example.app/.Main$InnerActivity'"))
+        #expect(quotedCmd.contains("2>&1"))
+        #expect(NativeVirtualAppSession.buildClonedAppLaunchShellCommand(
+            packageName: "com.example.app",
+            userId: 0,
+            launcherActivity: nil,
+            displayId: "",
+            forceStop: false
+        ).isEmpty)
+        #expect(NativeVirtualAppSession.buildClonedAppLaunchShellCommand(
+            packageName: "com.example.app",
+            userId: 0,
+            launcherActivity: nil,
+            displayId: "0",
+            forceStop: false
+        ).isEmpty)
+
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("java.lang.SecurityException: Permission Denial via SafeActivityOptions") == true)
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("Could not invoke method") == true)
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("No known display id for start_app") == true)
+        #expect(NativeVirtualAppSession.serverLogIndicatesAppLaunchFailure("New display: 1920x1080/240 (id=7)") == false)
+
+        #expect(NativeVirtualAppSession.shellOutputIndicatesAMStartFailure("Error type 3\nError: Activity class does not exist.") == true)
+        #expect(NativeVirtualAppSession.shellOutputIndicatesAMStartFailure("Warning: Activity not started, intent has been delivered to currently running top-most instance.") == false)
+
+        #expect(NativeVirtualAppSession.shouldFallbackFromDesktopMode(
+            desktopModeActive: true, hasTargetPackage: true, launchErrorObserved: true, taskVisibleOnVirtualDisplay: false
+        ) == true)
+        #expect(NativeVirtualAppSession.shouldFallbackFromDesktopMode(
+            desktopModeActive: true, hasTargetPackage: true, launchErrorObserved: false, taskVisibleOnVirtualDisplay: true
+        ) == false)
+        #expect(NativeVirtualAppSession.shouldFallbackFromDesktopMode(
+            desktopModeActive: false, hasTargetPackage: true, launchErrorObserved: true, taskVisibleOnVirtualDisplay: false
+        ) == false)
+    }
 }

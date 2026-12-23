@@ -936,6 +936,28 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         return nil
     }
 
+    /// 返回普通投屏 RTT 探测目标（仅非本地回环 ADB 会话返回有效主机；Tailscale 本地回环返回 nil 避免显示虚假 <1ms）。
+    @objc func activeTelemetryHost() -> String? {
+        guard let session = currentSession, session.deviceType == .adb else { return nil }
+        guard let actual = actualHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !actual.isEmpty,
+              actual != "127.0.0.1",
+              actual != "localhost",
+              actual != "::1" else {
+            return nil
+        }
+        return actual
+    }
+
+    @objc func activeTelemetryPort() -> Int {
+        guard let portStr = actualPort?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let port = Int(portStr),
+              port > 0, port <= 65535 else {
+            return 0
+        }
+        return port
+    }
+
     /// 清除当前会话信息
     func clearCurrentSession(clearPendingAction: Bool = true) {
         let wasConnected = currentSession != nil

@@ -498,7 +498,7 @@ struct SessionCreateView: View {
                             sessionModel.adbOptions.videoCodec = newValue
                         }
                         // navigation with link to baidu.com
-                        if hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || portInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !canProbeIdentity {
                             HStack {
                                 Text("Video Encoder")
                                 Spacer()
@@ -506,11 +506,18 @@ struct SessionCreateView: View {
                                     .foregroundColor(.secondary)
                             }
                             .foregroundColor(.secondary)
-                        } else {
+                        } else if let validPort = ADBMediaEncoderProbeService.parseValidPort(portInput) {
                             NavigationLink(destination: VideoEncoderSelectionView(
                                 selectedEncoder: $sessionModel.adbOptions.videoEncoder,
-                                host: hostInput.trimmingCharacters(in: .whitespacesAndNewlines),
-                                port: Int(portInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 5555
+                                probeContext: ADBMediaEncoderProbeContext(
+                                    sessionId: sessionModel.id,
+                                    sessionName: sessionModel.sessionName,
+                                    rawHost: hostInput,
+                                    port: validPort,
+                                    useTailscale: sessionModel.useTailscale,
+                                    canonicalDeviceKey: sessionModel.effectiveCanonicalDeviceKey,
+                                    discoveryServiceName: sessionModel.discoveryServiceName
+                                )
                             )) {
                                 HStack {
                                     Text("Video Encoder")
@@ -554,7 +561,7 @@ struct SessionCreateView: View {
                             .onChange(of: selectedAudioBuffer) { newValue in
                                 sessionModel.adbOptions.audioBuffer = newValue.rawValue
                             }
-                            if hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || portInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if !canProbeIdentity {
                                 HStack {
                                     Text("Audio Encoder")
                                     Spacer()
@@ -562,11 +569,18 @@ struct SessionCreateView: View {
                                         .foregroundColor(.secondary)
                                 }
                                 .foregroundColor(.secondary)
-                            } else {
+                            } else if let validPort = ADBMediaEncoderProbeService.parseValidPort(portInput) {
                                 NavigationLink(destination: AudioEncoderSelectionView(
                                     selectedEncoder: $sessionModel.adbOptions.audioEncoder,
-                                    host: hostInput.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    port: Int(portInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 5555
+                                    probeContext: ADBMediaEncoderProbeContext(
+                                        sessionId: sessionModel.id,
+                                        sessionName: sessionModel.sessionName,
+                                        rawHost: hostInput,
+                                        port: validPort,
+                                        useTailscale: sessionModel.useTailscale,
+                                        canonicalDeviceKey: sessionModel.effectiveCanonicalDeviceKey,
+                                        discoveryServiceName: sessionModel.discoveryServiceName
+                                    )
                                 )) {
                                     HStack {
                                         Text("Audio Encoder")
@@ -1115,10 +1129,11 @@ struct VideoEncoderSelectionView: View {
     @State private var encoders: [ADBMediaEncoder] = []
     @State private var errorMessage: String?
     @State private var showingError = false
-    
-    // Get host and port from the session model - we need to pass these in
-    let host: String
-    let port: Int
+    @State private var resolvedTargetText: String = ""
+    @State private var emptyResultMessage: String?
+    @State private var activeRequestID = UUID()
+
+    let probeContext: ADBMediaEncoderProbeContext
     
     var body: some View {
         Group {
@@ -1129,8 +1144,8 @@ struct VideoEncoderSelectionView: View {
                     Text("Detecting Video Encoders...")
                         .font(.headline)
                     Text(String(
-                        format: NSLocalizedString("Connecting to %@:%d", comment: "Connecting to host:port"),
-                        host, port
+                        format: NSLocalizedString("Connecting to %@", comment: "Connecting to endpoint"),
+                        resolvedTargetText.isEmpty ? ADBMediaEncoderProbeService.formatSerial(host: probeContext.rawHost, port: probeContext.port) : resolvedTargetText
                     ))
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -1175,7 +1190,7 @@ struct VideoEncoderSelectionView: View {
                     
                     if !encoders.isEmpty {
                         Section(header: Text("已检测到的编码器（硬件优先 · 软编沉底）")) {
-                            ForEach(encoders, id: \.encoderName) { encoder in
+                            ForEach(encoders, id: \.self) { encoder in
                                 let info = ADBVideoEncoderAnnotation.describe(
                                     encoderName: encoder.encoderName,
                                     mediaType: encoder.mediaType
@@ -1215,11 +1230,17 @@ struct VideoEncoderSelectionView: View {
                                 .cornerRadius(8)
                             }
                         }
+                    } else if let emptyResultMessage {
+                        Section {
+                            Text(emptyResultMessage)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
                     
                     Section {
                         Button("Refresh Encoders") {
-                            detectEncoders()
+                            detectEncoders(forceRefresh: true)
                         }
                         .disabled(isLoading)
                     }
@@ -1238,51 +1259,59 @@ struct VideoEncoderSelectionView: View {
         .alert("Detection Failed", isPresented: $showingError) {
             Button("OK") { }
             Button("Retry") {
-                detectEncoders()
+                detectEncoders(forceRefresh: true)
             }
         } message: {
             Text(errorMessage ?? NSLocalizedString("Failed to detect encoders", comment: "Fallback detection error message"))
         }
         .onAppear {
-            detectEncoders()
+            detectEncoders(forceRefresh: false)
         }
     }
     
-    private func detectEncoders() {
+    private func detectEncoders(forceRefresh: Bool) {
+        let reqID = UUID()
+        activeRequestID = reqID
         isLoading = true
         errorMessage = nil
-        
-        let detector = ADBMediaDetector()
-        detector.detectMediaCodecs(forHost: host, port: Int32(port)) { success, error in
-            DispatchQueue.main.async {
-                isLoading = false
-                
-                if success {
-                    // Filter to video encoders and sort: hardware encoders first, software encoders last.
-                    encoders = detector.mediaEncoders
-                        .filter { encoder in
-                            encoder.mediaType.lowercased().hasPrefix("video/")
+        emptyResultMessage = nil
+
+        ADBMediaEncoderProbeService.shared.probeEncoders(
+            context: probeContext,
+            forceRefresh: forceRefresh,
+            onTargetResolved: { serial in
+                guard activeRequestID == reqID else { return }
+                resolvedTargetText = serial
+            }
+        ) { result in
+            guard activeRequestID == reqID else { return }
+            isLoading = false
+            switch result {
+            case .success(let probeResult):
+                resolvedTargetText = probeResult.resolvedSerial
+                let videoEncoders = probeResult.encoders
+                    .filter { $0.mediaType.lowercased().hasPrefix("video/") }
+                    .sorted { lhs, rhs in
+                        let leftInfo = ADBVideoEncoderAnnotation.describe(encoderName: lhs.encoderName, mediaType: lhs.mediaType)
+                        let rightInfo = ADBVideoEncoderAnnotation.describe(encoderName: rhs.encoderName, mediaType: rhs.mediaType)
+                        if leftInfo.sortRank != rightInfo.sortRank {
+                            return leftInfo.sortRank < rightInfo.sortRank
                         }
-                        .sorted { lhs, rhs in
-                            let leftInfo = ADBVideoEncoderAnnotation.describe(encoderName: lhs.encoderName, mediaType: lhs.mediaType)
-                            let rightInfo = ADBVideoEncoderAnnotation.describe(encoderName: rhs.encoderName, mediaType: rhs.mediaType)
-                            if leftInfo.sortRank != rightInfo.sortRank {
-                                return leftInfo.sortRank < rightInfo.sortRank
-                            }
-                            return lhs.encoderName.localizedCaseInsensitiveCompare(rhs.encoderName) == .orderedAscending
-                        }
-                } else {
-                    var fullErrorMessage = error?.localizedDescription ?? NSLocalizedString("Failed to detect encoders. Please check your connection and try again.", comment: "Detection failure default message")
-                    
-                    // Add raw ADB output for diagnostic purposes
-                    if let nsError = error as NSError?,
-                       let adbOutput = nsError.userInfo["ADBOutput"] as? String {
-                        fullErrorMessage += "\n\n" + NSLocalizedString("Diagnostic info:", comment: "Label for additional diagnostic information") + "\n\(adbOutput)"
+                        return lhs.encoderName.localizedCaseInsensitiveCompare(rhs.encoderName) == .orderedAscending
                     }
-                    
-                    errorMessage = fullErrorMessage
-                    showingError = true
+                encoders = videoEncoders
+                if videoEncoders.isEmpty {
+                    emptyResultMessage = probeResult.rawOutputEmpty
+                        ? NSLocalizedString("No response from device. Please check your connection and try again.", comment: "Empty encoder dump")
+                        : NSLocalizedString("Connected, but no video encoders were returned by this device.", comment: "No video encoders")
                 }
+            case .failure(let error):
+                var fullErrorMessage = error.localizedDescription
+                if let adbOutput = error.diagnosticOutput {
+                    fullErrorMessage += "\n\n" + NSLocalizedString("Diagnostic info:", comment: "Label for additional diagnostic information") + "\n\(adbOutput)"
+                }
+                errorMessage = fullErrorMessage
+                showingError = true
             }
         }
     }
@@ -1295,9 +1324,11 @@ struct AudioEncoderSelectionView: View {
     @State private var encoders: [ADBMediaEncoder] = []
     @State private var errorMessage: String?
     @State private var showingError = false
-    
-    let host: String
-    let port: Int
+    @State private var resolvedTargetText: String = ""
+    @State private var emptyResultMessage: String?
+    @State private var activeRequestID = UUID()
+
+    let probeContext: ADBMediaEncoderProbeContext
     
     var body: some View {
         Group {
@@ -1308,8 +1339,8 @@ struct AudioEncoderSelectionView: View {
                     Text("Detecting Audio Encoders...")
                         .font(.headline)
                     Text(String(
-                        format: NSLocalizedString("Connecting to %@:%d", comment: "Connecting to host:port"),
-                        host, port
+                        format: NSLocalizedString("Connecting to %@", comment: "Connecting to endpoint"),
+                        resolvedTargetText.isEmpty ? ADBMediaEncoderProbeService.formatSerial(host: probeContext.rawHost, port: probeContext.port) : resolvedTargetText
                     ))
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -1350,7 +1381,7 @@ struct AudioEncoderSelectionView: View {
                     
                     if !encoders.isEmpty {
                         Section(header: Text("Detected Audio Encoders")) {
-                            ForEach(encoders, id: \.encoderName) { encoder in
+                            ForEach(encoders, id: \.self) { encoder in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(encoder.encoderName)
@@ -1383,11 +1414,17 @@ struct AudioEncoderSelectionView: View {
                                 .cornerRadius(8)
                             }
                         }
+                    } else if let emptyResultMessage {
+                        Section {
+                            Text(emptyResultMessage)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
                     
                     Section {
                         Button("Refresh Encoders") {
-                            detectEncoders()
+                            detectEncoders(forceRefresh: true)
                         }
                         .disabled(isLoading)
                     }
@@ -1406,42 +1443,50 @@ struct AudioEncoderSelectionView: View {
         .alert("Detection Failed", isPresented: $showingError) {
             Button("OK") { }
             Button("Retry") {
-                detectEncoders()
+                detectEncoders(forceRefresh: true)
             }
         } message: {
             Text(errorMessage ?? NSLocalizedString("Failed to detect encoders", comment: "Fallback detection error message"))
         }
         .onAppear {
-            detectEncoders()
+            detectEncoders(forceRefresh: false)
         }
     }
     
-    private func detectEncoders() {
+    private func detectEncoders(forceRefresh: Bool) {
+        let reqID = UUID()
+        activeRequestID = reqID
         isLoading = true
         errorMessage = nil
-        
-        let detector = ADBMediaDetector()
-        detector.detectMediaCodecs(forHost: host, port: Int32(port)) { success, error in
-            DispatchQueue.main.async {
-                isLoading = false
-                
-                if success {
-                    // Filter to only show audio encoders (mediaType starts with "audio/")
-                    encoders = detector.mediaEncoders.filter { encoder in
-                        encoder.mediaType.lowercased().hasPrefix("audio/")
-                    }
-                } else {
-                    var fullErrorMessage = error?.localizedDescription ?? NSLocalizedString("Failed to detect encoders. Please check your connection and try again.", comment: "Detection failure default message")
-                    
-                    // Add raw ADB output for diagnostic purposes
-                    if let nsError = error as NSError?,
-                       let adbOutput = nsError.userInfo["ADBOutput"] as? String {
-                        fullErrorMessage += "\n\n" + NSLocalizedString("Diagnostic info:", comment: "Label for additional diagnostic information") + "\n\(adbOutput)"
-                    }
-                    
-                    errorMessage = fullErrorMessage
-                    showingError = true
+        emptyResultMessage = nil
+
+        ADBMediaEncoderProbeService.shared.probeEncoders(
+            context: probeContext,
+            forceRefresh: forceRefresh,
+            onTargetResolved: { serial in
+                guard activeRequestID == reqID else { return }
+                resolvedTargetText = serial
+            }
+        ) { result in
+            guard activeRequestID == reqID else { return }
+            isLoading = false
+            switch result {
+            case .success(let probeResult):
+                resolvedTargetText = probeResult.resolvedSerial
+                let audioEncoders = probeResult.encoders.filter { $0.mediaType.lowercased().hasPrefix("audio/") }
+                encoders = audioEncoders
+                if audioEncoders.isEmpty {
+                    emptyResultMessage = probeResult.rawOutputEmpty
+                        ? NSLocalizedString("No response from device. Please check your connection and try again.", comment: "Empty encoder dump")
+                        : NSLocalizedString("Connected, but no audio encoders were returned by this device.", comment: "No audio encoders")
                 }
+            case .failure(let error):
+                var fullErrorMessage = error.localizedDescription
+                if let adbOutput = error.diagnosticOutput {
+                    fullErrorMessage += "\n\n" + NSLocalizedString("Diagnostic info:", comment: "Label for additional diagnostic information") + "\n\(adbOutput)"
+                }
+                errorMessage = fullErrorMessage
+                showingError = true
             }
         }
     }

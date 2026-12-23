@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <stdint.h>
 #import "ScrcpyClientWrapper.h"
 
 // Notification posted when remote device orientation changes
@@ -53,6 +54,17 @@ UIWindowScene * _Nullable ScrcpyGetPreferredWindowScene(void);
 UIWindow * _Nullable ScrcpyResolveSDLUIWindow(void);
 void ScrcpyResetDisplayLayer(void);
 void ScrcpySyncDisplayLayerFrame(CGRect targetBounds);
+
+// Live stream telemetry for the default (SDL3) mirroring session.
+void ScrcpyResetStreamTelemetry(void);
+BOOL ScrcpyGetLiveStreamTelemetry(int * _Nullable outWidth,
+                                  int * _Nullable outHeight,
+                                  double * _Nullable outFPS,
+                                  double * _Nullable outBitrateKbps,
+                                  double * _Nullable outFrameIntervalMs,
+                                  double * _Nullable outDecodeLatencyMs,
+                                  int * _Nullable outDroppedFrames,
+                                  uint64_t * _Nullable outFrameCount);
 
 // Remote screen frame capture (VNC mode, remote framebuffer only — never includes iOS overlays).
 UIImage * _Nullable VNCRuntimeCaptureLatestFrameImage(void);

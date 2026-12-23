@@ -133,6 +133,10 @@ public struct MultiWindowAndLauncherSettingsView: View {
                         Text(NSLocalizedString("Enable \"Show System Decorations\" above first (required by scrcpy v5.2).", comment: "Why desktop mode is disabled"))
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                    } else if prefs.vdDesktopMode {
+                        Text(NSLocalizedString("Best for desktop launcher windows. Some Android 17 / OEM ROMs block direct app launches; this app will automatically fall back to compatible mode if blocked.", comment: "Desktop mode compatibility note"))
+                            .font(.caption2)
+                            .foregroundColor(.orange)
                     }
                 }
                 Toggle(NSLocalizedString("Destroy App Task on Close", comment: "VD destroy content toggle"), isOn: $prefs.vdDestroyContentOnClose)

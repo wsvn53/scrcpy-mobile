@@ -34,6 +34,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)detectMediaCodecsForHost:(NSString *)host port:(int)port completion:(void(^)(BOOL success, NSError * _Nullable error))completion;
 
+/// Parses raw `dumpsys media.player` output directly into `mediaDecoders` / `mediaEncoders`.
+- (void)parseMediaCodecsFromOutput:(NSString *)output;
+
 /// Manually remove duplicate codecs from the detected arrays (useful for refreshing data)
 - (void)removeDuplicateCodecs;
 
