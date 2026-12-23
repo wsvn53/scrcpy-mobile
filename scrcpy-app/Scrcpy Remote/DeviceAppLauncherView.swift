@@ -344,6 +344,8 @@ public struct DeviceAppLauncherView: View {
     @State private var inlinePresentedPayload: VirtualAppWindowPayload? = nil
     @State private var recentPackages: [String] = RemoteAppLaunchService.shared.recentPackages
     @State private var showLauncherSettingsSheet: Bool = false
+    @State private var showActiveWindowsSheet: Bool = false
+    @State private var loadGeneration: UInt64 = 0
     @State private var renamingApp: RemoteAndroidApp? = nil
     @State private var renameDraftText: String = ""
     @AppStorage("launcher.dragTipDismissed") private var dragTipDismissed: Bool = false
@@ -540,6 +542,10 @@ public struct DeviceAppLauncherView: View {
             }
             .navigationViewStyle(StackNavigationViewStyle())
         }
+        .sheet(isPresented: $showActiveWindowsSheet) {
+            ActiveVirtualWindowsSheet()
+                .adaptiveIPadSheetSizing()
+        }
         .fullScreenCover(item: $inlinePresentedPayload) { payload in
             NativeVirtualAppWindowView(
                 payload: payload,
@@ -548,6 +554,7 @@ public struct DeviceAppLauncherView: View {
                     inlinePresentedPayload = nil
                 }
             )
+            .id(payload.windowInstanceID)
         }
     }
 
@@ -611,12 +618,21 @@ public struct DeviceAppLauncherView: View {
                         Spacer()
 
                         if windowTracker.activeCount > 0 && !isSwitchMode {
-                            Label(
-                                String(format: NSLocalizedString("%d Active Windows", comment: "Active virtual windows count"), windowTracker.activeCount),
-                                systemImage: "macwindow.on.rectangle"
-                            )
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.accentColor)
+                            Button {
+                                ScrcpyHaptics.lightImpact()
+                                showActiveWindowsSheet = true
+                            } label: {
+                                Label(
+                                    String(format: NSLocalizedString("%d Active Windows", comment: "Active virtual windows count"), windowTracker.activeCount),
+                                    systemImage: "macwindow.on.rectangle"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 4)
@@ -1066,6 +1082,8 @@ public struct DeviceAppLauncherView: View {
     }
 
     private func loadApps(forceRefresh: Bool) {
+        loadGeneration &+= 1
+        let activeLoadGen = loadGeneration
         isLoading = true
         errorMessage = nil
 
@@ -1082,14 +1100,20 @@ public struct DeviceAppLauncherView: View {
                let netInfo = await SessionNetworking.shared.getConnectionInfo(for: saved) {
                 effectiveSerial = "\(netInfo.host):\(netInfo.port)"
             }
+            guard await MainActor.run(body: { activeLoadGen == self.loadGeneration }) else { return }
             await MainActor.run {
                 self.resolvedSerial = effectiveSerial
+            }
+
+            if forceRefresh {
+                AndroidCompanionBridge.shared.resetFailureBackoff(for: effectiveSerial)
             }
 
             DispatchQueue.global(qos: .userInitiated).async {
                 let adb = ADBClient.shared()
                 guard adb.ensureADBLaunched() else {
                     DispatchQueue.main.async {
+                        guard activeLoadGen == self.loadGeneration else { return }
                         self.isLoading = false
                         self.errorMessage = NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error")
                     }
@@ -1131,6 +1155,7 @@ public struct DeviceAppLauncherView: View {
                 ), !companionResult.apps.isEmpty {
                     let includeSys = capturedShowSystemApps || MultiWindowPreferencesStore.shared.showSystemAppsByDefault
                     DispatchQueue.main.async {
+                        guard activeLoadGen == self.loadGeneration else { return }
                         self.isLoading = false
                         self.detectedUsers = companionResult.users
                         self.apps = companionResult.apps
@@ -1156,6 +1181,7 @@ public struct DeviceAppLauncherView: View {
                 ), !helperResult.apps.isEmpty {
                     let includeSys = capturedShowSystemApps || MultiWindowPreferencesStore.shared.showSystemAppsByDefault
                     DispatchQueue.main.async {
+                        guard activeLoadGen == self.loadGeneration else { return }
                         self.isLoading = false
                         self.detectedUsers = helperResult.users
                         self.apps = helperResult.apps
@@ -1313,6 +1339,7 @@ public struct DeviceAppLauncherView: View {
                 }
 
                 DispatchQueue.main.async {
+                    guard activeLoadGen == self.loadGeneration else { return }
                     self.isLoading = false
                     self.detectedUsers = users
                     if allApps.isEmpty {

@@ -72,6 +72,10 @@ extern "C" int adb_recover_local_daemon_on_port(int port) {
     }
 
     const std::string spec = "tcp:" + std::to_string(port);
+    const char *envPrevPort = getenv("ANDROID_ADB_SERVER_PORT");
+    const std::string prevSpec = (envPrevPort && envPrevPort[0] != '\0')
+        ? ("tcp:" + std::string(envPrevPort))
+        : spec;
 
     // Tier 1: Hot-rebind the smartsocket directly on the running fdevent_loop thread.
     struct RebindState {
@@ -84,7 +88,7 @@ extern "C" int adb_recover_local_daemon_on_port(int port) {
     auto state = std::make_shared<RebindState>();
 
     try {
-        fdevent_run_on_looper([state, spec]() {
+        fdevent_run_on_looper([state, spec, prevSpec]() {
             bool ok = false;
             std::string err;
             try {
@@ -100,6 +104,12 @@ extern "C" int adb_recover_local_daemon_on_port(int port) {
                 if (status == INSTALL_STATUS_OK) {
                     enable_server_sockets();
                     ok = true;
+                } else if (prevSpec != spec) {
+                    // Roll back previous listener spec so we never strand an active server without a smartsocket.
+                    std::string rollbackErr;
+                    if (install_listener(prevSpec, "*smartsocket*", nullptr, 0, nullptr, &rollbackErr) == INSTALL_STATUS_OK) {
+                        enable_server_sockets();
+                    }
                 }
             } catch (const std::exception &e) {
                 err = e.what() ? e.what() : "std::exception";
@@ -116,8 +126,9 @@ extern "C" int adb_recover_local_daemon_on_port(int port) {
             state->cv.notify_all();
         });
 
+        // Allow generous headroom (1500ms) for a waking iOS fdevent_loop before resorting to Tier 2.
         std::unique_lock<std::mutex> lk(state->mu);
-        bool finished = state->cv.wait_for(lk, std::chrono::milliseconds(600), [&state]() {
+        bool finished = state->cv.wait_for(lk, std::chrono::milliseconds(1500), [&state]() {
             return state->completed;
         });
 
@@ -137,7 +148,8 @@ extern "C" int adb_recover_local_daemon_on_port(int port) {
         NSLog(@"⚠️ [ADBDaemonRecovery] fdevent_run_on_looper threw unknown exception");
     }
 
-    // Tier 2: Old looper thread did not respond within 600ms (likely exited). Relaunch cleanly.
+    // Tier 2: Old looper thread did not respond within 1500ms (likely exited). Relaunch cleanly.
+    NSLog(@"⚠️ [ADBDaemonRecovery] fdevent_loop unresponsive for 1500ms; relaunching local ADB server on %s", spec.c_str());
     try {
         clear_listener_list();
         adb_update_client_port_spec(port);

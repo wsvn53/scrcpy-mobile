@@ -67,6 +67,7 @@ private struct DedicatedVirtualAppSceneHostView: View {
                         self.payload = nil
                     }
                 )
+                .id(payload.windowInstanceID)
             } else {
                 ZStack {
                     Color.black.ignoresSafeArea()
@@ -105,6 +106,7 @@ private struct SceneRootRouterView: View {
                         dedicatedVirtualAppPayload = nil
                     }
                 )
+                .id(payload.windowInstanceID)
             } else {
                 ZStack {
                     MainHubSceneActivationConfigurator()

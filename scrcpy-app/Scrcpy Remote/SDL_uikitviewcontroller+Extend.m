@@ -34,6 +34,15 @@ static CGSize g_lastKnownViewSize = {0, 0};
 // SDL_HINT_IOS_HIDE_HOME_INDICATOR rather than redeclaring it here.
 @end
 
+// Weak wrapper box so associated-object storage never leaves a dangling unsafe-unretained
+// UIWindow pointer when a window deallocates before SDL_uikitviewcontroller.
+@interface ScrcpyWeakUIWindowBox : NSObject
+@property (nonatomic, weak, nullable) UIWindow *window;
+@end
+
+@implementation ScrcpyWeakUIWindowBox
+@end
+
 @implementation SDL_uikitviewcontroller (Extend)
 
 // Key for menuView associated object
@@ -45,7 +54,7 @@ static char isSyncingWindowLayoutKey;
 static char observedWindowKey;
 static void *kSDLWindowBoundsKVOContext = &kSDLWindowBoundsKVOContext;
 
-#pragma mark - Method Swizzling for Orientation Control
+#pragma mark - Method Swizzling for Orientation Control & Safe KVO Cleanup
 
 + (void)load {
     static dispatch_once_t onceToken;
@@ -74,8 +83,58 @@ static void *kSDLWindowBoundsKVOContext = &kSDLWindowBoundsKVOContext;
             method_exchangeImplementations(originalMethod, swizzledMethod);
         }
 
-        NSLog(@"📱 [SDL_uikitviewcontroller] Method swizzling completed for supportedInterfaceOrientations");
+        // Safely swizzle dealloc so we detach KVO without shadowing SDL3's own dealloc.
+        SEL deallocSelector = NSSelectorFromString(@"dealloc");
+        SEL swizzledDeallocSelector = @selector(scrcpy_safeDealloc);
+        Method origDealloc = class_getInstanceMethod(class, deallocSelector);
+        Method newDealloc = class_getInstanceMethod(class, swizzledDeallocSelector);
+        if (origDealloc && newDealloc) {
+            BOOL didAddDealloc = class_addMethod(class,
+                                                 deallocSelector,
+                                                 method_getImplementation(newDealloc),
+                                                 method_getTypeEncoding(newDealloc));
+            if (didAddDealloc) {
+                class_replaceMethod(class,
+                                    swizzledDeallocSelector,
+                                    method_getImplementation(origDealloc),
+                                    method_getTypeEncoding(origDealloc));
+            } else {
+                method_exchangeImplementations(origDealloc, newDealloc);
+            }
+        }
+
+        // Swizzle viewWillDisappear: to detach window KVO before window teardown.
+        SEL disappearSelector = @selector(viewWillDisappear:);
+        SEL swizzledDisappearSelector = @selector(scrcpy_viewWillDisappear:);
+        Method origDisappear = class_getInstanceMethod(class, disappearSelector);
+        Method newDisappear = class_getInstanceMethod(class, swizzledDisappearSelector);
+        if (origDisappear && newDisappear) {
+            BOOL didAddDisappear = class_addMethod(class,
+                                                   disappearSelector,
+                                                   method_getImplementation(newDisappear),
+                                                   method_getTypeEncoding(newDisappear));
+            if (didAddDisappear) {
+                class_replaceMethod(class,
+                                    swizzledDisappearSelector,
+                                    method_getImplementation(origDisappear),
+                                    method_getTypeEncoding(origDisappear));
+            } else {
+                method_exchangeImplementations(origDisappear, newDisappear);
+            }
+        }
+
+        NSLog(@"📱 [SDL_uikitviewcontroller] Method swizzling completed for orientation & safe KVO cleanup");
     });
+}
+
+- (void)scrcpy_viewWillDisappear:(BOOL)animated {
+    [self detachWindowBoundsObserver];
+    [self scrcpy_viewWillDisappear:animated];
+}
+
+- (void)scrcpy_safeDealloc {
+    [self detachWindowBoundsObserver];
+    [self scrcpy_safeDealloc];
 }
 
 - (UIInterfaceOrientationMask)scrcpy_supportedInterfaceOrientations {
@@ -141,8 +200,12 @@ static void *kSDLWindowBoundsKVOContext = &kSDLWindowBoundsKVOContext;
     objc_setAssociatedObject(self, &isSyncingWindowLayoutKey, @(syncing), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-- (UIWindow *)observedBoundsWindow {
+- (nullable ScrcpyWeakUIWindowBox *)observedBoundsWindowBox {
     return objc_getAssociatedObject(self, &observedWindowKey);
+}
+
+- (UIWindow *)observedBoundsWindow {
+    return [self observedBoundsWindowBox].window;
 }
 
 - (void)attachWindowBoundsObserverIfNeeded {
@@ -161,12 +224,15 @@ static void *kSDLWindowBoundsKVOContext = &kSDLWindowBoundsKVOContext;
               forKeyPath:@"frame"
                  options:NSKeyValueObservingOptionNew
                  context:kSDLWindowBoundsKVOContext];
-        objc_setAssociatedObject(self, &observedWindowKey, win, OBJC_ASSOCIATION_ASSIGN);
+        ScrcpyWeakUIWindowBox *box = [[ScrcpyWeakUIWindowBox alloc] init];
+        box.window = win;
+        objc_setAssociatedObject(self, &observedWindowKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
 
 - (void)detachWindowBoundsObserver {
-    UIWindow *currentObserved = [self observedBoundsWindow];
+    ScrcpyWeakUIWindowBox *box = [self observedBoundsWindowBox];
+    UIWindow *currentObserved = box.window;
     if (currentObserved) {
         @try {
             [currentObserved removeObserver:self forKeyPath:@"bounds" context:kSDLWindowBoundsKVOContext];
@@ -174,7 +240,10 @@ static void *kSDLWindowBoundsKVOContext = &kSDLWindowBoundsKVOContext;
         } @catch (NSException *exception) {
             NSLog(@"⚠️ [SDL_uikitviewcontroller] Ignored KVO detach exception: %@", exception);
         }
-        objc_setAssociatedObject(self, &observedWindowKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
+    if (box) {
+        box.window = nil;
+        objc_setAssociatedObject(self, &observedWindowKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
 

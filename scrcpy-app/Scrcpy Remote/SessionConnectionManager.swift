@@ -954,17 +954,17 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         // Stop remote camera streaming, SCMC control link, and dismiss PiP overlay cleanly when session disconnects.
         RemoteCameraOverlayController.shared.handleScrcpySessionDisconnected()
 
-        // Reset Virtual Desktop adapter, cached display layer, and multi-window scene lock
+        // Reset Virtual Desktop adapter, cached display layer, and multi-window scene lock.
+        // Keep shared silent-audio keep-alive running if independent virtual app windows remain open.
         VirtualDisplayWindowAdapter.shared.resetSession()
         ScrcpyResetDisplayLayer()
         activeSceneID = nil
         Task { @MainActor in
             MultiWindowSceneCoordinator.shared.markStreamingStopped()
+            if NativeVirtualAppWindowTracker.shared.activeCount == 0 {
+                BackgroundKeepAliveManager.shared.sessionDisconnected()
+            }
         }
-
-        // Stop the silent-audio keep-alive engine if it was running —
-        // there is nothing left to keep alive once the session is gone.
-        BackgroundKeepAliveManager.shared.sessionDisconnected()
 
         // 当没有已连接的session时,清除保存的上次连接session
         // 避免下次重连了上次成功过但已经主动断开过的连接
@@ -1089,9 +1089,13 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             )
         }
         
-        // 清理端口转发
+        // Clean up Tailscale forwarding only if no independent virtual app windows remain active.
         if isUsingTailscale {
-            SessionNetworking.shared.stopAllForwarding()
+            Task { @MainActor in
+                if NativeVirtualAppWindowTracker.shared.activeCount == 0 {
+                    SessionNetworking.shared.stopAllForwarding()
+                }
+            }
         }
 
         // 主动同步 Live Activity 状态并结束（在后台计时器断开时不会收到状态通知）

@@ -321,35 +321,40 @@ public final class AndroidCompanionHubClient: ObservableObject {
     private final class StreamStateBox: @unchecked Sendable {
         private let lock = NSLock()
         private var running = false
+        private var generation: UInt64 = 0
         private var socket: ADBPOSIXSocket? = nil
 
-        func startIfNeeded() -> Bool {
+        func startNewGeneration() -> UInt64? {
             lock.lock()
             defer { lock.unlock() }
-            if running { return false }
+            if running { return nil }
             running = true
-            return true
+            generation &+= 1
+            return generation
         }
 
         func stopAndTakeSocket() -> ADBPOSIXSocket? {
             lock.lock()
             defer { lock.unlock() }
             running = false
+            generation &+= 1
             let s = socket
             socket = nil
             return s
         }
 
-        func isRunning() -> Bool {
+        func isActive(generation expected: UInt64) -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            return running
+            return running && generation == expected
         }
 
-        func setSocket(_ sock: ADBPOSIXSocket?) {
+        func setSocket(_ sock: ADBPOSIXSocket?, forGeneration expected: UInt64) -> Bool {
             lock.lock()
+            defer { lock.unlock() }
+            guard running && generation == expected else { return false }
             socket = sock
-            lock.unlock()
+            return true
         }
 
         func clearSocketIfMatching(_ sock: ADBPOSIXSocket) {
@@ -364,15 +369,57 @@ public final class AndroidCompanionHubClient: ObservableObject {
     private let ioQueue = DispatchQueue(label: "com.scrcpy.remote.companion.hub", qos: .utility)
     private let streamBox = StreamStateBox()
     private var subscriberCount: Int = 0
+    private var isAppInBackground: Bool = false
     private var attemptedSilentPermissionGrant: Bool = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private static let maxConsecutiveFailures = 5
 
     public init(serial: String) {
         self.serial = serial
+        self.isAppInBackground = (UIApplication.shared.applicationState == .background)
+        let bg = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleEnteredBackground()
+            }
+        }
+        let fg = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWillEnterForeground()
+            }
+        }
+        lifecycleObservers = [bg, fg]
+    }
+
+    deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        streamBox.stopAndTakeSocket()?.close()
+    }
+
+    private func handleEnteredBackground() {
+        isAppInBackground = true
+        stopSubscriptionLoop()
+    }
+
+    private func handleWillEnterForeground() {
+        isAppInBackground = false
+        if subscriberCount > 0 {
+            startSubscriptionLoop()
+        }
     }
 
     public func retainSubscription() {
         subscriberCount += 1
-        if subscriberCount == 1 {
+        if subscriberCount == 1 && !isAppInBackground {
             startSubscriptionLoop()
         }
     }
@@ -385,51 +432,80 @@ public final class AndroidCompanionHubClient: ObservableObject {
     }
 
     public func forceReconnect() {
+        AndroidCompanionBridge.shared.resetFailureBackoff(for: serial)
         stopSubscriptionLoop()
-        if subscriberCount > 0 {
+        if subscriberCount > 0 && !isAppInBackground {
             startSubscriptionLoop()
         }
     }
 
     private func startSubscriptionLoop() {
-        guard streamBox.startIfNeeded() else { return }
+        guard let gen = streamBox.startNewGeneration() else { return }
         let targetSerial = serial
         let box = streamBox
         ioQueue.async { [weak self] in
-            self?.runSubscribeLoop(serial: targetSerial, box: box)
+            self?.runSubscribeLoop(serial: targetSerial, generation: gen, box: box)
         }
     }
 
     private func stopSubscriptionLoop() {
         let sock = streamBox.stopAndTakeSocket()
-        sock?.close()
+        if let sock {
+            DispatchQueue.global(qos: .utility).async {
+                sock.close()
+            }
+        }
         isConnected = false
     }
 
-    private nonisolated func runSubscribeLoop(serial: String, box: StreamStateBox) {
-        var backoffMs: UInt32 = 800
-        while box.isRunning() {
+    /// Interruptible sleep so `stopSubscriptionLoop()` exits promptly instead of stalling for seconds.
+    private nonisolated static func sleepInterruptible(milliseconds: UInt32, box: StreamStateBox, generation: UInt64) {
+        let sliceMs: UInt32 = 100
+        var elapsed: UInt32 = 0
+        while elapsed < milliseconds && box.isActive(generation: generation) {
+            let step = min(sliceMs, milliseconds - elapsed)
+            usleep(step * 1000)
+            elapsed += step
+        }
+    }
+
+    private nonisolated func runSubscribeLoop(serial: String, generation: UInt64, box: StreamStateBox) {
+        var backoffMs: UInt32 = 2_000
+        var consecutiveFailures = 0
+
+        while box.isActive(generation: generation) {
             let adb = ADBClient.shared()
             guard adb.ensureADBLaunched() else {
-                usleep(1_500_000)
+                consecutiveFailures += 1
+                if consecutiveFailures >= Self.maxConsecutiveFailures { break }
+                Self.sleepInterruptible(milliseconds: 2_500, box: box, generation: generation)
                 continue
             }
             let listenPort = Int(adb.listenPort)
 
             guard AndroidCompanionBridge.shared.ensureCompanionReady(serial: serial, listenPort: listenPort) != nil else {
+                consecutiveFailures += 1
+                let note = AndroidCompanionBridge.shared.lastStatusNote
                 DispatchQueue.main.async { [weak self] in
                     self?.isConnected = false
-                    self?.lastStatusMessage = AndroidCompanionBridge.shared.lastStatusNote
+                    self?.lastStatusMessage = note
                 }
-                usleep(backoffMs * 1000)
-                backoffMs = min(backoffMs * 2, 6000)
+                if consecutiveFailures >= Self.maxConsecutiveFailures {
+                    break
+                }
+                Self.sleepInterruptible(milliseconds: backoffMs, box: box, generation: generation)
+                backoffMs = min(backoffMs * 2, 30_000)
                 continue
             }
 
+            guard box.isActive(generation: generation) else { break }
+
             // Connect long-lived SUBSCRIBE stream on `localabstract:scrcpy_companion`
-            guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 12.0) else {
-                usleep(backoffMs * 1000)
-                backoffMs = min(backoffMs * 2, 6000)
+            guard let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 8.0) else {
+                consecutiveFailures += 1
+                if consecutiveFailures >= Self.maxConsecutiveFailures { break }
+                Self.sleepInterruptible(milliseconds: backoffMs, box: box, generation: generation)
+                backoffMs = min(backoffMs * 2, 30_000)
                 continue
             }
 
@@ -437,9 +513,15 @@ public final class AndroidCompanionHubClient: ObservableObject {
                 try sock.switchTransport(serial: serial)
                 try sock.sendADBRequest("localabstract:\(AndroidCompanionProtocol.socketName)")
                 try sock.writeAll(Data("SUBSCRIBE\n".utf8))
+                // Clear read timeout so the idle SUBSCRIBE stream never drops every 12 seconds!
+                sock.setReadTimeout(seconds: 0)
 
-                box.setSocket(sock)
-                backoffMs = 800
+                guard box.setSocket(sock, forGeneration: generation) else {
+                    sock.close()
+                    break
+                }
+                backoffMs = 2_000
+                consecutiveFailures = 0
 
                 DispatchQueue.main.async { [weak self] in
                     self?.isConnected = true
@@ -447,23 +529,30 @@ public final class AndroidCompanionHubClient: ObservableObject {
                 }
 
                 var remainder = ""
-                while box.isRunning() {
+                while box.isActive(generation: generation) {
                     guard let chunk = sock.readChunk(maxBytes: 32_768) else { break }
                     let text = String(decoding: chunk, as: UTF8.self)
                     let combined = remainder + text
                     let lines = combined.components(separatedBy: "\n")
                     remainder = lines.last ?? ""
 
+                    var events: [CompanionHubEvent] = []
                     for line in lines.dropLast() {
                         if let event = CompanionHubProtocolParser.parseEventLine(line) {
-                            DispatchQueue.main.async { [weak self] in
-                                self?.applyEvent(event)
+                            events.append(event)
+                        }
+                    }
+                    if !events.isEmpty {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            for event in events {
+                                self.applyEvent(event)
                             }
                         }
                     }
                 }
             } catch {
-                // Fall through to cleanup & reconnect
+                consecutiveFailures += 1
             }
 
             sock.close()
@@ -473,9 +562,12 @@ public final class AndroidCompanionHubClient: ObservableObject {
                 self?.isConnected = false
             }
 
-            if box.isRunning() {
-                usleep(backoffMs * 1000)
-                backoffMs = min(backoffMs * 2, 5000)
+            if consecutiveFailures >= Self.maxConsecutiveFailures {
+                break
+            }
+            if box.isActive(generation: generation) {
+                Self.sleepInterruptible(milliseconds: backoffMs, box: box, generation: generation)
+                backoffMs = min(backoffMs * 2, 30_000)
             }
         }
     }

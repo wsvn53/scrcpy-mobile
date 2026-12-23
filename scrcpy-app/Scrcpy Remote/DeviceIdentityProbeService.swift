@@ -353,13 +353,28 @@ final class DeviceIdentityProbeService: @unchecked Sendable {
     }
 
     private func executeADBWithTimeout(_ args: [String], timeout: TimeInterval) -> ADBExecOutcome {
+        final class OutcomeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var output: String = ""
+            var code: Int32 = -1
+            func set(output: String, code: Int32) {
+                lock.lock()
+                self.output = output
+                self.code = code
+                lock.unlock()
+            }
+            func get() -> (String, Int32) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (output, code)
+            }
+        }
+
         let semaphore = DispatchSemaphore(value: 0)
-        var capturedOutput: String = ""
-        var capturedCode: Int32 = -1
+        let box = OutcomeBox()
 
         ADBClient.shared().executeADBCommandAsync(args) { output, returnCode in
-            capturedOutput = output ?? ""
-            capturedCode = returnCode
+            box.set(output: output ?? "", code: returnCode)
             semaphore.signal()
         }
 
@@ -368,6 +383,7 @@ final class DeviceIdentityProbeService: @unchecked Sendable {
             print("⏱️ [DeviceIdentityProbe] Timed out waiting for adb \(args.first ?? "")")
             return .timedOut
         }
+        let (capturedOutput, capturedCode) = box.get()
         return .completed(output: capturedOutput, returnCode: capturedCode)
     }
 

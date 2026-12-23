@@ -502,7 +502,14 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
     private var serviceKindByObjectID: [ObjectIdentifier: ADBDiscoveryKind] = [:]
     private var servicesByKey: [String: DiscoveredADBService] = [:]
     private var hasStartedOnce = false
+    private let lanScanTokenLock = NSLock()
     private var activeLANScanToken = UUID()
+
+    private func setActiveLANScanToken(_ token: UUID) {
+        lanScanTokenLock.lock()
+        activeLANScanToken = token
+        lanScanTokenLock.unlock()
+    }
     private var recentBannerDismissWorkItem: DispatchWorkItem?
 
     private override init() {
@@ -530,7 +537,7 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.stopBonjourBrowsingOnMain()
-            self.activeLANScanToken = UUID()
+            self.setActiveLANScanToken(UUID())
             self.isScanningLAN = false
         }
     }
@@ -875,7 +882,7 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
             }
 
             let token = UUID()
-            self.activeLANScanToken = token
+            self.setActiveLANScanToken(token)
             self.isScanningLAN = true
             self.lastLANScanNote = nil
 
@@ -914,7 +921,7 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
 
                 if openHosts.isEmpty {
                     DispatchQueue.main.async {
-                        guard self.activeLANScanToken == token else { return }
+                        guard self.isTokenActive(token) else { return }
                         self.isScanningLAN = false
                         self.lastScanDate = Date()
                     }
@@ -928,7 +935,7 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
                         self.verifyAndRegisterLAN5555Host(host)
                     }
                     DispatchQueue.main.async {
-                        guard self.activeLANScanToken == token else { return }
+                        guard self.isTokenActive(token) else { return }
                         self.isScanningLAN = false
                         self.lastScanDate = Date()
                     }
@@ -938,13 +945,9 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
     }
 
     private func isTokenActive(_ token: UUID) -> Bool {
-        if Thread.isMainThread {
-            return activeLANScanToken == token
-        }
-        var active = false
-        DispatchQueue.main.sync {
-            active = (self.activeLANScanToken == token)
-        }
+        lanScanTokenLock.lock()
+        let active = (activeLANScanToken == token)
+        lanScanTokenLock.unlock()
         return active
     }
 
@@ -962,29 +965,56 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
 
         if !isConfirmedADB {
             guard ADBClient.shared().ensureADBLaunched() else { return }
+            let listenPort = Int(ADBClient.shared().listenPort)
+
+            // First check lock-free over direct local ADB smartsocket in case transport is already attached
+            if listenPort > 0,
+               let probe = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 1.5) {
+                defer { probe.close() }
+                if (try? probe.switchTransport(serial: serial)) != nil {
+                    isConfirmedADB = true
+                }
+            }
+        }
+
+        if !isConfirmedADB {
+            final class StringOutcomeBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var value: String = ""
+                func set(_ newValue: String) {
+                    lock.lock()
+                    value = newValue
+                    lock.unlock()
+                }
+                func get() -> String {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return value
+                }
+            }
 
             let connectSem = DispatchSemaphore(value: 0)
-            var connectOutput = ""
+            let connectBox = StringOutcomeBox()
             ADBClient.shared().executeADBCommandAsync(["connect", serial]) { output, _ in
-                connectOutput = output ?? ""
+                connectBox.set(output ?? "")
                 connectSem.signal()
             }
             _ = connectSem.wait(timeout: .now() + 2.5)
 
-            let lowerConnect = connectOutput.lowercased()
+            let lowerConnect = connectBox.get().lowercased()
             if lowerConnect.contains("connected to") || lowerConnect.contains("already connected") {
                 isConfirmedADB = true
             } else {
                 // Double-check `adb devices -l` (covers unauthorized devices waiting for Android consent)
                 let listSem = DispatchSemaphore(value: 0)
-                var listOutput = ""
+                let listBox = StringOutcomeBox()
                 ADBClient.shared().executeADBCommandAsync(["devices", "-l"]) { output, _ in
-                    listOutput = output ?? ""
+                    listBox.set(output ?? "")
                     listSem.signal()
                 }
                 _ = listSem.wait(timeout: .now() + 2.0)
 
-                let state = DeviceIdentityResolver.parseADBDeviceState(listOutput, matchingSerial: serial)
+                let state = DeviceIdentityResolver.parseADBDeviceState(listBox.get(), matchingSerial: serial)
                 if state == .device || state == .unauthorized {
                     isConfirmedADB = true
                 }

@@ -1047,33 +1047,156 @@ class SessionManager {
     
     private let sessionKey = "scrcpy.sessions"
     private let migrationKey = "scrcpy.migration.completed"
+
+    // Thread-safe in-memory snapshot + serial background persistence queue.
+    // Prevents synchronous iCloud Keychain (`SecItemDelete`/`SecItemAdd`) IPC calls
+    // on the main thread that triggered 5.0s 0x8BADF00D watchdog kills.
+    private let cacheLock = NSLock()
+    private let persistenceQueue = DispatchQueue(label: "com.scrcpy.remote.sessionmanager.persistence", qos: .utility)
+    private var cachedSessionsData: Data? = nil
+    private var hasLoadedSessionsFromKeychain = false
+    private var pendingSessionsWriteData: Data? = nil
+    private var hasPendingSessionsDelete = false
+    private var isSessionsFlushScheduled = false
+    private var cachedMigrationProcessed: Bool? = nil
     
     private init() {
         keychain.synchronizable = true
         checkAndPerformMigration()
     }
+
+    /// Ensures the in-memory snapshot is populated once from Keychain.
+    /// Returns the snapshot `Data` (or `nil` when no sessions are stored).
+    private func readSessionsDataSnapshot() -> Data? {
+        cacheLock.lock()
+        if hasLoadedSessionsFromKeychain {
+            let data = cachedSessionsData
+            cacheLock.unlock()
+            return data
+        }
+        cacheLock.unlock()
+
+        // Serialize initial Keychain fetch behind pending writes so order is strictly preserved.
+        let loaded: Data? = persistenceQueue.sync {
+            keychain.getData(sessionKey)
+        }
+
+        cacheLock.lock()
+        if !hasLoadedSessionsFromKeychain {
+            cachedSessionsData = loaded
+            hasLoadedSessionsFromKeychain = true
+        }
+        let result = cachedSessionsData
+        cacheLock.unlock()
+        return result
+    }
+
+    /// Immediately updates the in-memory snapshot and schedules a coalesced background
+    /// Keychain write without ever blocking the caller (especially the main thread).
+    private func writeSessionsDataAsync(_ data: Data?) {
+        cacheLock.lock()
+        cachedSessionsData = data
+        hasLoadedSessionsFromKeychain = true
+        if let data {
+            pendingSessionsWriteData = data
+            hasPendingSessionsDelete = false
+        } else {
+            pendingSessionsWriteData = nil
+            hasPendingSessionsDelete = true
+        }
+        let shouldSchedule = !isSessionsFlushScheduled
+        if shouldSchedule {
+            isSessionsFlushScheduled = true
+        }
+        cacheLock.unlock()
+
+        if shouldSchedule {
+            persistenceQueue.async { [weak self] in
+                self?.drainPendingSessionPersistence()
+            }
+        }
+    }
+
+    private func drainPendingSessionPersistence() {
+        while true {
+            cacheLock.lock()
+            let dataToWrite = pendingSessionsWriteData
+            let shouldDelete = hasPendingSessionsDelete
+            pendingSessionsWriteData = nil
+            hasPendingSessionsDelete = false
+            if dataToWrite == nil && !shouldDelete {
+                isSessionsFlushScheduled = false
+                cacheLock.unlock()
+                return
+            }
+            cacheLock.unlock()
+
+            if shouldDelete {
+                keychain.delete(sessionKey)
+            } else if let dataToWrite {
+                keychain.set(dataToWrite, forKey: sessionKey)
+            }
+        }
+    }
+
+    /// Waits for queued background Keychain writes to complete (useful for tests).
+    func flushPersistenceForTesting(timeout: TimeInterval = 5.0) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        persistenceQueue.async {
+            sem.signal()
+        }
+        return sem.wait(timeout: .now() + timeout) == .success
+    }
+
+    /// Sets `migrationKey` asynchronously off the main thread.
+    private func setMigrationProcessedAsync(_ processed: Bool) {
+        cacheLock.lock()
+        cachedMigrationProcessed = processed
+        cacheLock.unlock()
+        persistenceQueue.async { [weak self] in
+            guard let self else { return }
+            self.keychain.set(processed, forKey: self.migrationKey)
+        }
+    }
+
+    private func isMigrationProcessed() -> Bool {
+        cacheLock.lock()
+        if let cached = cachedMigrationProcessed {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        let value = persistenceQueue.sync {
+            keychain.getBool(migrationKey) == true
+        }
+        cacheLock.lock()
+        cachedMigrationProcessed = value
+        cacheLock.unlock()
+        return value
+    }
+
+    private func mutateSessions(_ mutator: (inout [ScrcpySessionModel]) -> Void) {
+        var sessions = loadSessions()
+        mutator(&sessions)
+        if let data = try? JSONEncoder().encode(sessions) {
+            writeSessionsDataAsync(data)
+        }
+    }
     
     func saveSession(_ session: ScrcpySessionModel) {
-        // Save session to keychain
-        var sessions = loadSessions()
-        
-        // Check if session already exists
-        if let index = sessions.firstIndex(where: { $0.id == session.id }) {
-            print("Updating session at index:", index)
-            sessions[index] = session
-            let data = try! JSONEncoder().encode(sessions)
-            keychain.set(data, forKey: sessionKey)
-            return
+        mutateSessions { sessions in
+            if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+                print("Updating session at index:", index)
+                sessions[index] = session
+            } else {
+                sessions.append(session)
+            }
         }
-        
-        sessions.append(session)
-        let data = try! JSONEncoder().encode(sessions)
-        keychain.set(data, forKey: sessionKey)
     }
 
     func saveSessions(_ sessions: [ScrcpySessionModel]) {
         if let data = try? JSONEncoder().encode(sessions) {
-            keychain.set(data, forKey: sessionKey)
+            writeSessionsDataAsync(data)
         }
     }
 
@@ -1126,8 +1249,8 @@ class SessionManager {
     }
     
     func loadSessions() -> [ScrcpySessionModel] {
-        // Load saved sessions from keychain
-        if let data = keychain.getData(sessionKey) {
+        // Load saved sessions from in-memory snapshot (populated once from Keychain off main)
+        if let data = readSessionsDataSnapshot() {
             do {
                 let sessions = try JSONDecoder().decode([ScrcpySessionModel].self, from: data)
                 return sessions
@@ -1136,68 +1259,58 @@ class SessionManager {
                 return []
             }
         }
-        print("No sessions found")
         return []
     }
     
     func getSession(at index: Int) -> ScrcpySessionModel? {
-        // Get session at index
         let sessions = loadSessions()
-        if index < sessions.count {
+        if index >= 0 && index < sessions.count {
             return sessions[index]
         }
         return nil
     }
     
     func getSession(id: UUID) -> ScrcpySessionModel? {
-        // Get session by id
         let sessions = loadSessions()
         return sessions.first { $0.id == id }
     }
     
     func getSession(byName name: String) -> ScrcpySessionModel? {
-        // Get session by name
         let sessions = loadSessions()
         return sessions.first { $0.sessionName.lowercased() == name.lowercased() }
     }
     
     func getSessions(host: String, port: String) -> [ScrcpySessionModel] {
-        // Get sessions by host and port
         let sessions = loadSessions()
         return sessions.filter { $0.host == host && $0.port == port }
     }
     
     func deleteSession(id: UUID) {
-        // Delete session by id
-        var sessions = loadSessions()
-        sessions.removeAll { $0.id == id }
-        let data = try! JSONEncoder().encode(sessions)
-        keychain.set(data, forKey: sessionKey)
+        mutateSessions { sessions in
+            sessions.removeAll { $0.id == id }
+        }
     }
     
     func deleteSession(at index: Int) {
-        // Delete session at index
-        var sessions = loadSessions()
-        sessions.remove(at: index)
-        let data = try! JSONEncoder().encode(sessions)
-        keychain.set(data, forKey: sessionKey)
+        mutateSessions { sessions in
+            guard index >= 0 && index < sessions.count else { return }
+            sessions.remove(at: index)
+        }
     }
     
     func updateSession(at index: Int, with session: ScrcpySessionModel) {
-        // Update session at index
-        var sessions = loadSessions()
-        sessions[index] = session
-        let data = try! JSONEncoder().encode(sessions)
-        keychain.set(data, forKey: sessionKey)
+        mutateSessions { sessions in
+            guard index >= 0 && index < sessions.count else { return }
+            sessions[index] = session
+        }
     }
     
     func clearSessions() {
-        // Clear all saved sessions
-        keychain.delete(sessionKey)
+        writeSessionsDataAsync(nil)
     }
 
     /// Merges newly discovered device metadata into an existing saved session without overwriting
-    /// user-customized session names, persists to Keychain, and notifies UI views to refresh.
+    /// user-customized session names, persists asynchronously to Keychain, and notifies UI views.
     @discardableResult
     func updateDeviceIdentity(for sessionId: UUID, identity: DeviceIdentity) -> ScrcpySessionModel? {
         guard !identity.isEmpty else { return nil }
@@ -1215,7 +1328,7 @@ class SessionManager {
 
         sessions[index] = session
         if let data = try? JSONEncoder().encode(sessions) {
-            keychain.set(data, forKey: sessionKey)
+            writeSessionsDataAsync(data)
         }
 
         DispatchQueue.main.async {
@@ -1224,7 +1337,7 @@ class SessionManager {
         return session
     }
 
-    /// Records the most recent successful connection timestamp for a saved session.
+    /// Records the most recent successful connection timestamp for a saved session without blocking main thread.
     func recordConnectionTimestamp(for sessionId: UUID, date: Date = Date()) {
         var sessions = loadSessions()
         guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else {
@@ -1232,7 +1345,7 @@ class SessionManager {
         }
         sessions[index].lastConnectedAt = date
         if let data = try? JSONEncoder().encode(sessions) {
-            keychain.set(data, forKey: sessionKey)
+            writeSessionsDataAsync(data)
         }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
@@ -1243,7 +1356,7 @@ class SessionManager {
     
     private func checkAndPerformMigration() {
         // Check if migration has already been completed or declined
-        if keychain.getBool(migrationKey) == true {
+        if isMigrationProcessed() {
             print("📱 [SessionManager] Migration already processed, skipping")
             return
         }
@@ -1257,7 +1370,7 @@ class SessionManager {
         } else {
             print("📱 [SessionManager] No legacy data found")
             // Mark as processed to avoid future checks
-            keychain.set(true, forKey: migrationKey)
+            setMigrationProcessedAsync(true)
         }
     }
     
@@ -1338,7 +1451,7 @@ class SessionManager {
     
     func shouldShowMigrationPrompt() -> Bool {
         // Show prompt if migration hasn't been processed and legacy data exists
-        return keychain.getBool(migrationKey) != true && hasLegacyData()
+        return !isMigrationProcessed() && hasLegacyData()
     }
     
     func getLegacyDeviceInfo() -> (host: String, port: String)? {
@@ -1362,13 +1475,13 @@ class SessionManager {
         performMigration()
         
         // Mark migration as completed
-        keychain.set(true, forKey: migrationKey)
+        setMigrationProcessedAsync(true)
         print("📱 [SessionManager] User-requested migration completed successfully")
     }
     
     func declineMigration() {
         // Mark migration as processed (declined) to avoid showing prompt again
-        keychain.set(true, forKey: migrationKey)
+        setMigrationProcessedAsync(true)
         print("📱 [SessionManager] User declined migration")
     }
     

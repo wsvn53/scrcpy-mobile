@@ -918,4 +918,91 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(rc == 0)
         #expect(out.contains("List of devices attached"))
     }
+
+    // MARK: Stability & Teardown Regression Tests
+
+    @Test func sessionManager_asyncSnapshotPersistenceIsConsistentAndNonBlocking() {
+        let manager = SessionManager.shared
+        let testSession = ScrcpySessionModel(
+            host: "adb://192.0.2.99",
+            port: "5555",
+            sessionName: "StabilityTestDevice"
+        )
+        let beforeIds = Set(manager.loadSessions().map(\.id))
+        let start = CFAbsoluteTimeGetCurrent()
+        manager.saveSession(testSession)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        #expect(elapsedMs < 200.0)
+        #expect(manager.getSession(id: testSession.id)?.sessionName == "StabilityTestDevice")
+        manager.recordConnectionTimestamp(for: testSession.id, date: Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(manager.getSession(id: testSession.id)?.lastConnectedAt == Date(timeIntervalSince1970: 1_700_000_000))
+        manager.deleteSession(id: testSession.id)
+        #expect(manager.getSession(id: testSession.id) == nil)
+        #expect(Set(manager.loadSessions().map(\.id)) == beforeIds)
+        #expect(manager.flushPersistenceForTesting(timeout: 5.0))
+    }
+
+    @Test func companionBridge_failureCircuitBreakerUsesEscalatingCooldowns() {
+        #expect(AndroidCompanionBridge.cooldownSeconds(forFailureCount: 0) == 0)
+        #expect(AndroidCompanionBridge.cooldownSeconds(forFailureCount: 1) == 15)
+        #expect(AndroidCompanionBridge.cooldownSeconds(forFailureCount: 2) == 45)
+        #expect(AndroidCompanionBridge.cooldownSeconds(forFailureCount: 3) == 120)
+        #expect(AndroidCompanionBridge.cooldownSeconds(forFailureCount: 8) == 300)
+    }
+
+    @Test @MainActor func windowTracker_handlesSceneDisconnectAndForceClose() {
+        let tracker = NativeVirtualAppWindowTracker.shared
+        let existingIDs = Set(tracker.windowRecords.keys)
+
+        let payloadA = VirtualAppWindowPayload(
+            sessionID: UUID(),
+            host: "192.0.2.10",
+            port: "5555",
+            packageName: "com.example.a",
+            appLabel: "App A",
+            deviceDisplayName: "Phone"
+        )
+        let payloadB = VirtualAppWindowPayload(
+            sessionID: UUID(),
+            host: "192.0.2.10",
+            port: "5555",
+            packageName: "com.example.b",
+            appLabel: "App B",
+            deviceDisplayName: "Phone"
+        )
+        let sessionA = NativeVirtualAppSession(payload: payloadA)
+        let sessionB = NativeVirtualAppSession(payload: payloadB)
+
+        tracker.registerSession(sessionA, scid: 0x00112233, serial: "192.0.2.10:5555", sceneSessionID: "scene-A")
+        tracker.registerSession(sessionB, scid: 0x00445566, serial: "192.0.2.10:5555", sceneSessionID: "scene-B")
+        tracker.updateWindow(windowInstanceID: sessionA.id, virtualDisplayId: "7", state: .streaming, isAudioActive: true, isBackgrounded: true)
+
+        #expect(tracker.windowRecords[sessionA.id]?.scidHex == "00112233")
+        #expect(tracker.windowRecords[sessionA.id]?.virtualDisplayId == "7")
+        #expect(tracker.windowRecords[sessionA.id]?.isAudioActive == true)
+        #expect(tracker.windowRecords[sessionA.id]?.isBackgrounded == true)
+
+        // Disconnecting scene-A only closes sessionA, leaving sessionB intact
+        tracker.handleSceneDisconnected(persistentID: "scene-A")
+        #expect(tracker.windowRecords[sessionA.id] == nil)
+        #expect(tracker.windowRecords[sessionB.id] != nil)
+
+        tracker.forceClose(windowInstanceID: sessionB.id, destroySceneSession: false)
+        #expect(tracker.windowRecords[sessionB.id] == nil)
+        #expect(Set(tracker.windowRecords.keys) == existingIDs)
+    }
+
+    @Test func adbPosixSocket_enforcesBoundedTimeoutOnClosedPort() {
+        let start = CFAbsoluteTimeGetCurrent()
+        var threw = false
+        do {
+            let sock = try ADBPOSIXSocket.connectLocalADB(port: 1, timeoutSeconds: 0.6)
+            sock.close()
+        } catch {
+            threw = true
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        #expect(threw)
+        #expect(elapsed < 2.0)
+    }
 }

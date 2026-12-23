@@ -31,15 +31,60 @@ public final class RemoteCameraControlClient {
     private var lastReceiveUptimeNs: UInt64 = 0
     private var lastPingSentUptimeNs: UInt64 = 0
 
-    // Required reconnect backoff schedule: 1s -> 2s -> 5s
-    private let reconnectDelays: [TimeInterval] = [1.0, 2.0, 5.0]
+    // Progressive reconnect backoff schedule: avoids hammering ports when Android SCMC receiver isn't running.
+    private let reconnectDelays: [TimeInterval] = [1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0]
     private let pingIntervalSeconds: TimeInterval = 15.0
     private let staleTimeoutNs: UInt64 = 48_000_000_000 // > 3 missed 15s pings
+    private var isPausedForBackground = false
+    private var lastLoggedFailureKey: String = ""
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
-    public init() {}
+    public init() {
+        let bg = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.pauseForBackground()
+        }
+        let fg = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.resumeFromBackground()
+        }
+        lifecycleObservers = [bg, fg]
+    }
 
     deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         stop()
+    }
+
+    private func pauseForBackground() {
+        queue.async { [weak self] in
+            guard let self, self.isDesired, !self.isPausedForBackground else { return }
+            self.isPausedForBackground = true
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            self.stopPingTimerLocked()
+            self.teardownConnectionOnly(notifyDisconnect: false)
+        }
+    }
+
+    private func resumeFromBackground() {
+        queue.async { [weak self] in
+            guard let self, self.isDesired, self.isPausedForBackground else { return }
+            self.isPausedForBackground = false
+            self.reconnectAttempt = 0
+            self.lastLoggedFailureKey = ""
+            if self.connection == nil {
+                self.openConnectionLocked()
+            }
+        }
     }
 
     /// Starts or updates the lightweight SCMC control connection.
@@ -138,11 +183,19 @@ public final class RemoteCameraControlClient {
             receiveNextChunkLocked(on: conn)
 
         case .waiting(let error):
-            print("⏳ [RemoteCameraControl] Waiting (\(error.localizedDescription)); scheduling reconnect")
+            let key = "waiting:\(error.localizedDescription)"
+            if key != lastLoggedFailureKey || reconnectAttempt <= 2 {
+                lastLoggedFailureKey = key
+                print("⏳ [RemoteCameraControl] Waiting (\(error.localizedDescription)); backing off reconnect")
+            }
             handleTransientFailureLocked()
 
         case .failed(let error):
-            print("⚠️ [RemoteCameraControl] Failed (\(error.localizedDescription)); scheduling reconnect")
+            let key = "failed:\(error.localizedDescription)"
+            if key != lastLoggedFailureKey || reconnectAttempt <= 2 {
+                lastLoggedFailureKey = key
+                print("⚠️ [RemoteCameraControl] Failed (\(error.localizedDescription)); backing off reconnect")
+            }
             handleTransientFailureLocked()
 
         case .cancelled:
@@ -161,18 +214,20 @@ public final class RemoteCameraControlClient {
     }
 
     private func scheduleReconnectLocked() {
-        guard isDesired else { return }
+        guard isDesired, !isPausedForBackground else { return }
 
         let delay = reconnectDelays[min(reconnectAttempt, reconnectDelays.count - 1)]
         reconnectAttempt += 1
 
         reconnectWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isDesired else { return }
+            guard let self, self.isDesired, !self.isPausedForBackground else { return }
             self.openConnectionLocked()
         }
         reconnectWorkItem = item
-        print("🔄 [RemoteCameraControl] Reconnecting in \(delay)s (attempt #\(reconnectAttempt))")
+        if reconnectAttempt <= 3 || reconnectAttempt % 5 == 0 {
+            print("🔄 [RemoteCameraControl] Reconnecting in \(delay)s (attempt #\(reconnectAttempt))")
+        }
         queue.asyncAfter(deadline: .now() + delay, execute: item)
     }
 

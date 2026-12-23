@@ -78,6 +78,16 @@ public final class AndroidCompanionBridge {
     private let diagLock = NSLock()
     private var _lastStatusNote: String = ""
 
+    // Per-serial circuit breaker so unreachable/offline/unauthorized devices never spin
+    // blocking `ADBClient.executeADBCommand(["push", ...])` every few seconds.
+    private struct FailureBackoffState {
+        var failureCount: Int
+        var nextRetryAt: Date
+        var lastError: String
+    }
+    private let backoffLock = NSLock()
+    private var failureBackoffs: [String: FailureBackoffState] = [:]
+
     public var lastStatusNote: String {
         diagLock.lock()
         defer { diagLock.unlock() }
@@ -90,24 +100,97 @@ public final class AndroidCompanionBridge {
         diagLock.unlock()
     }
 
+    /// Clears failure backoff for a serial (e.g. when the user manually refreshes or reconnects).
+    public func resetFailureBackoff(for serial: String) {
+        backoffLock.lock()
+        failureBackoffs.removeValue(forKey: serial)
+        backoffLock.unlock()
+    }
+
+    /// Exposed for unit testing of circuit-breaker cooldown calculation.
+    public static func cooldownSeconds(forFailureCount count: Int) -> TimeInterval {
+        switch count {
+        case ...0: return 0
+        case 1: return 15
+        case 2: return 45
+        case 3: return 120
+        default: return 300
+        }
+    }
+
+    private func remainingBackoff(for serial: String) -> (seconds: TimeInterval, lastError: String)? {
+        backoffLock.lock()
+        defer { backoffLock.unlock() }
+        guard let state = failureBackoffs[serial] else { return nil }
+        let remaining = state.nextRetryAt.timeIntervalSinceNow
+        return remaining > 0 ? (remaining, state.lastError) : nil
+    }
+
+    private func recordFailure(for serial: String, error: String) {
+        backoffLock.lock()
+        let prev = failureBackoffs[serial]?.failureCount ?? 0
+        let count = prev + 1
+        let cooldown = Self.cooldownSeconds(forFailureCount: count)
+        failureBackoffs[serial] = FailureBackoffState(
+            failureCount: count,
+            nextRetryAt: Date().addingTimeInterval(cooldown),
+            lastError: error
+        )
+        backoffLock.unlock()
+        setStatusNote(error)
+    }
+
+    private func recordSuccess(for serial: String) {
+        backoffLock.lock()
+        failureBackoffs.removeValue(forKey: serial)
+        backoffLock.unlock()
+    }
+
+    private func isTransportOnline(serial: String, listenPort: Int) -> Bool {
+        guard listenPort > 0,
+              let probe = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 1.5) else {
+            return false
+        }
+        defer { probe.close() }
+        return (try? probe.switchTransport(serial: serial)) != nil
+    }
+
     private init() {}
 
     /// Ensures the Companion APK is installed on the Android device and `CompanionService`
     /// is actively listening on `localabstract:scrcpy_companion`.
     public func ensureCompanionReady(serial: String, listenPort: Int, forceReinstall: Bool = false) -> AndroidCompanionProtocol.PongInfo? {
-        lifecycleQueue.sync {
+        if forceReinstall {
+            resetFailureBackoff(for: serial)
+        }
+        return lifecycleQueue.sync {
+            // 0. Circuit breaker: skip repeated failing push/install loops until cooldown expires.
+            if !forceReinstall, let backoff = remainingBackoff(for: serial) {
+                setStatusNote(backoff.lastError)
+                return nil
+            }
+
             // 1. Fast path (~15ms): already running with matching or newer protocol version!
             if !forceReinstall,
                let pong = ping(serial: serial, listenPort: listenPort),
                pong.protocolVersion >= AndroidCompanionProtocol.expectedVersionCode {
+                recordSuccess(for: serial)
                 setStatusNote("Companion APK v\(pong.protocolVersion) active (\(pong.brand) API \(pong.sdkInt))")
                 return pong
+            }
+
+            // 1.5. Fast lock-free transport probe BEFORE touching `ADBClient.executeADBCommand` (`push`).
+            // Prevents offline / unpaired / unreachable devices from starving ADBClient.commandLock!
+            guard isTransportOnline(serial: serial, listenPort: listenPort) else {
+                recordFailure(for: serial, error: "Device offline or unreachable")
+                return nil
             }
 
             // 2. Check if installed with expected versionCode
             let installedVersion = queryInstalledVersionCode(serial: serial, listenPort: listenPort)
             if forceReinstall || installedVersion < AndroidCompanionProtocol.expectedVersionCode {
                 guard installBundledCompanionAPK(serial: serial, listenPort: listenPort) else {
+                    recordFailure(for: serial, error: lastStatusNote)
                     return nil
                 }
             }
@@ -120,6 +203,7 @@ public final class AndroidCompanionBridge {
                 timeoutSeconds: 4.0
             )
             if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 10, delayMs: 120) {
+                recordSuccess(for: serial)
                 setStatusNote("Companion APK active (\(pong.brand) API \(pong.sdkInt))")
                 return pong
             }
@@ -132,11 +216,12 @@ public final class AndroidCompanionBridge {
                 timeoutSeconds: 4.0
             )
             if let pong = waitForPing(serial: serial, listenPort: listenPort, attempts: 14, delayMs: 140) {
+                recordSuccess(for: serial)
                 setStatusNote("Companion APK active (\(pong.brand) API \(pong.sdkInt))")
                 return pong
             }
 
-            setStatusNote("Companion APK installed but service did not respond")
+            recordFailure(for: serial, error: "Companion APK installed but service did not respond")
             return nil
         }
     }

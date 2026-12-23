@@ -24,6 +24,7 @@ public struct DeviceControlCenterBar: View {
     @State private var isExpanded: Bool = false
     @State private var showNotificationsSheet: Bool = false
     @State private var localVolumeDrafts: [String: Double] = [:]
+    @State private var retainedHubSerial: String? = nil
 
     public init(
         serial: String,
@@ -36,6 +37,24 @@ public struct DeviceControlCenterBar: View {
 
     private var unreadNotificationCount: Int {
         hub.notifications.count
+    }
+
+    private func syncRetainedHub(for targetSerial: String) {
+        if retainedHubSerial == targetSerial { return }
+        if let prev = retainedHubSerial {
+            AndroidCompanionHubRegistry.shared.client(forSerial: prev).releaseSubscription()
+        }
+        retainedHubSerial = targetSerial
+        if !targetSerial.isEmpty {
+            AndroidCompanionHubRegistry.shared.client(forSerial: targetSerial).retainSubscription()
+        }
+    }
+
+    private func releaseRetainedHub() {
+        if let prev = retainedHubSerial {
+            AndroidCompanionHubRegistry.shared.client(forSerial: prev).releaseSubscription()
+            retainedHubSerial = nil
+        }
     }
 
     public var body: some View {
@@ -59,10 +78,13 @@ public struct DeviceControlCenterBar: View {
         )
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isExpanded)
         .onAppear {
-            hub.retainSubscription()
+            syncRetainedHub(for: serial)
+        }
+        .onChange(of: serial) { newSerial in
+            syncRetainedHub(for: newSerial)
         }
         .onDisappear {
-            hub.releaseSubscription()
+            releaseRetainedHub()
         }
         .sheet(isPresented: $showNotificationsSheet) {
             DeviceNotificationsSheet(

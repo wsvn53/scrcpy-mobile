@@ -96,6 +96,7 @@ public final class NativeVirtualAppAudioPlayer {
 
     private let stateLock = NSLock()
     private var isStopped = true
+    private var generation: UInt64 = 0
     private var scid: UInt32?
     private var serverShellSocket: ADBPOSIXSocket?
     private var audioSocket: ADBPOSIXSocket?
@@ -115,6 +116,7 @@ public final class NativeVirtualAppAudioPlayer {
     private let maxQueuedBuffers: Int = 5 // ~100ms hard latency cap
 
     private let ioQueue = DispatchQueue(label: "com.scrcpy.remote.virtualapp.audio", qos: .userInteractive)
+    private let teardownQueue = DispatchQueue(label: "com.scrcpy.remote.virtualapp.audio.teardown", qos: .utility)
 
     public init() {}
 
@@ -123,35 +125,50 @@ public final class NativeVirtualAppAudioPlayer {
     }
 
     public func start(serial: String, listenPort: Int) {
-        stop()
+        stop(emitMuted: false)
         stateLock.lock()
         isStopped = false
+        generation &+= 1
+        let activeGen = generation
         activeSerial = serial
         stateLock.unlock()
 
         emit(.connecting)
 
         ioQueue.async { [weak self] in
-            self?.runAudioPipeline(serial: serial, listenPort: listenPort)
+            self?.runAudioPipeline(serial: serial, listenPort: listenPort, generation: activeGen)
         }
     }
 
-    public func stop() {
+    public func stop(emitMuted: Bool = true) {
         stateLock.lock()
         let wasStopped = isStopped
         isStopped = true
+        generation &+= 1
         let sShell = serverShellSocket
         let sAudio = audioSocket
         let ownedSCID = scid
         let serial = activeSerial
+        let node = playerNode
+        let engine = audioEngine
         serverShellSocket = nil
         audioSocket = nil
         scid = nil
+        playerNode = nil
+        audioEngine = nil
         stateLock.unlock()
 
-        sAudio?.close()
-        sShell?.close()
-        teardownAudioEngine()
+        pendingBuffersLock.lock()
+        queuedBufferCount = 0
+        pendingBuffersLock.unlock()
+
+        // Close sockets and stop AVAudioEngine off the main thread to avoid UI stalls.
+        teardownQueue.async {
+            sAudio?.close()
+            sShell?.close()
+            node?.stop()
+            engine?.stop()
+        }
 
         if let ownedSCID {
             NativeVirtualAppResourceAllocator.shared.releaseSCID(ownedSCID)
@@ -168,15 +185,15 @@ public final class NativeVirtualAppAudioPlayer {
             }
         }
 
-        if !wasStopped {
+        if emitMuted && !wasStopped {
             emit(.muted)
         }
     }
 
-    private func isCancelled() -> Bool {
+    private func isCancelled(generation expected: UInt64) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return isStopped
+        return isStopped || generation != expected
     }
 
     private func emit(_ state: VirtualAppAudioState) {
@@ -185,9 +202,12 @@ public final class NativeVirtualAppAudioPlayer {
         }
     }
 
-    private func setupAudioEngine() throws {
+    private func setupAudioEngine(generation: UInt64) throws {
+        guard !isCancelled(generation: generation) else { return }
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        if session.category != .playback {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
         try session.setPreferredIOBufferDuration(0.010)
         try session.setActive(true)
 
@@ -199,37 +219,33 @@ public final class NativeVirtualAppAudioPlayer {
         node.play()
 
         stateLock.lock()
-        audioEngine = engine
-        playerNode = node
+        let stillValid = (!isStopped && self.generation == generation)
+        if stillValid {
+            audioEngine = engine
+            playerNode = node
+        }
         stateLock.unlock()
+        if !stillValid {
+            node.stop()
+            engine.stop()
+        }
     }
 
-    private func teardownAudioEngine() {
-        stateLock.lock()
-        let node = playerNode
-        let engine = audioEngine
-        playerNode = nil
-        audioEngine = nil
-        stateLock.unlock()
-
-        node?.stop()
-        engine?.stop()
-
-        pendingBuffersLock.lock()
-        queuedBufferCount = 0
-        pendingBuffersLock.unlock()
-    }
-
-    private func runAudioPipeline(serial: String, listenPort: Int) {
+    private func runAudioPipeline(serial: String, listenPort: Int, generation: UInt64) {
         do {
             try NativeScrcpyServerDeployer.shared.ensureDeviceReadyAndServerDeployed(
                 serial: serial,
                 listenPort: listenPort
             )
-            guard !isCancelled() else { return }
+            guard !isCancelled(generation: generation) else { return }
 
             let allocatedSCID = NativeVirtualAppResourceAllocator.shared.allocateSCID()
             stateLock.lock()
+            if isStopped || self.generation != generation {
+                stateLock.unlock()
+                NativeVirtualAppResourceAllocator.shared.releaseSCID(allocatedSCID)
+                return
+            }
             scid = allocatedSCID
             stateLock.unlock()
 
@@ -240,12 +256,19 @@ public final class NativeVirtualAppAudioPlayer {
             try shellSock.switchTransport(serial: serial)
             try shellSock.sendADBRequest("shell:\(cmd)")
             stateLock.lock()
-            serverShellSocket = shellSock
+            let shellAccepted = (!isStopped && self.generation == generation)
+            if shellAccepted {
+                serverShellSocket = shellSock
+            }
             stateLock.unlock()
+            if !shellAccepted {
+                shellSock.close()
+                return
+            }
 
             // Drain server stdout in background so pipe never stalls
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                while self?.isCancelled() == false {
+                while self?.isCancelled(generation: generation) == false {
                     guard shellSock.readChunk(maxBytes: 1024) != nil else { break }
                 }
             }
@@ -254,8 +277,8 @@ public final class NativeVirtualAppAudioPlayer {
             let abstractName = "localabstract:scrcpy_\(scidHex)"
             var connectedAudioSock: ADBPOSIXSocket? = nil
             for _ in 0..<45 {
-                if isCancelled() { return }
-                if let candidate = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 5.0) {
+                if isCancelled(generation: generation) { return }
+                if let candidate = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 3.0) {
                     if (try? candidate.switchTransport(serial: serial)) != nil,
                        (try? candidate.sendADBRequest(abstractName)) != nil {
                         connectedAudioSock = candidate
@@ -275,8 +298,15 @@ public final class NativeVirtualAppAudioPlayer {
             }
 
             stateLock.lock()
-            audioSocket = aSock
+            let audioAccepted = (!isStopped && self.generation == generation)
+            if audioAccepted {
+                audioSocket = aSock
+            }
             stateLock.unlock()
+            if !audioAccepted {
+                aSock.close()
+                return
+            }
 
             // Handshake: 1B dummy + 64B device meta + 4B audio codec ID
             _ = try aSock.readExact(1)
@@ -302,11 +332,12 @@ public final class NativeVirtualAppAudioPlayer {
                 )
             }
 
-            try setupAudioEngine()
+            try setupAudioEngine(generation: generation)
+            if isCancelled(generation: generation) { return }
             emit(.streaming)
 
             // Continuous 12-byte frame header + raw PCM payload loop
-            while !isCancelled() {
+            while !isCancelled(generation: generation) {
                 let header = try aSock.readExact(12)
                 let ptsAndFlags = header.withUnsafeBytes { ptr -> UInt64 in
                     let b = ptr.bindMemory(to: UInt8.self)
@@ -333,9 +364,9 @@ public final class NativeVirtualAppAudioPlayer {
                 schedulePCM(payload)
             }
         } catch {
-            if !isCancelled() {
+            if !isCancelled(generation: generation) {
                 emit(.error(error.localizedDescription))
-                stop()
+                stop(emitMuted: false)
             }
         }
     }

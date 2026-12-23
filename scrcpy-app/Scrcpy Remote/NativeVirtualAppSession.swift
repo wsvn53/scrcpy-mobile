@@ -59,6 +59,7 @@ final class ADBPOSIXSocket {
     private let lock = NSLock()
     private var fd: Int32 = -1
     private var closed = false
+    private var inFlightCount: Int = 0
 
     var isOpen: Bool {
         lock.lock()
@@ -68,6 +69,28 @@ final class ADBPOSIXSocket {
 
     deinit {
         close()
+    }
+
+    private func retainActiveFD() -> Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard fd >= 0 && !closed else { return nil }
+        inFlightCount += 1
+        return fd
+    }
+
+    private func releaseActiveFD() {
+        var fdToClose: Int32 = -1
+        lock.lock()
+        inFlightCount = max(0, inFlightCount - 1)
+        if closed && inFlightCount == 0 && fd >= 0 {
+            fdToClose = fd
+            fd = -1
+        }
+        lock.unlock()
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
+        }
     }
 
     static func connectLocalADB(port: Int, timeoutSeconds: Double = 5.0) throws -> ADBPOSIXSocket {
@@ -84,6 +107,56 @@ final class ADBPOSIXSocket {
         var noSigPipe: Int32 = 1
         setsockopt(sockFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        // Use non-blocking connect + poll so connect timeout is strictly enforced.
+        let origFlags = Darwin.fcntl(sockFD, F_GETFL, 0)
+        if origFlags >= 0 {
+            _ = Darwin.fcntl(sockFD, F_SETFL, origFlags | O_NONBLOCK)
+        }
+
+        let timeoutMs = Int32(max(100, min(60_000, Int(timeoutSeconds * 1000.0))))
+        let connectRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(sockFD, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        if connectRC != 0 {
+            let err = errno
+            if err == EINPROGRESS {
+                var pfd = pollfd(fd: sockFD, events: Int16(POLLOUT), revents: 0)
+                var pollRC: Int32 = 0
+                repeat {
+                    pollRC = Darwin.poll(&pfd, 1, timeoutMs)
+                } while pollRC < 0 && errno == EINTR
+
+                if pollRC <= 0 {
+                    let finalErr = (pollRC == 0) ? ETIMEDOUT : errno
+                    Darwin.close(sockFD)
+                    throw SocketError.connectFailed(finalErr)
+                }
+                var soErr: Int32 = 0
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                if getsockopt(sockFD, SOL_SOCKET, SO_ERROR, &soErr, &len) != 0 || soErr != 0 {
+                    Darwin.close(sockFD)
+                    throw SocketError.connectFailed(soErr != 0 ? soErr : ECONNREFUSED)
+                }
+            } else {
+                Darwin.close(sockFD)
+                throw SocketError.connectFailed(err)
+            }
+        }
+
+        // Restore blocking mode for predictable readExact/writeAll semantics
+        if origFlags >= 0 {
+            _ = Darwin.fcntl(sockFD, F_SETFL, origFlags)
+        }
+
         var tv = timeval(
             tv_sec: Int(timeoutSeconds),
             tv_usec: __darwin_suseconds_t((timeoutSeconds - floor(timeoutSeconds)) * 1_000_000)
@@ -91,52 +164,28 @@ final class ADBPOSIXSocket {
         setsockopt(sockFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(sockFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port).bigEndian)
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-        let result = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.connect(sockFD, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-
-        if result != 0 {
-            let err = errno
-            Darwin.close(sockFD)
-            throw SocketError.connectFailed(err)
-        }
-
         let instance = ADBPOSIXSocket()
         instance.fd = sockFD
         return instance
     }
 
     func setTCPNoDelay(_ enabled: Bool) {
-        lock.lock()
-        let currentFD = fd
-        lock.unlock()
-        guard currentFD >= 0 else { return }
+        guard let currentFD = retainActiveFD() else { return }
+        defer { releaseActiveFD() }
         var flag: Int32 = enabled ? 1 : 0
         setsockopt(currentFD, IPPROTO_TCP, TCP_NODELAY, &flag, socklen_t(MemoryLayout<Int32>.size))
     }
 
     func setReceiveBufferSize(_ bytes: Int) {
-        lock.lock()
-        let currentFD = fd
-        lock.unlock()
-        guard currentFD >= 0 else { return }
+        guard let currentFD = retainActiveFD() else { return }
+        defer { releaseActiveFD() }
         var size = Int32(bytes)
         setsockopt(currentFD, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
     }
 
     func setReadTimeout(seconds: Double) {
-        lock.lock()
-        let currentFD = fd
-        lock.unlock()
-        guard currentFD >= 0 else { return }
+        guard let currentFD = retainActiveFD() else { return }
+        defer { releaseActiveFD() }
         var tv = timeval(
             tv_sec: Int(seconds),
             tv_usec: __darwin_suseconds_t((seconds - floor(seconds)) * 1_000_000)
@@ -146,11 +195,8 @@ final class ADBPOSIXSocket {
 
     func writeAll(_ data: Data) throws {
         guard !data.isEmpty else { return }
-        lock.lock()
-        let currentFD = fd
-        let isClosed = closed
-        lock.unlock()
-        guard currentFD >= 0 && !isClosed else { throw SocketError.closed }
+        guard let currentFD = retainActiveFD() else { throw SocketError.closed }
+        defer { releaseActiveFD() }
 
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -177,11 +223,8 @@ final class ADBPOSIXSocket {
 
     func readExact(into buffer: inout Data, count: Int) throws {
         guard count > 0 else { return }
-        lock.lock()
-        let currentFD = fd
-        let isClosed = closed
-        lock.unlock()
-        guard currentFD >= 0 && !isClosed else { throw SocketError.closed }
+        guard let currentFD = retainActiveFD() else { throw SocketError.closed }
+        defer { releaseActiveFD() }
 
         if buffer.count < count {
             buffer.count = count
@@ -206,11 +249,8 @@ final class ADBPOSIXSocket {
     }
 
     func readChunk(maxBytes: Int = 4096) -> Data? {
-        lock.lock()
-        let currentFD = fd
-        let isClosed = closed
-        lock.unlock()
-        guard currentFD >= 0 && !isClosed else { return nil }
+        guard let currentFD = retainActiveFD() else { return nil }
+        defer { releaseActiveFD() }
 
         var buffer = [UInt8](repeating: 0, count: maxBytes)
         let n = Darwin.recv(currentFD, &buffer, maxBytes, 0)
@@ -248,15 +288,25 @@ final class ADBPOSIXSocket {
     }
 
     func close() {
+        var fdToShutdown: Int32 = -1
+        var fdToClose: Int32 = -1
         lock.lock()
-        let currentFD = fd
-        fd = -1
-        closed = true
+        if !closed {
+            closed = true
+            fdToShutdown = fd
+            if inFlightCount == 0 && fd >= 0 {
+                fdToClose = fd
+                fd = -1
+            }
+        }
         lock.unlock()
 
-        if currentFD >= 0 {
-            Darwin.shutdown(currentFD, SHUT_RDWR)
-            Darwin.close(currentFD)
+        if fdToShutdown >= 0 {
+            // Wake any thread currently blocked in recv()/send() without reusing fd yet.
+            Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        }
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
         }
     }
 }
@@ -403,26 +453,225 @@ public enum NativeVirtualAppSessionState: Equatable {
     }
 }
 
-/// Tracks live native virtual app windows purely for diagnostics / active badge display.
-/// Each session remains completely independent with zero shared stream state.
+/// Live metadata snapshot for an open virtual app window (safe for SwiftUI rendering & tests).
+public struct NativeVirtualAppWindowRecord: Identifiable, Equatable {
+    public var id: UUID { windowInstanceID }
+    public let windowInstanceID: UUID
+    public let payload: VirtualAppWindowPayload
+    public var appLabel: String
+    public var serial: String
+    public var scidHex: String
+    public var virtualDisplayId: String?
+    public var state: NativeVirtualAppSessionState
+    public var isAudioActive: Bool
+    public var isBackgrounded: Bool
+    public var sceneSessionID: String?
+    public var startedAt: Date
+}
+
+/// Tracks live native virtual app windows, binds them to iPadOS `UIScene` lifecycle events
+/// (`UIScene.didDisconnectNotification`), and enables deterministic forced teardown & remote cleanup.
 @MainActor
 public final class NativeVirtualAppWindowTracker: ObservableObject {
     public static let shared = NativeVirtualAppWindowTracker()
 
     @Published public private(set) var activeWindowPayloads: [UUID: VirtualAppWindowPayload] = [:]
+    @Published public private(set) var windowRecords: [UUID: NativeVirtualAppWindowRecord] = [:]
+    @Published public private(set) var lastCleanupSummary: String? = nil
 
-    private init() {}
-
-    public func register(_ payload: VirtualAppWindowPayload) {
-        activeWindowPayloads[payload.windowInstanceID] = payload
+    private final class WeakSessionRef {
+        weak var session: NativeVirtualAppSession?
+        init(_ session: NativeVirtualAppSession) {
+            self.session = session
+        }
     }
 
-    public func unregister(windowInstanceID: UUID) {
-        activeWindowPayloads.removeValue(forKey: windowInstanceID)
+    private var sessionRefs: [UUID: WeakSessionRef] = [:]
+    private var sceneDisconnectObserver: NSObjectProtocol? = nil
+
+    private init() {
+        sceneDisconnectObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.didDisconnectNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let scene = notification.object as? UIScene else { return }
+            let persistentID = scene.session.persistentIdentifier
+            Task { @MainActor [weak self] in
+                self?.handleSceneDisconnected(persistentID: persistentID)
+            }
+        }
+    }
+
+    public var orderedRecords: [NativeVirtualAppWindowRecord] {
+        windowRecords.values.sorted { $0.startedAt > $1.startedAt }
     }
 
     public var activeCount: Int {
         activeWindowPayloads.count
+    }
+
+    public func register(_ payload: VirtualAppWindowPayload) {
+        activeWindowPayloads[payload.windowInstanceID] = payload
+        if windowRecords[payload.windowInstanceID] == nil {
+            windowRecords[payload.windowInstanceID] = NativeVirtualAppWindowRecord(
+                windowInstanceID: payload.windowInstanceID,
+                payload: payload,
+                appLabel: payload.displayAppTitle,
+                serial: payload.serial,
+                scidHex: "",
+                virtualDisplayId: nil,
+                state: .connecting(""),
+                isAudioActive: false,
+                isBackgrounded: false,
+                sceneSessionID: nil,
+                startedAt: Date()
+            )
+        }
+    }
+
+    public func registerSession(
+        _ session: NativeVirtualAppSession,
+        scid: UInt32,
+        serial: String,
+        sceneSessionID: String? = nil
+    ) {
+        let id = session.id
+        sessionRefs[id] = WeakSessionRef(session)
+        activeWindowPayloads[id] = session.payload
+        let scidHex = scid == 0 ? "" : String(format: "%08x", scid & 0x7FFF_FFFF)
+        var record = windowRecords[id] ?? NativeVirtualAppWindowRecord(
+            windowInstanceID: id,
+            payload: session.payload,
+            appLabel: session.currentAppLabel,
+            serial: serial,
+            scidHex: scidHex,
+            virtualDisplayId: session.virtualDisplayId,
+            state: session.state,
+            isAudioActive: session.audioState.isActive,
+            isBackgrounded: false,
+            sceneSessionID: sceneSessionID,
+            startedAt: Date()
+        )
+        record.appLabel = session.currentAppLabel
+        record.serial = serial
+        if !scidHex.isEmpty { record.scidHex = scidHex }
+        record.virtualDisplayId = session.virtualDisplayId
+        record.state = session.state
+        record.isAudioActive = session.audioState.isActive
+        if let sceneSessionID, !sceneSessionID.isEmpty {
+            record.sceneSessionID = sceneSessionID
+        }
+        windowRecords[id] = record
+    }
+
+    public func updateWindow(
+        windowInstanceID: UUID,
+        appLabel: String? = nil,
+        serial: String? = nil,
+        virtualDisplayId: String? = nil,
+        state: NativeVirtualAppSessionState? = nil,
+        isAudioActive: Bool? = nil,
+        isBackgrounded: Bool? = nil,
+        sceneSessionID: String? = nil
+    ) {
+        guard var record = windowRecords[windowInstanceID] else { return }
+        if let appLabel { record.appLabel = appLabel }
+        if let serial, !serial.isEmpty { record.serial = serial }
+        if let virtualDisplayId { record.virtualDisplayId = virtualDisplayId }
+        if let state { record.state = state }
+        if let isAudioActive { record.isAudioActive = isAudioActive }
+        if let isBackgrounded { record.isBackgrounded = isBackgrounded }
+        if let sceneSessionID, !sceneSessionID.isEmpty { record.sceneSessionID = sceneSessionID }
+        windowRecords[windowInstanceID] = record
+    }
+
+    public func unregister(windowInstanceID: UUID) {
+        activeWindowPayloads.removeValue(forKey: windowInstanceID)
+        windowRecords.removeValue(forKey: windowInstanceID)
+        sessionRefs.removeValue(forKey: windowInstanceID)
+    }
+
+    /// Deterministically tears down any virtual app session attached to a disconnected `UIScene`.
+    public func handleSceneDisconnected(persistentID: String) {
+        let matchingIDs = windowRecords.values
+            .filter { $0.sceneSessionID == persistentID }
+            .map(\.windowInstanceID)
+
+        for id in matchingIDs {
+            print("🧹 [WindowTracker] Scene disconnected (\(persistentID)); force-stopping window \(id)")
+            forceClose(windowInstanceID: id, destroySceneSession: false)
+        }
+    }
+
+    /// Brings an existing dedicated virtual window scene to the foreground.
+    public func focusWindow(windowInstanceID: UUID) {
+        guard let record = windowRecords[windowInstanceID] else { return }
+        let matchedSession = UIApplication.shared.openSessions.first { session in
+            if let expected = record.sceneSessionID, !expected.isEmpty {
+                return session.persistentIdentifier == expected
+            }
+            if let activity = session.stateRestorationActivity,
+               let decoded = VirtualAppWindowPayload(userActivity: activity) {
+                return decoded.windowInstanceID == windowInstanceID
+            }
+            return false
+        }
+        let options = UIScene.ActivationRequestOptions()
+        options.requestingScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        UIApplication.shared.requestSceneSessionActivation(
+            matchedSession,
+            userActivity: matchedSession == nil ? record.payload.toUserActivity() : nil,
+            options: options
+        ) { error in
+            print("⚠️ [WindowTracker] Failed to focus window \(windowInstanceID): \(error.localizedDescription)")
+        }
+    }
+
+    /// Force-stops a single virtual app window, kills its remote `scrcpy-server` scid,
+    /// unregisters it, and optionally destroys its iPadOS `UISceneSession`.
+    public func forceClose(windowInstanceID: UUID, destroySceneSession: Bool = true) {
+        let record = windowRecords[windowInstanceID]
+        let session = sessionRefs[windowInstanceID]?.session
+
+        if let session {
+            session.stop()
+        } else if let record, !record.serial.isEmpty, !record.scidHex.isEmpty {
+            NativeVirtualAppSession.killRemoteServer(serial: record.serial, scidHex: record.scidHex)
+        }
+
+        if destroySceneSession,
+           UIApplication.shared.supportsMultipleScenes,
+           let sceneID = record?.sceneSessionID,
+           let sceneSession = UIApplication.shared.openSessions.first(where: { $0.persistentIdentifier == sceneID }) {
+            let options = UIWindowSceneDestructionRequestOptions()
+            options.windowDismissalAnimation = .standard
+            UIApplication.shared.requestSceneSessionDestruction(sceneSession, options: options) { error in
+                print("⚠️ [WindowTracker] Scene destruction error: \(error.localizedDescription)")
+            }
+        }
+
+        unregister(windowInstanceID: windowInstanceID)
+    }
+
+    /// Closes every tracked virtual app window and cleans up each window's remote `scrcpy-server` process.
+    @discardableResult
+    public func closeAllWindowsAndCleanupRemote() -> Int {
+        let ids = Array(Set(Array(activeWindowPayloads.keys) + Array(windowRecords.keys)))
+        for id in ids {
+            forceClose(windowInstanceID: id, destroySceneSession: true)
+        }
+        let summary = String(
+            format: NSLocalizedString("Closed %d virtual window(s) and cleaned remote servers", comment: "Close all windows summary"),
+            ids.count
+        )
+        lastCleanupSummary = summary
+        if activeCount == 0 && SessionConnectionManager.shared.connectionStatus == ScrcpyStatusDisconnected {
+            BackgroundKeepAliveManager.shared.sessionDisconnected()
+        }
+        return ids.count
     }
 }
 
@@ -551,12 +800,35 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     private final class ThreadSafeRuntimeState: @unchecked Sendable {
         private let lock = NSLock()
         private var stopped = false
+        private var generation: UInt64 = 0
+        private var resolvedSerial: String = ""
         private var serverLogTail: [String] = []
         private var videoSize: CGSize = .zero
         private var controlSocket: ADBPOSIXSocket?
         private var onDecodedSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
         private var pendingMovePackets: [UInt64: Data] = [:]
         private var moveDrainScheduled = false
+
+        func advanceGeneration(stopped: Bool) -> UInt64 {
+            lock.lock()
+            generation &+= 1
+            self.stopped = stopped
+            let gen = generation
+            if stopped {
+                controlSocket = nil
+                pendingMovePackets.removeAll(keepingCapacity: true)
+                moveDrainScheduled = false
+            }
+            lock.unlock()
+            return gen
+        }
+
+        func isActive(generation expected: UInt64) -> Bool {
+            lock.lock()
+            let active = (!stopped && generation == expected)
+            lock.unlock()
+            return active
+        }
 
         func setStopped(_ value: Bool) {
             lock.lock()
@@ -569,6 +841,19 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let v = stopped
             lock.unlock()
             return v
+        }
+
+        func setResolvedSerial(_ serial: String) {
+            lock.lock()
+            resolvedSerial = serial
+            lock.unlock()
+        }
+
+        func currentResolvedSerial() -> String {
+            lock.lock()
+            let s = resolvedSerial
+            lock.unlock()
+            return s
         }
 
         func setVideoSize(_ size: CGSize) {
@@ -676,6 +961,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         self.currentUserId = payload.userId
         self.currentLauncherActivity = payload.launcherActivity
         self.resolvedSerial = payload.serial
+        self.runtimeState.setResolvedSerial(payload.serial)
 
         let tag = payload.windowInstanceID.uuidString.prefix(8)
         self.ioQueue = DispatchQueue(label: "com.scrcpy.vapp.\(tag).lifecycle", qos: .userInitiated)
@@ -699,18 +985,73 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
 
         self.audioPlayer.onStateChanged = { [weak self] newState in
-            self?.audioState = newState
+            guard let self else { return }
+            self.audioState = newState
+            NativeVirtualAppWindowTracker.shared.updateWindow(
+                windowInstanceID: self.id,
+                isAudioActive: newState.isActive
+            )
+        }
+    }
+
+    private var isWindowBackgrounded: Bool = false
+    private var attachedSceneSessionID: String? = nil
+
+    public func attachSceneSessionID(_ persistentID: String?) {
+        guard let persistentID, !persistentID.isEmpty else { return }
+        attachedSceneSessionID = persistentID
+        NativeVirtualAppWindowTracker.shared.updateWindow(
+            windowInstanceID: id,
+            sceneSessionID: persistentID
+        )
+    }
+
+    public func handleSceneEnteredBackground() {
+        isWindowBackgrounded = true
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        NativeVirtualAppWindowTracker.shared.updateWindow(
+            windowInstanceID: id,
+            isBackgrounded: true
+        )
+    }
+
+    /// Sends a best-effort asynchronous `pkill -f 'scid=<hex>'` so orphaned Android
+    /// `scrcpy-server` processes and virtual displays never survive window close.
+    nonisolated public static func killRemoteServer(serial: String, scidHex: String) {
+        let safeHex = scidHex.filter { $0.isHexDigit }
+        guard !serial.isEmpty, !safeHex.isEmpty else { return }
+        let listenPort = Int(ADBClient.shared().listenPort)
+        guard listenPort > 0 else { return }
+        DispatchQueue.global(qos: .utility).async {
+            guard let killer = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 2.0) else {
+                return
+            }
+            defer { killer.close() }
+            try? killer.switchTransport(serial: serial)
+            try? killer.sendADBRequest("shell:pkill -f 'scid=\(safeHex)' >/dev/null 2>&1 || true")
+            _ = killer.readChunk(maxBytes: 256)
         }
     }
 
     deinit {
         let scidToRelease = scid
+        let serialToKill = runtimeState.currentResolvedSerial()
+        let sh = shellSocket
+        let vid = videoSocket
+        let ctrl = controlSocket
         audioPlayer.stop()
-        shellSocket?.close()
-        videoSocket?.close()
-        controlSocket?.close()
         if scidToRelease != 0 {
+            let scidHex = String(format: "%08x", scidToRelease & 0x7FFF_FFFF)
             NativeVirtualAppResourceAllocator.shared.releaseSCID(scidToRelease)
+            if !serialToKill.isEmpty {
+                Self.killRemoteServer(serial: serialToKill, scidHex: scidHex)
+            }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            ctrl?.close()
+            vid?.close()
+            sh?.close()
         }
     }
 
@@ -724,13 +1065,18 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         runtimeState.isStopped()
     }
 
+    nonisolated private func isGenerationActive(_ generation: UInt64) -> Bool {
+        runtimeState.isActive(generation: generation)
+    }
+
     public func start(initialViewportSizePoints: CGSize, scale: CGFloat) {
         guard state == .idle || state.isDisconnectedOrFailed else { return }
 
-        setStoppedFlag(false)
+        let activeGeneration = runtimeState.advanceGeneration(stopped: false)
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         hasStartedInitialApp = false
+        isWindowBackgrounded = false
         lastViewportPoints = initialViewportSizePoints
         lastViewportScale = max(1.0, scale)
 
@@ -758,13 +1104,18 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
         let allocatedSCID = NativeVirtualAppResourceAllocator.shared.allocateSCID()
         scid = allocatedSCID
-        NativeVirtualAppWindowTracker.shared.register(payload)
-
-        state = .connecting(
+        let connectingState: NativeVirtualAppSessionState = .connecting(
             String(
                 format: NSLocalizedString("Connecting to %@...", comment: "Native virtual app connecting status"),
                 payload.deviceDisplayName.isEmpty ? payload.serial : payload.deviceDisplayName
             )
+        )
+        state = connectingState
+        NativeVirtualAppWindowTracker.shared.registerSession(
+            self,
+            scid: allocatedSCID,
+            serial: resolvedSerial,
+            sceneSessionID: attachedSceneSessionID
         )
 
         let payloadCopy = payload
@@ -780,11 +1131,18 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                let netInfo = await SessionNetworking.shared.getConnectionInfo(for: savedModel) {
                 effectiveSerial = "\(netInfo.host):\(netInfo.port)"
             }
+            guard self.isGenerationActive(activeGeneration) else { return }
             self.resolvedSerial = effectiveSerial
+            self.runtimeState.setResolvedSerial(effectiveSerial)
+            NativeVirtualAppWindowTracker.shared.updateWindow(
+                windowInstanceID: self.id,
+                serial: effectiveSerial
+            )
 
             self.ioQueue.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.isGenerationActive(activeGeneration) else { return }
                 self.runConnectionPipeline(
+                    generation: activeGeneration,
                     serial: effectiveSerial,
                     scid: allocatedSCID,
                     initialSpec: initialSpec,
@@ -806,7 +1164,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     }
 
     public func stop(silent: Bool = false) {
-        setStoppedFlag(true)
+        _ = runtimeState.advanceGeneration(stopped: true)
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         resizeDebounceWorkItem?.cancel()
@@ -820,23 +1178,26 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let ctrl = controlSocket
         let vid = videoSocket
         let sh = shellSocket
+        let scidToRelease = scid
+        let serialToKill = resolvedSerial
         controlSocket = nil
         videoSocket = nil
         shellSocket = nil
-        runtimeState.setControlSocket(nil)
+        scid = 0
 
-        // Closing control & video sockets immediately causes Android's scrcpy-server
-        // for THIS specific `scid` to exit cleanly and release its VirtualDisplay,
-        // without affecting any other running virtual app windows.
-        ioQueue.async {
+        // Close sockets off the blocked serial `ioQueue` so in-flight connect/read loops unwind IMMEDIATELY.
+        DispatchQueue.global(qos: .userInitiated).async {
             ctrl?.close()
             vid?.close()
             sh?.close()
         }
 
-        if scid != 0 {
-            NativeVirtualAppResourceAllocator.shared.releaseSCID(scid)
-            scid = 0
+        if scidToRelease != 0 {
+            let scidHex = String(format: "%08x", scidToRelease & 0x7FFF_FFFF)
+            NativeVirtualAppResourceAllocator.shared.releaseSCID(scidToRelease)
+            if !serialToKill.isEmpty {
+                Self.killRemoteServer(serial: serialToKill, scidHex: scidHex)
+            }
         }
 
         NativeVirtualAppWindowTracker.shared.unregister(windowInstanceID: id)
@@ -851,6 +1212,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     // MARK: - Background Connection Pipeline (Zero Global Stream State)
 
     nonisolated private func runConnectionPipeline(
+        generation: UInt64,
         serial: String,
         scid: UInt32,
         initialSpec: VirtualDisplaySpec,
@@ -858,31 +1220,33 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         bitRate: Int,
         maxFPS: Int
     ) {
+        guard isGenerationActive(generation) else { return }
+
         // Step 1: Ensure in-process ADB daemon is running and get its local TCP listen port
         let adb = ADBClient.shared()
         guard adb.ensureADBLaunched() else {
-            failSession(NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error"))
+            failSession(NSLocalizedString("Local ADB service failed to start.", comment: "ADB start error"), generation: generation)
             return
         }
         let listenPort = Int(adb.listenPort)
         guard listenPort > 0 else {
-            failSession(NSLocalizedString("Local ADB daemon port is unavailable.", comment: "ADB port error"))
+            failSession(NSLocalizedString("Local ADB daemon port is unavailable.", comment: "ADB port error"), generation: generation)
             return
         }
 
         // Step 2: Ensure device transport is connected and scrcpy-server.jar is deployed (idempotent)
-        updateConnectingMessage(NSLocalizedString("Preparing virtual display...", comment: "Preparing virtual display status"))
+        updateConnectingMessage(NSLocalizedString("Preparing virtual display...", comment: "Preparing virtual display status"), generation: generation)
         do {
             try NativeScrcpyServerDeployer.shared.ensureDeviceReadyAndServerDeployed(
                 serial: serial,
                 listenPort: listenPort
             )
         } catch {
-            failSession(error.localizedDescription)
+            failSession(error.localizedDescription, generation: generation)
             return
         }
 
-        if checkStopped() { return }
+        if !isGenerationActive(generation) { return }
 
         // Step 3: Launch dedicated `scrcpy-server` v4.0 instance on its own shell TCP socket
         let launchConfig = ScrcpyV4ServerLaunchConfig(
@@ -907,12 +1271,12 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             failSession(String(
                 format: NSLocalizedString("Failed to start virtual display server: %@", comment: "Server launch failed"),
                 error.localizedDescription
-            ))
+            ), generation: generation)
             return
         }
 
         Task { @MainActor [weak self] in
-            guard let self, !self.checkStopped() else {
+            guard let self, self.isGenerationActive(generation) else {
                 openedShellSocket.close()
                 return
             }
@@ -920,17 +1284,19 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
 
         // Drain server stdout/stderr on its own thread and parse `virtualDisplayId`
-        startShellLogReader(socket: openedShellSocket)
+        startShellLogReader(socket: openedShellSocket, generation: generation)
 
         // Step 4: Connect Video socket to `localabstract:scrcpy_<scid>` (poll until server binds)
         updateConnectingMessage(
             String(
                 format: NSLocalizedString("Starting %@...", comment: "Starting app status"),
                 payload.appLabel
-            )
+            ),
+            generation: generation
         )
 
         guard let openedVideoSocket = connectAbstractSocketWithRetry(
+            generation: generation,
             listenPort: listenPort,
             serial: serial,
             socketName: socketName,
@@ -938,10 +1304,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             maxAttempts: 90,
             delayMs: 80
         ) else {
-            if !checkStopped() {
+            if isGenerationActive(generation) {
                 let tail = recentServerErrorSummary()
                 let baseMsg = NSLocalizedString("Timed out connecting to virtual display video stream.", comment: "Video connect timeout")
-                failSession(tail.isEmpty ? baseMsg : "\(baseMsg)\n\(tail)")
+                failSession(tail.isEmpty ? baseMsg : "\(baseMsg)\n\(tail)", generation: generation)
             }
             openedShellSocket.close()
             return
@@ -949,6 +1315,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
         // Step 5: Connect Control socket to `localabstract:scrcpy_<scid>`
         guard let openedControlSocket = connectAbstractSocketWithRetry(
+            generation: generation,
             listenPort: listenPort,
             serial: serial,
             socketName: socketName,
@@ -956,10 +1323,17 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             maxAttempts: 25,
             delayMs: 50
         ) else {
-            if !checkStopped() {
-                failSession(NSLocalizedString("Failed to open virtual display control channel.", comment: "Control connect failed"))
+            if isGenerationActive(generation) {
+                failSession(NSLocalizedString("Failed to open virtual display control channel.", comment: "Control connect failed"), generation: generation)
             }
             openedVideoSocket.close()
+            openedShellSocket.close()
+            return
+        }
+
+        guard isGenerationActive(generation) else {
+            openedVideoSocket.close()
+            openedControlSocket.close()
             openedShellSocket.close()
             return
         }
@@ -972,7 +1346,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         runtimeState.setControlSocket(openedControlSocket)
 
         Task { @MainActor [weak self] in
-            guard let self, !self.checkStopped() else {
+            guard let self, self.isGenerationActive(generation) else {
                 openedVideoSocket.close()
                 openedControlSocket.close()
                 openedShellSocket.close()
@@ -983,15 +1357,21 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
 
         // Start device-message reader on control socket (drains clipboard/ack messages)
-        startControlDeviceMessageReader(socket: openedControlSocket)
+        startControlDeviceMessageReader(socket: openedControlSocket, generation: generation)
 
         // Step 6: Run video stream handshake + demux + hardware sample buffer loop
         videoReadQueue.async { [weak self] in
-            self?.runVideoStreamLoop(videoSocket: openedVideoSocket, controlSocket: openedControlSocket)
+            self?.runVideoStreamLoop(
+                generation: generation,
+                videoSocket: openedVideoSocket,
+                controlSocket: openedControlSocket,
+                shellSocket: openedShellSocket
+            )
         }
     }
 
     nonisolated private func connectAbstractSocketWithRetry(
+        generation: UInt64,
         listenPort: Int,
         serial: String,
         socketName: String,
@@ -1000,7 +1380,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         delayMs: UInt32
     ) -> ADBPOSIXSocket? {
         for _ in 0..<maxAttempts {
-            if checkStopped() { return nil }
+            if !isGenerationActive(generation) { return nil }
             if let sock = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 2.0) {
                 do {
                     try sock.switchTransport(serial: serial)
@@ -1019,10 +1399,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         return nil
     }
 
-    nonisolated private func startShellLogReader(socket: ADBPOSIXSocket) {
+    nonisolated private func startShellLogReader(socket: ADBPOSIXSocket, generation: UInt64) {
         shellLogQueue.async { [weak self] in
             var lineRemainder = ""
-            while let chunk = socket.readChunk(maxBytes: 2048) {
+            while let self, self.isGenerationActive(generation), let chunk = socket.readChunk(maxBytes: 2048) {
                 let text = String(decoding: chunk, as: UTF8.self)
                 let combined = lineRemainder + text
                 let parts = combined.components(separatedBy: "\n")
@@ -1031,11 +1411,15 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 for line in parts.dropLast() {
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
-                    self?.recordServerLogLine(trimmed)
+                    self.recordServerLogLine(trimmed)
                     if let parsedVDId = ScrcpyV4ServerLaunchConfig.parseVirtualDisplayId(fromServerLogLine: trimmed) {
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.isGenerationActive(generation) else { return }
                             self.virtualDisplayId = parsedVDId
+                            NativeVirtualAppWindowTracker.shared.updateWindow(
+                                windowInstanceID: self.id,
+                                virtualDisplayId: parsedVDId
+                            )
                             if let pending = self.pendingClonedAppLaunch {
                                 self.pendingClonedAppLaunch = nil
                                 self.launchClonedAppViaAM(
@@ -1053,9 +1437,9 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
-    nonisolated private func startControlDeviceMessageReader(socket: ADBPOSIXSocket) {
+    nonisolated private func startControlDeviceMessageReader(socket: ADBPOSIXSocket, generation: UInt64) {
         controlReadQueue.async { [weak self] in
-            while let self, !self.checkStopped() {
+            while let self, self.isGenerationActive(generation) {
                 do {
                     let typeByte = try socket.readExact(1)[0]
                     switch typeByte {
@@ -1089,7 +1473,17 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
-    nonisolated private func runVideoStreamLoop(videoSocket: ADBPOSIXSocket, controlSocket: ADBPOSIXSocket) {
+    nonisolated private func runVideoStreamLoop(
+        generation: UInt64,
+        videoSocket: ADBPOSIXSocket,
+        controlSocket: ADBPOSIXSocket,
+        shellSocket: ADBPOSIXSocket
+    ) {
+        defer {
+            controlSocket.close()
+            videoSocket.close()
+            shellSocket.close()
+        }
         do {
             // 1. Read 64-byte device name meta
             let deviceMetaData = try videoSocket.readExact(ScrcpyV4StreamParser.deviceMetaLength)
@@ -1098,7 +1492,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             // 2. Read 4-byte codec id
             let codecData = try videoSocket.readExact(ScrcpyV4StreamParser.codecIdLength)
             guard let parsedCodec = ScrcpyV4StreamParser.parseCodecId(from: codecData) else {
-                failSession(NSLocalizedString("Invalid video codec header from device.", comment: "Codec header error"))
+                failSession(NSLocalizedString("Invalid video codec header from device.", comment: "Codec header error"), generation: generation)
                 return
             }
 
@@ -1109,10 +1503,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             case .h265:
                 activeCodec = .h265
             case .disabled, .configError:
-                failSession(NSLocalizedString("Android device failed to initialize virtual display encoder.", comment: "Encoder init error"))
+                failSession(NSLocalizedString("Android device failed to initialize virtual display encoder.", comment: "Encoder init error"), generation: generation)
                 return
             default:
-                failSession(NSLocalizedString("Unsupported video codec from Android device.", comment: "Unsupported codec error"))
+                failSession(NSLocalizedString("Unsupported video codec from Android device.", comment: "Unsupported codec error"), generation: generation)
                 return
             }
 
@@ -1120,7 +1514,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             var headerBuf = Data(count: ScrcpyV4StreamParser.packetHeaderLength)
             try videoSocket.readExact(into: &headerBuf, count: ScrcpyV4StreamParser.packetHeaderLength)
             guard case let .session(initW, initH, _) = ScrcpyV4StreamParser.parsePacketHeader(from: headerBuf) else {
-                failSession(NSLocalizedString("Unexpected stream framing (missing initial session header).", comment: "Missing session header"))
+                failSession(NSLocalizedString("Unexpected stream framing (missing initial session header).", comment: "Missing session header"), generation: generation)
                 return
             }
 
@@ -1128,28 +1522,48 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             runtimeState.setVideoSize(initSize)
 
             Task { @MainActor [weak self] in
-                guard let self, !self.checkStopped() else { return }
+                guard let self, self.isGenerationActive(generation) else { return }
                 self.deviceName = parsedDeviceName
                 self.videoSize = initSize
                 self.state = .streaming
                 self.hasEverStreamed = true
                 self.reconnectAttemptCount = 0
                 self.reconnectionPhase = .idle
+                NativeVirtualAppWindowTracker.shared.updateWindow(
+                    windowInstanceID: self.id,
+                    state: .streaming
+                )
                 self.launchInitialAppIfNeeded()
+            }
+
+            final class FlushFlagBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var value = true
+                func set(_ v: Bool) {
+                    lock.lock()
+                    value = v
+                    lock.unlock()
+                }
+                func consume() -> Bool {
+                    lock.lock()
+                    let v = value
+                    value = false
+                    lock.unlock()
+                    return v
+                }
             }
 
             let assembler = NativeAnnexBVideoAssembler(codec: activeCodec)
             let hwDecoder = NativeHardwareVideoDecoder()
             var payloadBuf = Data()
-            var pendingSessionFlush = true
+            let pendingSessionFlush = FlushFlagBox()
 
             var framesInSecond = 0
             var fpsWindowStart = CFAbsoluteTimeGetCurrent()
 
             hwDecoder.onDecodedSampleBuffer = { [weak self] decodedSample in
-                guard let self, !self.checkStopped() else { return }
-                let shouldFlush = pendingSessionFlush
-                pendingSessionFlush = false
+                guard let self, self.isGenerationActive(generation) else { return }
+                let shouldFlush = pendingSessionFlush.consume()
                 // Enqueue DIRECTLY on background decode thread — zero MainActor queueing lag!
                 self.runtimeState.deliverSampleBuffer(decodedSample, flushFirst: shouldFlush)
 
@@ -1167,7 +1581,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             defer { hwDecoder.invalidate() }
 
             // 4. Main packet demux loop
-            while !checkStopped() {
+            while isGenerationActive(generation) {
                 try videoSocket.readExact(into: &headerBuf, count: ScrcpyV4StreamParser.packetHeaderLength)
                 guard let header = ScrcpyV4StreamParser.parsePacketHeader(from: headerBuf) else {
                     break
@@ -1177,11 +1591,11 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 case .session(let newW, let newH, _):
                     assembler.resetForNewSession()
                     hwDecoder.resetForNewSession()
-                    pendingSessionFlush = true
+                    pendingSessionFlush.set(true)
                     let newSize = CGSize(width: CGFloat(newW), height: CGFloat(newH))
                     runtimeState.setVideoSize(newSize)
                     Task { @MainActor [weak self] in
-                        guard let self, !self.checkStopped() else { return }
+                        guard let self, self.isGenerationActive(generation) else { return }
                         self.videoSize = newSize
                         self.onRequestLayerFlush?()
                     }
@@ -1208,19 +1622,15 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 }
             }
         } catch {
-            if !checkStopped() {
+            if isGenerationActive(generation) {
                 let tail = recentServerErrorSummary()
                 let msg = tail.isEmpty ? error.localizedDescription : tail
                 Task { @MainActor [weak self] in
-                    guard let self, !self.checkStopped() else { return }
+                    guard let self, self.isGenerationActive(generation) else { return }
                     self.handleUnexpectedStreamLoss(reason: msg)
                 }
             }
         }
-
-        // Clean up sockets on stream end
-        controlSocket.close()
-        videoSocket.close()
     }
 
     private var pendingClonedAppLaunch: (packageName: String, userId: Int, activity: String?, forceStop: Bool)? = nil
@@ -1643,6 +2053,11 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     // MARK: - Two-Phase Auto-Healing Reconnection Manager (Android-Dex Inspired)
 
     public func handleSceneBecameActive() {
+        isWindowBackgrounded = false
+        NativeVirtualAppWindowTracker.shared.updateWindow(
+            windowInstanceID: id,
+            isBackgrounded: false
+        )
         if state.isStreaming {
             resetVideo()
         } else if hasEverStreamed && !reconnectionPhase.isRecovering && state.isDisconnectedOrFailed {
@@ -1652,14 +2067,30 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
     private func handleUnexpectedStreamLoss(reason: String) {
         audioPlayer.stop()
+        if isWindowBackgrounded {
+            state = .disconnected(reason)
+            NativeVirtualAppWindowTracker.shared.updateWindow(
+                windowInstanceID: id,
+                state: .disconnected(reason),
+                isAudioActive: false,
+                isBackgrounded: true
+            )
+            return
+        }
         if hasEverStreamed {
             triggerAutoReconnect(reason: reason)
         } else {
             state = .disconnected(reason)
+            NativeVirtualAppWindowTracker.shared.updateWindow(
+                windowInstanceID: id,
+                state: .disconnected(reason),
+                isAudioActive: false
+            )
         }
     }
 
     private func triggerAutoReconnect(reason: String) {
+        guard !isWindowBackgrounded else { return }
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
 
@@ -1668,6 +2099,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         guard nextAttempt <= maxTotalAttempts else {
             reconnectionPhase = .failed(reason)
             state = .disconnected(reason)
+            NativeVirtualAppWindowTracker.shared.updateWindow(
+                windowInstanceID: id,
+                state: .disconnected(reason)
+            )
             return
         }
 
@@ -1678,22 +2113,40 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         } else {
             reconnectionPhase = .phase2FullRestart(attempt: nextAttempt - 1, maxAttempts: maxPhase2Attempts)
         }
-        state = .connecting(reconnectionPhase.localizedHeadline)
+        let connectingState: NativeVirtualAppSessionState = .connecting(reconnectionPhase.localizedHeadline)
+        state = connectingState
+        NativeVirtualAppWindowTracker.shared.updateWindow(
+            windowInstanceID: id,
+            state: connectingState
+        )
 
         let targetSerial = resolvedSerial
         let delaySeconds: TimeInterval = isPhase1 ? 0.65 : 1.6
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.checkStopped() else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                // Phase 1 & 2: ensure local ADB daemon survived iPadOS backgrounding + reconnect device
+            guard let self, !self.checkStopped(), !self.isWindowBackgrounded else { return }
+            let capturedGen = self.runtimeState.advanceGeneration(stopped: false)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self, self.isGenerationActive(capturedGen) else { return }
                 let adb = ADBClient.shared()
-                _ = adb.recoverLocalADBDaemonIfNeeded()
+                if !adb.isLocalADBDaemonAlive() {
+                    _ = adb.recoverLocalADBDaemonIfNeeded()
+                }
+                guard self.isGenerationActive(capturedGen) else { return }
                 if !targetSerial.isEmpty {
-                    var rc: Int32 = -1
-                    _ = adb.executeADBCommand(["connect", targetSerial], returnCode: &rc)
+                    let listenPort = Int(adb.listenPort)
+                    var reachable = false
+                    if listenPort > 0,
+                       let probe = try? ADBPOSIXSocket.connectLocalADB(port: listenPort, timeoutSeconds: 1.5) {
+                        defer { probe.close() }
+                        reachable = (try? probe.switchTransport(serial: targetSerial)) != nil
+                    }
+                    if !reachable && self.isGenerationActive(capturedGen) {
+                        var rc: Int32 = -1
+                        _ = adb.executeADBCommand(["connect", targetSerial], returnCode: &rc)
+                    }
                 }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.checkStopped() else { return }
+                    guard let self, self.isGenerationActive(capturedGen), !self.isWindowBackgrounded else { return }
                     let savedPhase = self.reconnectionPhase
                     let savedAttempt = self.reconnectAttemptCount
                     let vp = self.lastViewportPoints
@@ -1826,17 +2279,50 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
     // MARK: - Private Helpers
 
-    nonisolated private func updateConnectingMessage(_ message: String) {
+    nonisolated private func updateConnectingMessage(_ message: String, generation: UInt64) {
         Task { @MainActor [weak self] in
-            guard let self, !self.checkStopped() else { return }
-            self.state = .connecting(message)
+            guard let self, self.isGenerationActive(generation) else { return }
+            let nextState: NativeVirtualAppSessionState = .connecting(message)
+            self.state = nextState
+            NativeVirtualAppWindowTracker.shared.updateWindow(
+                windowInstanceID: self.id,
+                state: nextState
+            )
         }
     }
 
-    nonisolated private func failSession(_ message: String) {
+    nonisolated private func failSession(_ message: String, generation: UInt64) {
         Task { @MainActor [weak self] in
-            guard let self, !self.checkStopped() else { return }
-            self.state = .failed(message)
+            guard let self, self.isGenerationActive(generation) else { return }
+            let ctrl = self.controlSocket
+            let vid = self.videoSocket
+            let sh = self.shellSocket
+            self.controlSocket = nil
+            self.videoSocket = nil
+            self.shellSocket = nil
+            let scidToRelease = self.scid
+            let serialToKill = self.resolvedSerial
+            self.scid = 0
+            self.audioPlayer.stop()
+            DispatchQueue.global(qos: .utility).async {
+                ctrl?.close()
+                vid?.close()
+                sh?.close()
+            }
+            if scidToRelease != 0 {
+                let scidHex = String(format: "%08x", scidToRelease & 0x7FFF_FFFF)
+                NativeVirtualAppResourceAllocator.shared.releaseSCID(scidToRelease)
+                if !serialToKill.isEmpty {
+                    Self.killRemoteServer(serial: serialToKill, scidHex: scidHex)
+                }
+            }
+            let failedState: NativeVirtualAppSessionState = .failed(message)
+            self.state = failedState
+            NativeVirtualAppWindowTracker.shared.updateWindow(
+                windowInstanceID: self.id,
+                state: failedState,
+                isAudioActive: false
+            )
         }
     }
 

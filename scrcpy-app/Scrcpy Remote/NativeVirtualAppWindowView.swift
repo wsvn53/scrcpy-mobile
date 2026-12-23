@@ -116,6 +116,7 @@ public struct NativeVirtualAppWindowView: View {
     @State private var showAppSwitcherSheet: Bool = false
     @State private var showDPISheet: Bool = false
     @State private var showNotificationsSheet: Bool = false
+    @State private var activeNotificationHub: AndroidCompanionHubClient? = nil
     @State private var hasStartedSession: Bool = false
 
     // Compact draggable floating handle & two-level menu state
@@ -157,6 +158,9 @@ public struct NativeVirtualAppWindowView: View {
                         if hostWindow !== window {
                             hostWindow = window
                         }
+                        if let sceneSessionID = window.windowScene?.session.persistentIdentifier {
+                            session.attachSceneSessionID(sceneSessionID)
+                        }
                     }
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
@@ -192,6 +196,9 @@ public struct NativeVirtualAppWindowView: View {
                     .zIndex(30)
             }
             .onAppear {
+                if let sceneSessionID = hostWindow?.windowScene?.session.persistentIdentifier {
+                    session.attachSceneSessionID(sceneSessionID)
+                }
                 guard !hasStartedSession else { return }
                 hasStartedSession = true
                 let scale = hostWindow?.screen.scale ?? UIScreen.main.scale
@@ -200,11 +207,18 @@ public struct NativeVirtualAppWindowView: View {
             }
             .onDisappear {
                 dimWorkItem?.cancel()
-                session.stop()
+                // Dedicated iPadOS window scenes are deterministically torn down by close button,
+                // ActiveVirtualWindowsSheet, or `UIScene.didDisconnectNotification` — never prematurely
+                // stopped on transient SwiftUI layout transitions. Inline iPhone sheets stop on disappear.
+                if !isDedicatedWindowScene {
+                    session.stop()
+                }
             }
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
                     session.handleSceneBecameActive()
+                } else if newPhase == .background {
+                    session.handleSceneEnteredBackground()
                 }
             }
         }
@@ -219,33 +233,37 @@ public struct NativeVirtualAppWindowView: View {
             VirtualDisplayDPISheet(session: session, hostWindow: hostWindow)
         }
         .sheet(isPresented: $showNotificationsSheet) {
-            let hub = AndroidCompanionHubRegistry.shared.client(forSerial: session.resolvedSerial)
-            DeviceNotificationsSheet(
-                hub: hub,
-                serial: session.resolvedSerial,
-                onOpenAppPackage: { pkg, appName in
-                    showNotificationsSheet = false
-                    let targetPayload = VirtualAppWindowPayload(
-                        sessionID: payload.sessionID,
-                        host: payload.host,
-                        port: payload.port,
-                        packageName: pkg,
-                        appLabel: appName,
-                        deviceDisplayName: payload.deviceDisplayName,
-                        useTailscale: payload.useTailscale,
-                        forceStopBeforeStart: true,
-                        userId: 0
-                    )
-                    MultiWindowVirtualAppOpener.open(payload: targetPayload) { _ in
-                        session.switchApp(
-                            to: RemoteAndroidApp(packageName: pkg, displayName: appName, isSystemApp: false),
-                            forceStop: true
+            if let hub = activeNotificationHub {
+                DeviceNotificationsSheet(
+                    hub: hub,
+                    serial: hub.serial,
+                    onOpenAppPackage: { pkg, appName in
+                        showNotificationsSheet = false
+                        let targetPayload = VirtualAppWindowPayload(
+                            sessionID: payload.sessionID,
+                            host: payload.host,
+                            port: payload.port,
+                            packageName: pkg,
+                            appLabel: appName,
+                            deviceDisplayName: payload.deviceDisplayName,
+                            useTailscale: payload.useTailscale,
+                            forceStopBeforeStart: true,
+                            userId: 0
                         )
+                        MultiWindowVirtualAppOpener.open(payload: targetPayload) { _ in
+                            session.switchApp(
+                                to: RemoteAndroidApp(packageName: pkg, displayName: appName, isSystemApp: false),
+                                forceStop: true
+                            )
+                        }
                     }
+                )
+                .onAppear { hub.retainSubscription() }
+                .onDisappear {
+                    hub.releaseSubscription()
+                    activeNotificationHub = nil
                 }
-            )
-            .onAppear { hub.retainSubscription() }
-            .onDisappear { hub.releaseSubscription() }
+            }
         }
     }
 
@@ -687,6 +705,7 @@ public struct NativeVirtualAppWindowView: View {
             session.toggleAudio(inWindow: hostWindow)
         case .notifications:
             collapseFloatingMenu()
+            activeNotificationHub = AndroidCompanionHubRegistry.shared.client(forSerial: session.resolvedSerial)
             showNotificationsSheet = true
         case .forceStop:
             collapseFloatingMenu()
@@ -1036,5 +1055,187 @@ public enum AppBadgeColorPalette {
         if lower.contains("docs") || lower.contains("wps") || lower.contains("office") { return "doc.text.fill" }
         if isSystemApp { return "gearshape.2.fill" }
         return nil
+    }
+}
+
+// MARK: - Active Virtual Windows Manager Sheet
+
+/// Lists every open or backgrounded virtual Android app window with live status,
+/// SCID, virtual display ID, audio state, bring-to-front focus, per-window force close,
+/// and one-tap close-all + remote `scrcpy-server` cleanup.
+public struct ActiveVirtualWindowsSheet: View {
+    @ObservedObject private var tracker = NativeVirtualAppWindowTracker.shared
+    @Environment(\.dismiss) private var dismiss
+
+    public init() {}
+
+    public var body: some View {
+        NavigationView {
+            List {
+                if tracker.orderedRecords.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "macwindow.badge.plus")
+                            .font(.system(size: 36))
+                            .foregroundColor(.secondary)
+                        Text(NSLocalizedString("No active virtual windows", comment: "Empty active windows list"))
+                            .font(.headline)
+                        Text(NSLocalizedString("All virtual app windows and their remote display sessions are closed.", comment: "All virtual windows closed detail"))
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+                    .listRowBackground(Color.clear)
+                } else {
+                    Section {
+                        ForEach(tracker.orderedRecords) { record in
+                            windowRow(record)
+                        }
+                    } header: {
+                        Text(String(format: NSLocalizedString("%d Active Windows", comment: "Active virtual windows count"), tracker.activeCount))
+                    } footer: {
+                        Text(NSLocalizedString("Force-closing a window immediately shuts down its sockets, audio stream, and remote Android virtual display process.", comment: "Force close explanation footer"))
+                    }
+
+                    Section {
+                        Button(role: .destructive) {
+                            ScrcpyHaptics.mediumImpact()
+                            _ = tracker.closeAllWindowsAndCleanupRemote()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Label(
+                                    NSLocalizedString("Close All Windows & Clean Remote", comment: "Close all windows button"),
+                                    systemImage: "xmark.circle.fill"
+                                )
+                                .font(.body.weight(.semibold))
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(NSLocalizedString("Active Windows", comment: "Active windows sheet title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(NSLocalizedString("Done", comment: "Done button")) {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private func windowRow(_ record: NativeVirtualAppWindowRecord) -> some View {
+        HStack(spacing: 12) {
+            statusBadgeDot(for: record)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(record.appLabel)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                    if record.isAudioActive {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.caption2)
+                            .foregroundColor(.green)
+                    }
+                }
+
+                Text(subtitleText(for: record))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Text(statusText(for: record))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(statusColor(for: record))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(statusColor(for: record).opacity(0.14), in: Capsule())
+
+                    if !record.scidHex.isEmpty {
+                        Text("scid=\(record.scidHex)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    if let vdId = record.virtualDisplayId, !vdId.isEmpty {
+                        Text("vd=\(vdId)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if UIApplication.shared.supportsMultipleScenes {
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    tracker.focusWindow(windowInstanceID: record.windowInstanceID)
+                    dismiss()
+                } label: {
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.body.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(Text(NSLocalizedString("Focus Window", comment: "Focus virtual window")))
+            }
+
+            Button(role: .destructive) {
+                ScrcpyHaptics.mediumImpact()
+                tracker.forceClose(windowInstanceID: record.windowInstanceID, destroySceneSession: true)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+                    .foregroundColor(.red.opacity(0.85))
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(Text(NSLocalizedString("Force Close", comment: "Force close virtual window")))
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func subtitleText(for record: NativeVirtualAppWindowRecord) -> String {
+        let device = record.payload.deviceDisplayName.isEmpty ? record.serial : record.payload.deviceDisplayName
+        return "\(device) · \(record.payload.packageName)"
+    }
+
+    private func statusText(for record: NativeVirtualAppWindowRecord) -> String {
+        if record.isBackgrounded {
+            return NSLocalizedString("Backgrounded", comment: "Window state backgrounded")
+        }
+        switch record.state {
+        case .streaming:
+            return NSLocalizedString("Streaming", comment: "Window state streaming")
+        case .connecting:
+            return NSLocalizedString("Connecting", comment: "Window state connecting")
+        case .failed:
+            return NSLocalizedString("Error", comment: "Window state error")
+        case .disconnected:
+            return NSLocalizedString("Disconnected", comment: "Window state disconnected")
+        case .idle:
+            return NSLocalizedString("Idle", comment: "Window state idle")
+        }
+    }
+
+    private func statusColor(for record: NativeVirtualAppWindowRecord) -> Color {
+        if record.isBackgrounded { return .orange }
+        switch record.state {
+        case .streaming: return .green
+        case .connecting: return .blue
+        case .failed, .disconnected: return .red
+        case .idle: return .secondary
+        }
+    }
+
+    private func statusBadgeDot(for record: NativeVirtualAppWindowRecord) -> some View {
+        Circle()
+            .fill(statusColor(for: record))
+            .frame(width: 10, height: 10)
     }
 }

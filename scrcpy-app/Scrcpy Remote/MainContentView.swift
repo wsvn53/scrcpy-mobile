@@ -42,11 +42,13 @@ struct MainContentView: View {
     @StateObject private var connectionManager = SessionConnectionManager.shared
     @ObservedObject private var discoveryService = ADBDiscoveryService.shared
     @ObservedObject private var multiWindowCoordinator = MultiWindowSceneCoordinator.shared
+    @ObservedObject private var windowTracker = NativeVirtualAppWindowTracker.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var currentSceneID: String = UUID().uuidString
     @State private var pendingSceneSwitchRequest: (session: ScrcpySession, virtualDesktop: Bool, activeTitle: String)? = nil
     @State private var showSceneSwitchConfirmation: Bool = false
+    @State private var isActiveWindowsSheetPresented: Bool = false
 
     @State private var selectedTab = 0
     @State private var isSettingsPresented = false
@@ -394,6 +396,24 @@ struct MainContentView: View {
                             .disabled(connectionManager.isConnecting)
                         }
                         ToolbarItemGroup(placement: .navigationBarTrailing) {
+                            if windowTracker.activeCount > 0 {
+                                Button(action: {
+                                    ScrcpyHaptics.lightImpact()
+                                    isActiveWindowsSheetPresented = true
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "macwindow.on.rectangle")
+                                            .font(.caption.weight(.semibold))
+                                        Text("\(windowTracker.activeCount)")
+                                            .font(.caption.weight(.bold).monospacedDigit())
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                }
+                                .accessibilityLabel(Text(String(format: NSLocalizedString("%d Active Windows", comment: "Active virtual windows count"), windowTracker.activeCount)))
+                            }
+
                             if selectedTab == 0 {
                                 Button(action: {
                                     ScrcpyHaptics.lightImpact()
@@ -441,6 +461,10 @@ struct MainContentView: View {
                     .sheet(isPresented: $isSettingsPresented) {
                         SettingsView()
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
+                    }
+                    .sheet(isPresented: $isActiveWindowsSheetPresented) {
+                        ActiveVirtualWindowsSheet()
                             .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isQRPairingPresented, onDismiss: {
@@ -636,6 +660,10 @@ struct MainContentView: View {
                     .sheet(isPresented: $isSettingsPresented) {
                         SettingsView()
                             .environmentObject(appSettings)
+                            .adaptiveIPadSheetSizing()
+                    }
+                    .sheet(isPresented: $isActiveWindowsSheetPresented) {
+                        ActiveVirtualWindowsSheet()
                             .adaptiveIPadSheetSizing()
                     }
                     .sheet(isPresented: $isQRPairingPresented, onDismiss: {

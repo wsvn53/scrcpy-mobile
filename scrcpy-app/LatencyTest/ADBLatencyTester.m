@@ -12,6 +12,9 @@
 #import "ADBClient.h"
 #endif
 #import <arpa/inet.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <poll.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <netdb.h>
@@ -188,11 +191,11 @@
                 return;
             }
             
-            // Set socket timeout
-            LOG_DEBUG("Setting socket timeout to 10 seconds...");
+            // Set socket read/write timeout (short 2.5s cap so unreachable IPs never stall workers)
+            LOG_DEBUG("Setting socket timeout to 2.5 seconds...");
             struct timeval timeout;
-            timeout.tv_sec = 10;
-            timeout.tv_usec = 0;
+            timeout.tv_sec = 2;
+            timeout.tv_usec = 500000;
             if (setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
                 LOG_DEBUG("Error: Failed to set socket timeout (errno: %d)", errno);
                 error = [NSError errorWithDomain:@"ADBLatencyTester" 
@@ -200,6 +203,7 @@
                                         userInfo:@{NSLocalizedDescriptionKey: @"Failed to set socket timeout"}];
                 return;
             }
+            setsockopt(socketFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
             
             // Resolve hostname
             LOG_DEBUG("Resolving hostname: %s", [self.hostName UTF8String]);
@@ -212,7 +216,7 @@
                 return;
             }
             
-            // Connect
+            // Non-blocking connect bounded to 2.0s via poll()
             LOG_DEBUG("Connecting to %s:%s...", [self.hostName UTF8String], [self.port UTF8String]);
             struct sockaddr_in serverAddr;
             memset(&serverAddr, 0, sizeof(serverAddr));
@@ -222,8 +226,32 @@
             
             // Record connection start time
             NSDate *connectStartTime = [NSDate date];
-            if (connect(socketFd, (struct sockaddr *)&serverAddr, sizeof(serverAddr)) < 0) {
-                LOG_DEBUG("Error: Failed to connect (errno: %d)", errno);
+            int origFlags = fcntl(socketFd, F_GETFL, 0);
+            if (origFlags >= 0) {
+                fcntl(socketFd, F_SETFL, origFlags | O_NONBLOCK);
+            }
+            int connectRC = connect(socketFd, (struct sockaddr *)&serverAddr, sizeof(serverAddr));
+            int connectErr = errno;
+            if (connectRC < 0 && connectErr == EINPROGRESS) {
+                struct pollfd pfd = { .fd = socketFd, .events = POLLOUT, .revents = 0 };
+                int pollRC = poll(&pfd, 1, 2000);
+                if (pollRC > 0 && (pfd.revents & POLLOUT)) {
+                    int soErr = 0;
+                    socklen_t len = sizeof(soErr);
+                    if (getsockopt(socketFd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                        connectRC = 0;
+                    } else {
+                        connectErr = soErr ?: ECONNREFUSED;
+                    }
+                } else {
+                    connectErr = (pollRC == 0) ? ETIMEDOUT : errno;
+                }
+            }
+            if (origFlags >= 0) {
+                fcntl(socketFd, F_SETFL, origFlags);
+            }
+            if (connectRC < 0) {
+                LOG_DEBUG("Error: Failed to connect (errno: %d)", connectErr);
                 error = [NSError errorWithDomain:@"ADBLatencyTester" 
                                             code:2004 
                                         userInfo:@{NSLocalizedDescriptionKey: @"Failed to connect to ADB server"}];
@@ -501,12 +529,21 @@
         return;
     }
     
-    // Measure latency by timing how long it takes to run a simple ADB command
+    // Always target the specific device serial so multi-device environments never hit
+    // "error: more than one device/emulator" or contend needlessly against unrelated devices.
     NSDate *startTime = [NSDate date];
-    LOG_DEBUG("Running ADB command: adb shell echo ping");
+    NSArray<NSString *> *commandArgs = nil;
+    if (self.hostName.length > 0 && self.port.length > 0) {
+        NSString *serial = [NSString stringWithFormat:@"%@:%@", self.hostName, self.port];
+        LOG_DEBUG("Running ADB command: adb -s %s shell echo ping", [serial UTF8String]);
+        commandArgs = @[@"-s", serial, @"shell", @"echo", @"ping"];
+    } else {
+        LOG_DEBUG("Running ADB command: adb shell echo ping");
+        commandArgs = @[@"shell", @"echo", @"ping"];
+    }
     
     // Run a simple command to test connectivity and measure round-trip time
-    [ADBClient.shared executeADBCommandAsync:@[@"shell", @"echo", @"ping"] callback:^(NSString * _Nullable output, int returnCode) {
+    [ADBClient.shared executeADBCommandAsync:commandArgs callback:^(NSString * _Nullable output, int returnCode) {
         NSDate *endTime = [NSDate date];
         LOG_DEBUG("ADB command completed with return code: %d", returnCode);
         
