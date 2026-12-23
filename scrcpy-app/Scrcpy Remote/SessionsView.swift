@@ -122,6 +122,7 @@ struct SessionsView: View {
     var onCreateSession: (() -> Void)? = nil
     var onQRPairing: (() -> Void)? = nil
     var onOpenNearbyDevices: (() -> Void)? = nil
+    var onSaveDiscoveredDevice: ((DiscoveredADBService) -> Void)? = nil
 
     @ObservedObject private var discoveryService = ADBDiscoveryService.shared
     @ObservedObject private var listPrefs = SessionListPreferencesStore.shared
@@ -220,12 +221,30 @@ struct SessionsView: View {
         return Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: count)
     }
 
+    private var unsavedLANDevices: [DiscoveredADBService] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard selectedFilter == .all || selectedFilter == .adb else { return [] }
+        let devices = discoveryService.unsavedConnectableDevices(excluding: savedSessions.map(\.sessionModel))
+        guard !query.isEmpty else { return devices }
+        return devices.filter { service in
+            let parts: [String?] = [
+                service.displayTitle,
+                service.host,
+                String(service.port),
+                service.serviceName,
+                service.inferredIdentity?.resolvedManufacturer,
+                service.inferredIdentity?.resolvedModelDisplay
+            ]
+            return parts.compactMap { $0?.lowercased() }.contains { $0.contains(query) }
+        }
+    }
+
     var body: some View {
         ZStack {
             Color(UIColor.systemGroupedBackground)
                 .ignoresSafeArea()
 
-            if savedSessions.isEmpty {
+            if savedSessions.isEmpty && unsavedLANDevices.isEmpty {
                 emptyStateView
             } else {
                 sessionsScrollContent
@@ -372,7 +391,14 @@ struct SessionsView: View {
                         listControlsToolbarRow
                     }
 
-                    if filteredSessions.isEmpty {
+                    // Dedicated LAN Devices section (never auto-saved; tap connects, long-press saves)
+                    if !isManagingList && !unsavedLANDevices.isEmpty {
+                        lanDevicesSection(columns: columns, isRegular: isRegular)
+                    }
+
+                    if savedSessions.isEmpty {
+                        savedListCompactEmptyHint
+                    } else if filteredSessions.isEmpty {
                         filteredEmptyView
                     } else {
                         let sections = groupedSections
@@ -1037,6 +1063,222 @@ struct SessionsView: View {
             .adaptiveGlassRounded(cornerRadius: 16, tint: nil, interactive: true)
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Dedicated Unsaved LAN Devices Section
+
+    private func lanDevicesSection(columns: [GridItem], isRegular: Bool) -> some View {
+        let devices = unsavedLANDevices
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label {
+                    Text(NSLocalizedString("LAN Devices", comment: "Home section header for discovered unsaved LAN ADB devices"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                } icon: {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.teal)
+                }
+
+                Text("\(devices.count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundColor(.teal)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.teal.opacity(0.14), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Text(NSLocalizedString("Long-press to save", comment: "Short hint for LAN devices section"))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    discoveryService.triggerManualFullScan()
+                } label: {
+                    if discoveryService.isScanningLAN {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.teal)
+                    }
+                }
+                .buttonStyle(.plain)
+                .frame(width: 24, height: 24)
+                .accessibilityLabel(Text(NSLocalizedString("Rescan", comment: "Rescan LAN devices")))
+            }
+
+            LazyVGrid(columns: columns, spacing: isRegular ? 14 : ScrcpyDesign.gridSpacing) {
+                ForEach(devices) { service in
+                    lanDeviceCard(for: service)
+                }
+            }
+        }
+    }
+
+    private func lanDeviceCard(for service: DiscoveredADBService) -> some View {
+        let brand = DeviceIdentityResolver.brandProfile(
+            for: service.inferredIdentity?.resolvedManufacturer,
+            deviceType: .adb
+        )
+        let extraCount = service.alternateEndpoints.count
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ManufacturerLogoBadgeView(
+                    brandProfile: brand,
+                    size: 40,
+                    cornerRadius: 11
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(service.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        Text(service.endpointDisplay)
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        if extraCount > 0 {
+                            Text("+\(extraCount)")
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundColor(.teal)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.teal.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                MetadataCapsuleTag(service.kind.localizedBadgeTitle, tint: .teal)
+            }
+
+            HStack(spacing: 8) {
+                if let serial = DeviceIdentityResolver.extractADBGUIDSerial(from: service.adbGUID ?? service.serviceName) {
+                    Text("ID: \(serial.prefix(8))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(NSLocalizedString("Temporary (not saved)", comment: "Unsaved LAN device indicator"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    ScrcpyHaptics.mediumImpact()
+                    let tempModel = discoveryService.makeTemporarySession(for: service)
+                    onConnectSession?(ScrcpySession(sessionModel: tempModel))
+                } label: {
+                    Label(LocalizedStringKey("Connect"), systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                }
+                .adaptiveProminentCapsuleButton(tint: brand.accentColor)
+                .adaptivePointerHover(.highlight)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.teal.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onTapGesture {
+            ScrcpyHaptics.mediumImpact()
+            let tempModel = discoveryService.makeTemporarySession(for: service)
+            onConnectSession?(ScrcpySession(sessionModel: tempModel))
+        }
+        .contextMenu {
+            Button {
+                ScrcpyHaptics.mediumImpact()
+                let tempModel = discoveryService.makeTemporarySession(for: service)
+                onConnectSession?(ScrcpySession(sessionModel: tempModel))
+            } label: {
+                Label("Connect", systemImage: "play.fill")
+            }
+
+            Button {
+                ScrcpyHaptics.lightImpact()
+                let tempModel = discoveryService.makeTemporarySession(for: service)
+                onOpenAppLauncher?(ScrcpySession(sessionModel: tempModel))
+            } label: {
+                Label(NSLocalizedString("Apps & Multi-Window", comment: "Open app launcher"), systemImage: "square.grid.2x2")
+            }
+
+            Button {
+                ScrcpyHaptics.lightImpact()
+                let tempModel = discoveryService.makeTemporarySession(for: service)
+                onConnectVirtualDesktop?(ScrcpySession(sessionModel: tempModel))
+            } label: {
+                Label(NSLocalizedString("Open in Virtual Desktop (DeX)", comment: "Open in virtual desktop"), systemImage: "macwindow.on.rectangle")
+            }
+
+            Divider()
+
+            Button {
+                ScrcpyHaptics.mediumImpact()
+                if let onSaveDiscoveredDevice {
+                    onSaveDiscoveredDevice(service)
+                } else {
+                    _ = discoveryService.saveDiscoveredServiceToList(service)
+                }
+            } label: {
+                Label(NSLocalizedString("Save to List", comment: "Save LAN device to persistent list"), systemImage: "bookmark.fill")
+            }
+
+            Button {
+                UIPasteboard.general.string = service.endpointDisplay
+                ScrcpyHaptics.lightImpact()
+            } label: {
+                Label("Copy Address", systemImage: "doc.on.doc")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                ScrcpyHaptics.lightImpact()
+                discoveryService.ignoreDiscoveredService(service)
+            } label: {
+                Label(NSLocalizedString("Hide Device", comment: "Hide discovered LAN device"), systemImage: "eye.slash")
+            }
+        }
+    }
+
+    private var savedListCompactEmptyHint: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "bookmark")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            Text(NSLocalizedString("No saved devices yet. Long-press any LAN device above and choose \"Save to List\" to keep its configuration.", comment: "Compact hint when only unsaved LAN devices exist"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
+        )
     }
 
     // MARK: - Empty States
@@ -2012,6 +2254,26 @@ private struct SessionHomeCardView: View {
                         "Android \(osVer)",
                         systemImage: nil,
                         tint: .secondary
+                    )
+                }
+
+                // Live LAN presence indicator (matched by canonical device identity across IP/port changes)
+                if session.sessionModel.deviceType == .adb,
+                   !session.sessionModel.useTailscale,
+                   ADBDiscoveryService.shared.activeDiscoveredEndpoint(for: session.sessionModel) != nil {
+                    MetadataCapsuleTag(
+                        NSLocalizedString("LAN Online", comment: "Saved device card online badge"),
+                        systemImage: "dot.radiowaves.left.and.right",
+                        tint: .green
+                    )
+                }
+
+                // Multi-endpoint unified indicator when one device has been seen at multiple IPs/ports
+                if session.sessionModel.normalizedKnownEndpoints.count > 1 {
+                    MetadataCapsuleTag(
+                        "\(session.sessionModel.normalizedKnownEndpoints.count) IPs",
+                        systemImage: "link",
+                        tint: .indigo
                     )
                 }
 

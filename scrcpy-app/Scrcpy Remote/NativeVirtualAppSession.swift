@@ -894,6 +894,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     @Published public private(set) var audioState: VirtualAppAudioState = .muted
     @Published public private(set) var reconnectionPhase: VirtualAppReconnectionPhase = .idle
     @Published public private(set) var isApplyingDPI: Bool = false
+    /// Records whether this device supports zero-interruption hot `wm density -d` updates.
+    @Published public private(set) var supportsHotDPI: Bool? = nil
 
     private let audioPlayer = NativeVirtualAppAudioPlayer()
     private var explicitOverrideDPI: Int? = nil
@@ -2094,7 +2096,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     public func applyDPI(
         _ targetDPI: Int?,
         scope: VirtualAppDPISaveScope,
-        inWindow window: UIWindow?
+        inWindow window: UIWindow?,
+        silentToast: Bool = false
     ) {
         let prefs = MultiWindowPreferencesStore.shared
         switch scope {
@@ -2132,7 +2135,9 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
 
         isApplyingDPI = true
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !silentToast {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let vdId = existingVDId ?? Self.resolveVirtualDisplayIdViaSocket(serial: serial, listenPort: listenPort)
@@ -2147,17 +2152,20 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 guard let self else { return }
                 self.isApplyingDPI = false
                 self.activeDPI = resolvedDPI
+                self.supportsHotDPI = hotSucceeded
                 if hotSucceeded {
-                    let msg = String(
-                        format: NSLocalizedString("Virtual display DPI updated to %d", comment: "Hot DPI updated toast"),
-                        resolvedDPI
-                    )
-                    RemoteScreenshotController.showToast(
-                        message: msg,
-                        systemImage: "textformat.size",
-                        tint: .systemGreen,
-                        in: window
-                    )
+                    if !silentToast {
+                        let msg = String(
+                            format: NSLocalizedString("Virtual display DPI updated to %d", comment: "Hot DPI updated toast"),
+                            resolvedDPI
+                        )
+                        RemoteScreenshotController.showToast(
+                            message: msg,
+                            systemImage: "textformat.size",
+                            tint: .systemGreen,
+                            in: window
+                        )
+                    }
                 } else {
                     let msg = String(
                         format: NSLocalizedString("Reapplying virtual display at %d DPI...", comment: "Rebuild DPI fallback toast"),

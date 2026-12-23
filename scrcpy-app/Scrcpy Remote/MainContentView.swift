@@ -286,6 +286,10 @@ struct MainContentView: View {
                 },
                 onOpenNearbyDevices: {
                     isNearbyDevicesPresented = true
+                },
+                onSaveDiscoveredDevice: { service in
+                    _ = ADBDiscoveryService.shared.saveDiscoveredServiceToList(service)
+                    reloadSessions()
                 }
             )
             .tabItem {

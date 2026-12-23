@@ -437,4 +437,107 @@ struct ADBWirelessPairingAndDiscoveryTests {
         let cameraUsage = try #require(appBundle.object(forInfoDictionaryKey: "NSCameraUsageDescription") as? String)
         #expect(!cameraUsage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
+
+    // MARK: - Unified Physical Device Identity & Explicit LAN Save Tests
+
+    @Test func deviceIdentity_extractsHardwareSerialAndroidIdAndGUIDSerial() {
+        #expect(DeviceIdentityResolver.extractADBGUIDSerial(from: "adb-3B221FDH20001X-aBcDeF") == "3B221FDH20001X")
+        #expect(DeviceIdentityResolver.extractADBGUIDSerial(from: "adb-3B221FDH20001X-aBcDeF._adb-tls-connect._tcp.local.") == "3B221FDH20001X")
+        #expect(DeviceIdentityResolver.extractADBGUIDSerial(from: "adb-0123456789ABCDEF-aBcDeF") == nil)
+        #expect(DeviceIdentityResolver.sanitizeHardwareSerial("emulator-5554") == nil)
+        #expect(DeviceIdentityResolver.sanitizeAndroidId("0000000000000000") == nil)
+        #expect(DeviceIdentityResolver.sanitizeAndroidId("a1b2c3d4e5f60789") == "a1b2c3d4e5f60789")
+
+        let probeOut = """
+        @@IDK:manufacturer=OnePlus@@
+        @@IDK:model=PKX110@@
+        @@IDK:serialno=9f8e7d6c@@
+        @@IDK:android_id=deadbeef12345678@@
+        """
+        let parsed = DeviceIdentityResolver.parseADBGetpropOutput(probeOut)
+        #expect(parsed?.hardwareSerial == "9f8e7d6c")
+        #expect(parsed?.androidId == "deadbeef12345678")
+        #expect(parsed?.canonicalDeviceKey == "serial:9f8e7d6c")
+
+        let guidOnly = DeviceIdentity(adbGUID: "adb-9F8E7D6C-xYz123")
+        #expect(guidOnly.canonicalDeviceKey == "serial:9f8e7d6c")
+
+        let aidOnly = DeviceIdentity(androidId: "DEADBEEF12345678")
+        #expect(aidOnly.canonicalDeviceKey == "aid:deadbeef12345678")
+    }
+
+    @Test func sessionConsolidation_mergesSameDeviceAcrossIPsAndNeverMergesDistinctDevices() {
+        let olderCustom = ScrcpySessionModel(host: "adb://192.168.1.20", port: "38111", sessionName: "My OnePlus")
+        olderCustom.hasCustomSessionName = true
+        olderCustom.groupName = "Daily"
+        olderCustom.adbOptions.maxFPS = "120"
+        olderCustom.deviceIdentity = DeviceIdentity(manufacturer: "OnePlus", model: "PKX110", hardwareSerial: "SER12345")
+        olderCustom.deviceCanonicalKey = "serial:ser12345"
+        olderCustom.lastConnectedAt = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let newerIP = ScrcpySessionModel(host: "adb://10.0.0.88", port: "42999", sessionName: "")
+        newerIP.hasCustomSessionName = false
+        newerIP.discoverySource = "mdns_tls"
+        newerIP.discoveryServiceName = "adb-SER12345-qwe987"
+        newerIP.deviceIdentity = DeviceIdentity(manufacturer: "OnePlus", model: "PKX110", osVersion: "17", hardwareSerial: "SER12345")
+        newerIP.lastConnectedAt = Date(timeIntervalSince1970: 1_700_010_000)
+
+        // Same model, NO canonical key -> MUST NOT be merged!
+        let unkeyedA = ScrcpySessionModel(host: "adb://192.168.1.30", port: "5555", sessionName: "Phone A")
+        unkeyedA.deviceIdentity = DeviceIdentity(manufacturer: "OnePlus", model: "PKX110")
+        let unkeyedB = ScrcpySessionModel(host: "adb://192.168.1.31", port: "5555", sessionName: "Phone B")
+        unkeyedB.deviceIdentity = DeviceIdentity(manufacturer: "OnePlus", model: "PKX110")
+
+        // Same model, DIFFERENT serial -> MUST NOT be merged!
+        let differentSerial = ScrcpySessionModel(host: "adb://192.168.1.40", port: "5555", sessionName: "Backup OnePlus")
+        differentSerial.deviceCanonicalKey = "serial:other999"
+
+        let result = SessionDeviceIdentityOperations.consolidate([olderCustom, newerIP, unkeyedA, unkeyedB, differentSerial])
+        #expect(result.didMerge == true)
+        #expect(result.sessions.count == 4)
+
+        let merged = result.sessions.first { $0.effectiveCanonicalDeviceKey == "serial:ser12345" }
+        #expect(merged?.sessionName == "My OnePlus")
+        #expect(merged?.normalizedGroupName == "Daily")
+        #expect(merged?.adbOptions.maxFPS == "120")
+        #expect(merged?.hostReal == "10.0.0.88")
+        #expect(merged?.port == "42999")
+        #expect(merged?.deviceIdentity?.osVersion == "17")
+        #expect(merged?.normalizedKnownEndpoints.contains("192.168.1.20:38111") == true)
+        #expect(merged?.normalizedKnownEndpoints.contains("10.0.0.88:42999") == true)
+    }
+
+    @Test @MainActor func discoveryService_makeTemporarySessionDoesNotPersistAndReconcilesByCanonicalKey() {
+        let host = "10.253.253.44"
+        let svc = DiscoveredADBService(
+            kind: .tlsConnect,
+            serviceName: "adb-TEMPKEY888-abc123",
+            host: host,
+            port: 39123,
+            txtRecord: ["model": "Pixel 9"],
+            discoveredAt: Date()
+        )
+        let beforeCount = SessionManager.shared.loadSessions().count
+        let temp = ADBDiscoveryService.shared.makeTemporarySession(for: svc)
+        #expect(temp.deviceCanonicalKey == "serial:tempkey888")
+        #expect(SessionManager.shared.getSession(id: temp.id) == nil)
+        #expect(SessionManager.shared.loadSessions().count == beforeCount)
+
+        // Reconciliation policy matches saved device across a completely different IP via canonical serial
+        let saved = ScrcpySessionModel(host: "adb://192.168.99.10", port: "40000", sessionName: "My Pixel")
+        saved.deviceCanonicalKey = "serial:tempkey888"
+        saved.discoverySource = "mdns_tls"
+        let decision = SessionDiscoverySyncPolicy.reconcile(
+            discovered: svc,
+            existingSessions: [saved],
+            ignoredHosts: [],
+            ignoredServiceNames: []
+        )
+        #expect(decision == .updateEndpoint(
+            existingSessionId: saved.id,
+            newHost: host,
+            newPort: "39123",
+            newServiceName: "adb-TEMPKEY888-abc123"
+        ))
+    }
 }

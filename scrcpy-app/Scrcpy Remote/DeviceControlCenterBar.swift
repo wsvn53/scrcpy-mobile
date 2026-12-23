@@ -583,7 +583,266 @@ public struct DeviceNotificationsSheet: View {
     }
 }
 
-// MARK: - 3. Virtual Window Live DPI Adjustment Sheet
+// MARK: - 3. Virtual Window Transparent Live DPI Preview Overlay
+
+/// Compact, translucent floating overlay that lets users preview DPI changes directly
+/// over the live virtual display without blocking the app behind a modal sheet.
+public struct VirtualDisplayDPIOverlay: View {
+    @ObservedObject public var session: NativeVirtualAppSession
+    public let hostWindow: UIWindow?
+    public let onClose: () -> Void
+
+    @ObservedObject private var prefs = MultiWindowPreferencesStore.shared
+
+    @State private var sliderDPI: Double
+    @State private var selectedScope: VirtualAppDPISaveScope = .currentApp
+    @State private var dockAtTop: Bool = false
+    @State private var livePreviewWorkItem: DispatchWorkItem? = nil
+
+    private let presets: [(label: String, dpi: Int?)] = [
+        (NSLocalizedString("Auto", comment: "Auto DPI preset"), nil),
+        ("160", 160),
+        ("200", 200),
+        ("240", 240),
+        ("280", 280),
+        ("320", 320),
+        ("360", 360)
+    ]
+
+    public init(
+        session: NativeVirtualAppSession,
+        hostWindow: UIWindow?,
+        onClose: @escaping () -> Void
+    ) {
+        self.session = session
+        self.hostWindow = hostWindow
+        self.onClose = onClose
+        self._sliderDPI = State(initialValue: Double(max(120, min(480, session.activeDPI))))
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if !dockAtTop {
+                Spacer(minLength: 0)
+            }
+
+            overlayPanel
+                .padding(.horizontal, 14)
+                .padding(.top, dockAtTop ? 12 : 0)
+                .padding(.bottom, dockAtTop ? 0 : 18)
+
+            if dockAtTop {
+                Spacer(minLength: 0)
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: dockAtTop)
+        .onChange(of: session.activeDPI) { newValue in
+            let clamped = Double(max(120, min(480, newValue)))
+            if abs(sliderDPI - clamped) >= 10 {
+                sliderDPI = clamped
+            }
+        }
+        .onDisappear {
+            livePreviewWorkItem?.cancel()
+            livePreviewWorkItem = nil
+        }
+    }
+
+    private var overlayPanel: some View {
+        VStack(spacing: 10) {
+            // Top bar: current metrics + hot-preview indicator + dock toggle + close
+            HStack(spacing: 8) {
+                Image(systemName: "textformat.size")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.cyan)
+
+                Text(String(format: "%d DPI", Int(sliderDPI.rounded())))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundColor(.white)
+
+                if session.videoSize.width > 0 && session.videoSize.height > 0 {
+                    Text("· \(Int(session.videoSize.width))×\(Int(session.videoSize.height))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.65))
+                }
+
+                if session.isApplyingDPI {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.cyan)
+                } else if session.supportsHotDPI == true {
+                    Text(NSLocalizedString("Live", comment: "Hot DPI live preview badge"))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.18), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    ScrcpyHaptics.selectionChanged()
+                    dockAtTop.toggle()
+                } label: {
+                    Image(systemName: dockAtTop ? "arrow.down.to.line.compact" : "arrow.up.to.line.compact")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(dockAtTop
+                    ? NSLocalizedString("Move to Bottom", comment: "Move DPI bar to bottom")
+                    : NSLocalizedString("Move to Top", comment: "Move DPI bar to top")))
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white.opacity(0.9))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.16), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(NSLocalizedString("Close", comment: "Close DPI overlay")))
+            }
+
+            // Compact slider with live hot-preview debounce when supported
+            HStack(spacing: 10) {
+                Text("120")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.55))
+
+                Slider(
+                    value: $sliderDPI,
+                    in: 120...480,
+                    step: 10,
+                    onEditingChanged: { editing in
+                        if !editing {
+                            livePreviewWorkItem?.cancel()
+                            let target = Int(sliderDPI.rounded())
+                            session.applyDPI(target, scope: selectedScope, inWindow: hostWindow, silentToast: true)
+                        }
+                    }
+                )
+                .tint(.cyan)
+                .onChange(of: sliderDPI) { newValue in
+                    guard session.supportsHotDPI == true else { return }
+                    scheduleHotPreview(dpi: Int(newValue.rounded()))
+                }
+
+                Text("480")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.55))
+            }
+
+            // Quick preset chips
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(presets, id: \.label) { preset in
+                        let isActive: Bool = {
+                            if let d = preset.dpi { return Int(sliderDPI.rounded()) == d }
+                            return prefs.customDPI(forPackage: session.currentPackageName, userId: session.currentUserId) == nil
+                                && prefs.defaultVirtualDisplayDPI == 0
+                        }()
+                        Button {
+                            ScrcpyHaptics.selectionChanged()
+                            livePreviewWorkItem?.cancel()
+                            if let d = preset.dpi {
+                                sliderDPI = Double(d)
+                                session.applyDPI(d, scope: selectedScope, inWindow: hostWindow, silentToast: true)
+                            } else {
+                                session.applyDPI(nil, scope: selectedScope, inWindow: hostWindow, silentToast: true)
+                            }
+                        } label: {
+                            Text(preset.label)
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundColor(isActive ? .black : .white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule().fill(isActive ? Color.cyan : Color.white.opacity(0.14))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Scope toggle + explicit save/close hint
+            HStack(spacing: 8) {
+                scopeChip(
+                    title: NSLocalizedString("This App", comment: "Short scope chip for current app"),
+                    scope: .currentApp
+                )
+                scopeChip(
+                    title: NSLocalizedString("All Windows", comment: "Short scope chip for all windows"),
+                    scope: .globalDefault
+                )
+
+                Spacer(minLength: 4)
+
+                Button {
+                    ScrcpyHaptics.mediumImpact()
+                    livePreviewWorkItem?.cancel()
+                    let target = Int(sliderDPI.rounded())
+                    session.applyDPI(target, scope: selectedScope, inWindow: hostWindow, silentToast: false)
+                    onClose()
+                } label: {
+                    Text(NSLocalizedString("Done", comment: "Done adjusting DPI"))
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.cyan))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 460)
+        .background(.ultraThinMaterial.opacity(0.92), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+        )
+        .environment(\.colorScheme, .dark)
+        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+    }
+
+    private func scopeChip(title: String, scope: VirtualAppDPISaveScope) -> some View {
+        let active = (selectedScope == scope)
+        return Button {
+            ScrcpyHaptics.selectionChanged()
+            selectedScope = scope
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(active ? .cyan : .white.opacity(0.75))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(active ? Color.cyan.opacity(0.20) : Color.white.opacity(0.08))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func scheduleHotPreview(dpi: Int) {
+        livePreviewWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            session.applyDPI(dpi, scope: selectedScope, inWindow: hostWindow, silentToast: true)
+        }
+        livePreviewWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
+}
+
+// MARK: - 4. Virtual Window Live DPI Adjustment Sheet (Retained for Compatibility)
 
 public struct VirtualDisplayDPISheet: View {
     @ObservedObject public var session: NativeVirtualAppSession

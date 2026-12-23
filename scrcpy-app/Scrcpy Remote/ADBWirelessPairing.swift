@@ -1022,17 +1022,42 @@ final class ADBPairingService: @unchecked Sendable {
 
         await onStageChange(.identifyingDevice(host: endpoint.host, port: endpoint.port))
 
-        let savedSession = await MainActor.run {
-            ADBDiscoveryService.shared.upsertPairedSession(
-                host: endpoint.host,
-                port: endpoint.port,
-                serviceName: endpoint.serviceName.isEmpty ? nil : endpoint.serviceName,
-                inferredIdentity: endpoint.inferredIdentity
-            )
+        // Record pairing GUID for cross-IP device unification, then return a saved match
+        // (updating its endpoint) OR a transient unsaved session so newly paired LAN devices
+        // are only persisted when the user explicitly chooses "Save to List".
+        let tempSession = await MainActor.run { () -> ScrcpySessionModel in
+            ADBDiscoveryService.shared.recordPairedDeviceGUID(deviceGUID, forHost: endpoint.host)
+            var enrichedEndpoint = endpoint
+            if enrichedEndpoint.adbGUID == nil {
+                enrichedEndpoint.adbGUID = deviceGUID
+            }
+            if let existing = ADBDiscoveryService.shared.matchingSavedSession(
+                for: enrichedEndpoint,
+                in: SessionManager.shared.loadSessions()
+            ) {
+                existing.recordEndpoint(host: endpoint.host, port: String(endpoint.port))
+                if let key = enrichedEndpoint.canonicalDeviceKey {
+                    existing.deviceCanonicalKey = key
+                }
+                if !endpoint.serviceName.isEmpty {
+                    existing.discoveryServiceName = endpoint.serviceName
+                }
+                SessionManager.shared.saveSession(existing)
+                NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+                return existing
+            }
+            return ADBDiscoveryService.shared.makeTemporarySession(for: enrichedEndpoint)
         }
 
-        let probedIdentity = await probeIdentityWithTimeout(for: savedSession, timeout: 6.5)
-        let latestSession = SessionManager.shared.getSession(id: savedSession.id) ?? savedSession
+        let probedIdentity = await probeIdentityWithTimeout(for: tempSession, timeout: 6.5)
+        if let probedIdentity, !probedIdentity.isEmpty {
+            tempSession.deviceIdentity = tempSession.deviceIdentity?.merged(with: probedIdentity) ?? probedIdentity
+            if let key = tempSession.deviceIdentity?.canonicalDeviceKey {
+                tempSession.deviceCanonicalKey = key
+            }
+            ADBDiscoveryService.shared.recordDiscoveredIdentity(probedIdentity, forHost: endpoint.host, port: endpoint.port)
+        }
+        let latestSession = SessionManager.shared.getSession(id: tempSession.id) ?? tempSession
 
         return .success(ADBPairingCompletionResult(
             session: latestSession,

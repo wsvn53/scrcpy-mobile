@@ -105,6 +105,12 @@ final class DeviceIdentityProbeService: @unchecked Sendable {
             if case .success(let identity) = outcome, !identity.isEmpty {
                 resolved = identity
                 SessionManager.shared.updateDeviceIdentity(for: sessionId, identity: identity)
+                // Also inform LAN discovery cache so unsaved LAN entries deduplicate by hardware serial
+                if let colonIdx = trimmedSerial.lastIndex(of: ":"),
+                   let portInt = Int(trimmedSerial[trimmedSerial.index(after: colonIdx)...]) {
+                    let hostPart = String(trimmedSerial[..<colonIdx])
+                    ADBDiscoveryService.shared.recordDiscoveredIdentity(identity, forHost: hostPart, port: portInt)
+                }
             }
             if let completion = completion {
                 DispatchQueue.main.async {
@@ -207,8 +213,13 @@ final class DeviceIdentityProbeService: @unchecked Sendable {
                 defer { self.endProbe(sessionId: sessionId) }
 
                 let outcome = self.runADBProbe(serial: targetSerial, connectFirst: shouldConnectFirst)
-                if case .success(let identity) = outcome, !identity.isEmpty, persistToStore {
-                    SessionManager.shared.updateDeviceIdentity(for: sessionId, identity: identity)
+                if case .success(let identity) = outcome, !identity.isEmpty {
+                    if let portInt = Int(cleanPort) {
+                        ADBDiscoveryService.shared.recordDiscoveredIdentity(identity, forHost: cleanHost, port: portInt)
+                    }
+                    if persistToStore {
+                        SessionManager.shared.updateDeviceIdentity(for: sessionId, identity: identity)
+                    }
                 }
                 DispatchQueue.main.async {
                     completion(outcome)

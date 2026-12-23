@@ -194,6 +194,21 @@ public struct NativeVirtualAppWindowView: View {
                 // Compact draggable floating handle + customizable two-level panel
                 floatingMenuLayer(in: geometry)
                     .zIndex(30)
+
+                // Transparent floating live DPI preview bar (never covers the screen with a modal sheet)
+                if showDPISheet {
+                    VirtualDisplayDPIOverlay(
+                        session: session,
+                        hostWindow: hostWindow,
+                        onClose: {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                showDPISheet = false
+                            }
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(35)
+                }
             }
             .onAppear {
                 if let sceneSessionID = hostWindow?.windowScene?.session.persistentIdentifier {
@@ -228,9 +243,6 @@ public struct NativeVirtualAppWindowView: View {
         }
         .sheet(isPresented: $showAppSwitcherSheet) {
             inWindowAppSwitcherSheet
-        }
-        .sheet(isPresented: $showDPISheet) {
-            VirtualDisplayDPISheet(session: session, hostWindow: hostWindow)
         }
         .sheet(isPresented: $showNotificationsSheet) {
             if let hub = activeNotificationHub {
@@ -700,7 +712,9 @@ public struct NativeVirtualAppWindowView: View {
             session.rotateDisplay(inWindow: hostWindow)
         case .dpi:
             collapseFloatingMenu()
-            showDPISheet = true
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                showDPISheet = true
+            }
         case .audio:
             session.toggleAudio(inWindow: hostWindow)
         case .notifications:

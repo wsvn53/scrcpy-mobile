@@ -57,6 +57,8 @@ struct DiscoveredADBService: Identifiable, Equatable, Hashable {
     let port: Int
     let txtRecord: [String: String]
     let discoveredAt: Date
+    var adbGUID: String? = nil
+    var alternateEndpoints: [String] = []
 
     var id: String {
         let key = serviceName.isEmpty ? "\(host):\(port)" : serviceName.lowercased()
@@ -67,11 +69,34 @@ struct DiscoveredADBService: Identifiable, Equatable, Hashable {
         "\(host):\(port)"
     }
 
+    /// Stable device-level key derived from AOSP mDNS service name or pairing GUID
+    /// (e.g. `adb-3B221FDH20001X-aBcDeF` -> `serial:3b221fdh20001x`).
+    var canonicalDeviceKey: String? {
+        if let guid = adbGUID {
+            if let serial = DeviceIdentityResolver.extractADBGUIDSerial(from: guid) {
+                return "serial:\(serial.lowercased())"
+            }
+            if let clean = DeviceIdentityResolver.sanitizeValue(guid) {
+                return "guid:\(clean.lowercased())"
+            }
+        }
+        if let serial = DeviceIdentityResolver.extractADBGUIDSerial(from: serviceName) {
+            return "serial:\(serial.lowercased())"
+        }
+        if let txtSerial = DeviceIdentityResolver.sanitizeHardwareSerial(txtRecord["serial"] ?? txtRecord["s"]) {
+            return "serial:\(txtSerial.lowercased())"
+        }
+        return nil
+    }
+
     var inferredIdentity: DeviceIdentity? {
         let txtModel = txtRecord["model"] ?? txtRecord["md"]
         let txtName = txtRecord["name"] ?? txtRecord["n"]
         let txtVersion = txtRecord["v"]
-        if txtModel != nil || txtName != nil {
+        let extractedSerial = DeviceIdentityResolver.extractADBGUIDSerial(from: adbGUID ?? serviceName)
+            ?? DeviceIdentityResolver.sanitizeHardwareSerial(txtRecord["serial"] ?? txtRecord["s"])
+
+        if txtModel != nil || txtName != nil || extractedSerial != nil || adbGUID != nil {
             let inferredMfr = DeviceIdentityResolver.normalizeManufacturer(
                 manufacturer: nil,
                 brand: nil,
@@ -83,6 +108,8 @@ struct DiscoveredADBService: Identifiable, Equatable, Hashable {
                 model: txtModel,
                 deviceName: txtName,
                 osVersion: txtVersion,
+                hardwareSerial: extractedSerial,
+                adbGUID: adbGUID,
                 lastUpdatedAt: discoveredAt
             )
             if !identity.isEmpty {
@@ -394,6 +421,24 @@ enum SessionDiscoverySyncPolicy {
 
         let adbSessions = existingSessions.filter { $0.deviceType == .adb && !$0.useTailscale }
 
+        // Rule 0: Canonical physical device match (survives DHCP IP changes & dynamic port rotations!)
+        if let canonicalKey = discovered.canonicalDeviceKey,
+           let matchedPhysical = adbSessions.first(where: { $0.isSamePhysicalDevice(as: canonicalKey) }) {
+            let sameEndpoint = matchedPhysical.hostReal.lowercased() == hostLower &&
+                matchedPhysical.port.trimmingCharacters(in: .whitespacesAndNewlines) == portString
+            if sameEndpoint {
+                return .noChange(existingSessionId: matchedPhysical.id)
+            }
+            if matchedPhysical.isAutoDiscovered || discovered.kind == .tlsConnect {
+                return .updateEndpoint(
+                    existingSessionId: matchedPhysical.id,
+                    newHost: cleanHost,
+                    newPort: portString,
+                    newServiceName: serviceName.isEmpty ? matchedPhysical.discoveryServiceName : serviceName
+                )
+            }
+        }
+
         // Rule 1: Exact host + port match (manual or automatic) -> reuse, never duplicate
         if let exact = adbSessions.first(where: {
             $0.hostReal.lowercased() == hostLower && $0.port.trimmingCharacters(in: .whitespacesAndNewlines) == portString
@@ -479,6 +524,171 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
                 }
                 return lhs.host < rhs.host
             }
+    }
+
+    /// Deduplicated LAN ADB devices grouped by canonical device key (fallback: host IP),
+    /// preferring TLS Connect > legacy mDNS > port 5555 so one phone never shows multiple rows.
+    var connectableDevices: [DiscoveredADBService] {
+        let sorted = connectableServices
+        var grouped: [String: DiscoveredADBService] = [:]
+        var orderedKeys: [String] = []
+
+        for service in sorted {
+            let key = service.canonicalDeviceKey ?? "host:\(service.host.lowercased())"
+            if var existing = grouped[key] {
+                if existing.endpointDisplay != service.endpointDisplay,
+                   !existing.alternateEndpoints.contains(service.endpointDisplay) {
+                    existing.alternateEndpoints.append(service.endpointDisplay)
+                }
+                if existing.adbGUID == nil, let g = service.adbGUID {
+                    existing.adbGUID = g
+                }
+                grouped[key] = existing
+            } else {
+                var copy = service
+                copy.alternateEndpoints = []
+                grouped[key] = copy
+                orderedKeys.append(key)
+            }
+        }
+        return orderedKeys.compactMap { grouped[$0] }
+    }
+
+    /// Connectable LAN devices that are NOT yet saved to the user's persistent list.
+    func unsavedConnectableDevices(excluding savedSessions: [ScrcpySessionModel]) -> [DiscoveredADBService] {
+        connectableDevices.filter { service in
+            !ignoredStore.isIgnored(host: service.host, serviceName: service.serviceName) &&
+            matchingSavedSession(for: service, in: savedSessions) == nil
+        }
+    }
+
+    /// Returns the saved session matching a discovered LAN service by canonical device key first,
+    /// then mDNS service name, then exact endpoint.
+    func matchingSavedSession(
+        for service: DiscoveredADBService,
+        in sessions: [ScrcpySessionModel]
+    ) -> ScrcpySessionModel? {
+        let adbSessions = sessions.filter { $0.deviceType == .adb && !$0.useTailscale }
+        if let key = service.canonicalDeviceKey,
+           let matched = adbSessions.first(where: { $0.isSamePhysicalDevice(as: key) }) {
+            return matched
+        }
+        let serviceLower = service.serviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !serviceLower.isEmpty,
+           let matched = adbSessions.first(where: {
+               $0.discoveryServiceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == serviceLower
+           }) {
+            return matched
+        }
+        let hostLower = service.host.lowercased()
+        let portString = String(service.port)
+        return adbSessions.first(where: {
+            $0.hostReal.lowercased() == hostLower &&
+            $0.port.trimmingCharacters(in: .whitespacesAndNewlines) == portString
+        })
+    }
+
+    /// Returns the currently online LAN endpoint matching a saved device card, if any.
+    func activeDiscoveredEndpoint(for session: ScrcpySessionModel) -> DiscoveredADBService? {
+        guard session.deviceType == .adb && !session.useTailscale else { return nil }
+        if let key = session.effectiveCanonicalDeviceKey,
+           let byKey = connectableDevices.first(where: {
+               $0.canonicalDeviceKey == key ||
+               (knownIdentityByEndpoint[$0.endpointDisplay.lowercased()]?.canonicalDeviceKey == key)
+           }) {
+            return byKey
+        }
+        let serviceLower = session.discoveryServiceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !serviceLower.isEmpty,
+           let byService = connectableDevices.first(where: {
+               $0.serviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == serviceLower
+           }) {
+            return byService
+        }
+        let hostLower = session.hostReal.lowercased()
+        let portString = session.port.trimmingCharacters(in: .whitespacesAndNewlines)
+        return connectableDevices.first(where: {
+            $0.host.lowercased() == hostLower && String($0.port) == portString
+        })
+    }
+
+    private var knownGUIDByHost: [String: String] = [:]
+    private var knownIdentityByEndpoint: [String: DeviceIdentity] = [:]
+
+    func recordPairedDeviceGUID(_ guid: String?, forHost host: String) {
+        guard let guid = DeviceIdentityResolver.sanitizeValue(guid) else { return }
+        let hostLower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !hostLower.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.knownGUIDByHost[hostLower] = guid
+            for (k, var svc) in self.servicesByKey where svc.host.lowercased() == hostLower {
+                if svc.adbGUID == nil {
+                    svc.adbGUID = guid
+                    self.servicesByKey[k] = svc
+                }
+            }
+            self.publishSortedServicesOnMain()
+        }
+    }
+
+    func recordDiscoveredIdentity(_ identity: DeviceIdentity?, forHost host: String, port: Int) {
+        guard let identity, !identity.isEmpty else { return }
+        let epKey = "\(host.trimmingCharacters(in: .whitespacesAndNewlines)):\(port)".lowercased()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let merged = self.knownIdentityByEndpoint[epKey]?.merged(with: identity) ?? identity
+            self.knownIdentityByEndpoint[epKey] = merged
+            if let guid = merged.adbGUID {
+                self.knownGUIDByHost[host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = guid
+            }
+            self.publishSortedServicesOnMain()
+        }
+    }
+
+    /// Creates a transient, UNSAVED `ScrcpySessionModel` for direct LAN connection without
+    /// persisting anything into `SessionManager`.
+    func makeTemporarySession(for service: DiscoveredADBService) -> ScrcpySessionModel {
+        let model = ScrcpySessionModel(host: "adb://\(service.host)", port: String(service.port), sessionName: "")
+        model.hasCustomSessionName = false
+        model.discoverySource = service.kind.rawValue
+        model.discoveryServiceName = service.serviceName.isEmpty ? nil : service.serviceName
+        let epIdentity = knownIdentityByEndpoint[service.endpointDisplay.lowercased()]
+        let merged = epIdentity?.merged(with: service.inferredIdentity ?? DeviceIdentity()) ?? service.inferredIdentity
+        model.deviceIdentity = merged
+        model.deviceCanonicalKey = merged?.canonicalDeviceKey ?? service.canonicalDeviceKey
+        model.knownEndpoints = [service.endpointDisplay] + service.alternateEndpoints
+        return model
+    }
+
+    /// Explicitly saves a discovered LAN device into the user's persistent list
+    /// (called ONLY on deliberate user action such as long-press -> "Save to List").
+    @MainActor
+    @discardableResult
+    func saveDiscoveredServiceToList(_ service: DiscoveredADBService) -> ScrcpySessionModel {
+        let epIdentity = knownIdentityByEndpoint[service.endpointDisplay.lowercased()]
+        let mergedIdentity = [service.inferredIdentity, epIdentity]
+            .compactMap { $0 }
+            .reduce(nil) { acc, next in acc?.merged(with: next) ?? next }
+        let saved = upsertPairedSession(
+            host: service.host,
+            port: service.port,
+            serviceName: service.serviceName.isEmpty ? nil : service.serviceName,
+            inferredIdentity: mergedIdentity,
+            source: service.kind.rawValue,
+            canonicalKey: mergedIdentity?.canonicalDeviceKey ?? service.canonicalDeviceKey
+        )
+        DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: saved) { _ in }
+        return saved
+    }
+
+    /// Hides a discovered LAN device from the LAN Devices section without touching saved sessions.
+    func ignoreDiscoveredService(_ service: DiscoveredADBService) {
+        ignoredStore.ignore(host: service.host, serviceName: service.serviceName.isEmpty ? nil : service.serviceName)
+        DispatchQueue.main.async { [weak self] in
+            self?.ignoredDeviceCount = self?.ignoredStore.totalIgnoredCount ?? 0
+            self?.publishSortedServicesOnMain()
+        }
     }
 
     var pairingServices: [DiscoveredADBService] {
@@ -600,7 +810,7 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         }
     }
 
-    /// Clears the user-deleted ignore list and immediately re-syncs currently discovered services.
+    /// Clears the user-deleted ignore list and immediately rescans (never auto-saves new devices).
     func restoreIgnoredDevicesAndRescan() {
         ignoredStore.clearAll()
         DispatchQueue.main.async { [weak self] in
@@ -608,8 +818,9 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
             self.ignoredDeviceCount = 0
             let current = Array(self.servicesByKey.values)
             for service in current where service.kind.isConnectable {
-                self.syncDiscoveredServiceToSessions(service)
+                self.updateSavedDeviceEndpointIfMatched(service)
             }
+            self.publishSortedServicesOnMain()
             self.triggerManualFullScan()
         }
     }
@@ -630,7 +841,8 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         port: Int,
         serviceName: String?,
         inferredIdentity: DeviceIdentity?,
-        source: String = "qr_paired"
+        source: String = "qr_paired",
+        canonicalKey: String? = nil
     ) -> ScrcpySessionModel {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let portString = String(port)
@@ -640,6 +852,30 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         let existingSessions = SessionManager.shared.loadSessions()
         let hostLower = cleanHost.lowercased()
         let serviceLower = serviceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedKey = canonicalKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            ?? inferredIdentity?.canonicalDeviceKey
+            ?? DeviceIdentityResolver.extractADBGUIDSerial(from: serviceName).map { "serial:\($0.lowercased())" }
+
+        // 0. Canonical physical device match (keeps user configuration unified across IP/port changes)
+        if let resolvedKey, !resolvedKey.isEmpty,
+           let physicalMatch = existingSessions.first(where: {
+               $0.deviceType == .adb && !$0.useTailscale && $0.isSamePhysicalDevice(as: resolvedKey)
+           }) {
+            physicalMatch.recordEndpoint(host: cleanHost, port: portString)
+            physicalMatch.deviceCanonicalKey = resolvedKey
+            if physicalMatch.isAutoDiscovered {
+                physicalMatch.discoverySource = source
+            }
+            if let serviceName, !serviceName.isEmpty {
+                physicalMatch.discoveryServiceName = serviceName
+            }
+            if let inferredIdentity, !inferredIdentity.isEmpty {
+                physicalMatch.deviceIdentity = physicalMatch.deviceIdentity?.merged(with: inferredIdentity) ?? inferredIdentity
+            }
+            SessionManager.shared.saveSession(physicalMatch)
+            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+            return physicalMatch
+        }
 
         // 1. Exact host + port match
         if let exact = existingSessions.first(where: {
@@ -652,9 +888,13 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
                     exact.discoveryServiceName = serviceName
                 }
             }
+            if let resolvedKey, !resolvedKey.isEmpty {
+                exact.deviceCanonicalKey = resolvedKey
+            }
             if let inferredIdentity, !inferredIdentity.isEmpty {
                 exact.deviceIdentity = exact.deviceIdentity?.merged(with: inferredIdentity) ?? inferredIdentity
             }
+            exact.recordEndpoint(host: cleanHost, port: portString)
             SessionManager.shared.saveSession(exact)
             NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
             return exact
@@ -667,9 +907,11 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
                 ($0.hostReal.lowercased() == hostLower && $0.isWirelessDebuggingAutoSession)
             )
         }) {
-            autoMatch.host = "adb://\(cleanHost)"
-            autoMatch.port = portString
+            autoMatch.recordEndpoint(host: cleanHost, port: portString)
             autoMatch.discoverySource = source
+            if let resolvedKey, !resolvedKey.isEmpty {
+                autoMatch.deviceCanonicalKey = resolvedKey
+            }
             if let serviceName, !serviceName.isEmpty {
                 autoMatch.discoveryServiceName = serviceName
             }
@@ -687,6 +929,8 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         newSession.discoverySource = source
         newSession.discoveryServiceName = serviceName
         newSession.deviceIdentity = inferredIdentity
+        newSession.deviceCanonicalKey = resolvedKey
+        newSession.recordEndpoint(host: cleanHost, port: portString)
         SessionManager.shared.saveSession(newSession)
         NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
         return newSession
@@ -1039,14 +1283,19 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         }
     }
 
-    // MARK: - Registration & Auto-Sync to SessionManager
+    // MARK: - Registration & Saved-Device Endpoint Refresh (Never Auto-Saves New Devices)
 
     private func registerResolvedServiceOnMain(_ service: DiscoveredADBService) {
-        servicesByKey[service.id] = service
+        var enriched = service
+        let hostLower = service.host.lowercased()
+        if enriched.adbGUID == nil, let cachedGUID = knownGUIDByHost[hostLower] {
+            enriched.adbGUID = cachedGUID
+        }
+        servicesByKey[enriched.id] = enriched
         publishSortedServicesOnMain()
 
-        if service.kind.isConnectable {
-            syncDiscoveredServiceToSessions(service)
+        if enriched.kind.isConnectable {
+            updateSavedDeviceEndpointIfMatched(enriched)
         }
     }
 
@@ -1062,68 +1311,31 @@ final class ADBDiscoveryService: NSObject, ObservableObject, @unchecked Sendable
         }
     }
 
-    private func syncDiscoveredServiceToSessions(_ service: DiscoveredADBService) {
-        let existingSessions = SessionManager.shared.loadSessions()
-        let decision = SessionDiscoverySyncPolicy.reconcile(
-            discovered: service,
-            existingSessions: existingSessions,
-            ignoredHosts: ignoredStore.ignoredHosts,
-            ignoredServiceNames: ignoredStore.ignoredServiceNames
-        )
-
-        switch decision {
-        case .ignoreNotConnectable, .ignoreDeleted:
+    /// Updates ONLY already-saved matching devices when their IP or dynamic wireless port rotates.
+    /// Newly discovered LAN devices remain strictly in `discoveredServices` until the user explicitly
+    /// saves them via long-press -> "Save to List".
+    private func updateSavedDeviceEndpointIfMatched(_ service: DiscoveredADBService) {
+        guard !ignoredStore.isIgnored(host: service.host, serviceName: service.serviceName) else {
             return
+        }
+        let epIdentity = knownIdentityByEndpoint[service.endpointDisplay.lowercased()]
+        let mergedIdentity = [service.inferredIdentity, epIdentity]
+            .compactMap { $0 }
+            .reduce(nil) { acc, next in acc?.merged(with: next) ?? next }
+        let canonicalKey = mergedIdentity?.canonicalDeviceKey ?? service.canonicalDeviceKey
 
-        case .noChange(let existingId):
-            // If existing session has no identity yet, gently trigger a background identity probe
-            if let existing = existingSessions.first(where: { $0.id == existingId }),
-               existing.deviceIdentity == nil || existing.deviceIdentity?.isEmpty == true {
-                DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: existing) { _ in }
-            }
+        guard let updated = SessionManager.shared.updateEndpointForSavedDevice(
+            canonicalKey: canonicalKey,
+            host: service.host,
+            port: String(service.port),
+            serviceName: service.serviceName.isEmpty ? nil : service.serviceName,
+            inferredIdentity: mergedIdentity
+        ) else {
+            return
+        }
 
-        case .updateEndpoint(let existingId, let newHost, let newPort, let newServiceName):
-            guard let existing = existingSessions.first(where: { $0.id == existingId }) else { return }
-            let oldEndpoint = "\(existing.hostReal):\(existing.port)"
-            existing.host = "adb://\(newHost)"
-            existing.port = newPort
-            if let newServiceName, !newServiceName.isEmpty {
-                existing.discoveryServiceName = newServiceName
-            }
-            if let inferred = service.inferredIdentity, !inferred.isEmpty {
-                existing.deviceIdentity = existing.deviceIdentity?.merged(with: inferred) ?? inferred
-            }
-            SessionManager.shared.saveSession(existing)
-            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
-            print("🔄 [ADBDiscovery] Updated dynamic ADB port: \(oldEndpoint) → \(newHost):\(newPort)")
-
-            showAutoDiscoveryBanner(String(
-                format: NSLocalizedString("Updated wireless port for %@ (%@)", comment: "Auto-updated wireless ADB port banner"),
-                existing.displayTitle,
-                "\(newHost):\(newPort)"
-            ))
-
-            DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: existing) { _ in }
-
-        case .addNew(let host, let port, let source, let serviceName):
-            let newSession = ScrcpySessionModel(host: "adb://\(host)", port: port, sessionName: "")
-            newSession.hasCustomSessionName = false
-            newSession.discoverySource = source
-            newSession.discoveryServiceName = serviceName
-            newSession.deviceIdentity = service.inferredIdentity
-
-            SessionManager.shared.saveSession(newSession)
-            NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
-            print("✨ [ADBDiscovery] Auto-added ADB device: \(host):\(port) [source=\(source)]")
-
-            showAutoDiscoveryBanner(String(
-                format: NSLocalizedString("Auto-added ADB device: %@:%@", comment: "Auto-added discovered ADB device banner"),
-                host,
-                port
-            ))
-
-            // Automatically probe manufacturer, market model name, device name, and Android version
-            DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: newSession) { _ in }
+        if updated.deviceIdentity == nil || updated.deviceIdentity?.isEmpty == true || updated.deviceCanonicalKey == nil {
+            DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: updated) { _ in }
         }
     }
 

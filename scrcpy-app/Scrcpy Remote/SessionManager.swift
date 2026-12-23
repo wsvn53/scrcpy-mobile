@@ -406,10 +406,78 @@ enum SessionDeviceType: String, Codable, CaseIterable {
     var discoveryServiceName: String? = nil
     /// Optional user-assigned folder / group name for organizing devices on the home screen.
     var groupName: String? = nil
+    /// Stable device-level identifier (e.g. `serial:<hw>`, `guid:<id>`, `aid:<android_id>`)
+    /// so the same physical phone shares one card and configuration across IP / port changes.
+    var deviceCanonicalKey: String? = nil
+    /// Recent endpoints (`host:port`) observed for this physical device (newest first, capped at 8).
+    var knownEndpoints: [String]? = nil
 
     var normalizedGroupName: String? {
         let trimmed = (groupName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var effectiveCanonicalDeviceKey: String? {
+        if let explicit = deviceCanonicalKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit.lowercased()
+        }
+        if let fromIdentity = deviceIdentity?.canonicalDeviceKey {
+            return fromIdentity
+        }
+        if let fromService = DeviceIdentityResolver.extractADBGUIDSerial(from: discoveryServiceName) {
+            return "serial:\(fromService.lowercased())"
+        }
+        return nil
+    }
+
+    var normalizedKnownEndpoints: [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        let current = "\(hostReal):\(port)".trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hostReal.isEmpty && !port.isEmpty && current != ":" {
+            result.append(current)
+            seen.insert(current.lowercased())
+        }
+        for ep in (knownEndpoints ?? []) {
+            let trimmed = ep.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != ":" else { continue }
+            let lower = trimmed.lowercased()
+            if !seen.contains(lower) {
+                seen.insert(lower)
+                result.append(trimmed)
+            }
+        }
+        return Array(result.prefix(8))
+    }
+
+    /// Updates active endpoint while recording the previous/new endpoints for multi-IP continuity.
+    func recordEndpoint(host newHost: String, port newPort: String) {
+        let cleanHost = newHost
+            .replacingOccurrences(of: "adb://", with: "")
+            .replacingOccurrences(of: "vnc://", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPort = newPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanPort.isEmpty else { return }
+
+        var history = normalizedKnownEndpoints
+        let prefix = deviceType == .vnc ? "vnc://" : "adb://"
+        self.host = "\(prefix)\(cleanHost)"
+        self.port = cleanPort
+
+        let active = "\(cleanHost):\(cleanPort)"
+        history.removeAll { $0.lowercased() == active.lowercased() }
+        history.insert(active, at: 0)
+        self.knownEndpoints = Array(history.prefix(8))
+    }
+
+    func isSamePhysicalDevice(as otherCanonicalKey: String?) -> Bool {
+        guard let mine = effectiveCanonicalDeviceKey,
+              let theirs = otherCanonicalKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !theirs.isEmpty else {
+            return false
+        }
+        return mine == theirs
     }
 
     /// True if this session was added via mDNS auto-discovery, LAN 5555 scan, or QR pairing.
@@ -569,6 +637,8 @@ enum SessionDeviceType: String, Codable, CaseIterable {
         self.discoverySource = try container.decodeIfPresent(String.self, forKey: .discoverySource)
         self.discoveryServiceName = try container.decodeIfPresent(String.self, forKey: .discoveryServiceName)
         self.groupName = try container.decodeIfPresent(String.self, forKey: .groupName)
+        self.deviceCanonicalKey = try container.decodeIfPresent(String.self, forKey: .deviceCanonicalKey)
+        self.knownEndpoints = try container.decodeIfPresent([String].self, forKey: .knownEndpoints)
         
         // Decode nested objects with error handling
         do {
@@ -1041,6 +1111,130 @@ enum SessionListOperations {
     }
 }
 
+enum SessionDeviceIdentityOperations {
+    /// Merges duplicate saved ADB sessions that share the same non-nil canonical physical device key,
+    /// preserving the strongest user-customized configuration (alias, group, options, deviceId)
+    /// while keeping the most recent active endpoint and full endpoint history.
+    /// Sessions without a canonical key are NEVER merged so distinct phones cannot collide.
+    static func consolidate(_ sessions: [ScrcpySessionModel]) -> (sessions: [ScrcpySessionModel], didMerge: Bool) {
+        var result: [ScrcpySessionModel] = []
+        var indexByCanonicalKey: [String: Int] = [:]
+        var didMerge = false
+
+        for session in sessions {
+            guard session.deviceType == .adb,
+                  !session.useTailscale,
+                  let key = session.effectiveCanonicalDeviceKey else {
+                result.append(session)
+                continue
+            }
+
+            if let existingIndex = indexByCanonicalKey[key] {
+                didMerge = true
+                result[existingIndex] = mergePair(result[existingIndex], session, canonicalKey: key)
+            } else {
+                if session.deviceCanonicalKey == nil {
+                    session.deviceCanonicalKey = key
+                }
+                indexByCanonicalKey[key] = result.count
+                result.append(session)
+            }
+        }
+        return (result, didMerge)
+    }
+
+    private static func mergePair(
+        _ first: ScrcpySessionModel,
+        _ second: ScrcpySessionModel,
+        canonicalKey: String
+    ) -> ScrcpySessionModel {
+        // Choose the configuration winner: custom-named > grouped > manual > most recently connected > first.
+        func configScore(_ s: ScrcpySessionModel) -> Int {
+            var score = 0
+            if s.isCustomNamed { score += 100 }
+            if s.normalizedGroupName != nil { score += 40 }
+            if !s.isAutoDiscovered { score += 20 }
+            if s.lastConnectedAt != nil { score += 10 }
+            return score
+        }
+
+        let primary: ScrcpySessionModel
+        let secondary: ScrcpySessionModel
+        if configScore(second) > configScore(first) {
+            primary = second
+            secondary = first
+        } else {
+            primary = first
+            secondary = second
+        }
+
+        // Preserve newest connection timestamp and endpoint freshness
+        let newestDate: Date? = {
+            switch (primary.lastConnectedAt, secondary.lastConnectedAt) {
+            case let (a?, b?): return max(a, b)
+            case let (a?, nil): return a
+            case let (nil, b?): return b
+            case (nil, nil): return nil
+            }
+        }()
+
+        let secondaryHasNewerConnection: Bool = {
+            guard let sd = secondary.lastConnectedAt else { return false }
+            guard let pd = primary.lastConnectedAt else { return true }
+            return sd > pd
+        }()
+
+        let mergedIdentity: DeviceIdentity? = {
+            switch (primary.deviceIdentity, secondary.deviceIdentity) {
+            case let (a?, b?): return a.merged(with: b)
+            case let (a?, nil): return a
+            case let (nil, b?): return b
+            case (nil, nil): return nil
+            }
+        }()
+
+        let combinedEndpoints = mergeEndpoints(primary: primary, secondary: secondary, preferSecondaryFirst: secondaryHasNewerConnection)
+
+        primary.deviceCanonicalKey = canonicalKey
+        primary.deviceIdentity = mergedIdentity
+        primary.lastConnectedAt = newestDate
+        if primary.normalizedGroupName == nil {
+            primary.groupName = secondary.normalizedGroupName
+        }
+        if (primary.discoveryServiceName ?? "").isEmpty, let svc = secondary.discoveryServiceName, !svc.isEmpty {
+            primary.discoveryServiceName = svc
+        }
+        if secondaryHasNewerConnection && !secondary.hostReal.isEmpty && !secondary.port.isEmpty {
+            primary.host = "adb://\(secondary.hostReal)"
+            primary.port = secondary.port
+        }
+        primary.knownEndpoints = Array(combinedEndpoints.prefix(8))
+        return primary
+    }
+
+    private static func mergeEndpoints(
+        primary: ScrcpySessionModel,
+        secondary: ScrcpySessionModel,
+        preferSecondaryFirst: Bool
+    ) -> [String] {
+        let lists = preferSecondaryFirst
+            ? [secondary.normalizedKnownEndpoints, primary.normalizedKnownEndpoints]
+            : [primary.normalizedKnownEndpoints, secondary.normalizedKnownEndpoints]
+        var seen = Set<String>()
+        var out: [String] = []
+        for list in lists {
+            for ep in list {
+                let lower = ep.lowercased()
+                if !seen.contains(lower) {
+                    seen.insert(lower)
+                    out.append(ep)
+                }
+            }
+        }
+        return out
+    }
+}
+
 class SessionManager {
     static let shared = SessionManager()
     private let keychain = KeychainSwift()
@@ -1252,8 +1446,12 @@ class SessionManager {
         // Load saved sessions from in-memory snapshot (populated once from Keychain off main)
         if let data = readSessionsDataSnapshot() {
             do {
-                let sessions = try JSONDecoder().decode([ScrcpySessionModel].self, from: data)
-                return sessions
+                let decoded = try JSONDecoder().decode([ScrcpySessionModel].self, from: data)
+                let consolidated = SessionDeviceIdentityOperations.consolidate(decoded)
+                if consolidated.didMerge, let mergedData = try? JSONEncoder().encode(consolidated.sessions) {
+                    writeSessionsDataAsync(mergedData)
+                }
+                return consolidated.sessions
             } catch {
                 print("Failed to decode sessions:", error)
                 return []
@@ -1310,7 +1508,8 @@ class SessionManager {
     }
 
     /// Merges newly discovered device metadata into an existing saved session without overwriting
-    /// user-customized session names, persists asynchronously to Keychain, and notifies UI views.
+    /// user-customized session names, persists asynchronously to Keychain, consolidates duplicates
+    /// that resolve to the same physical device key, and notifies UI views.
     @discardableResult
     func updateDeviceIdentity(for sessionId: UUID, identity: DeviceIdentity) -> ScrcpySessionModel? {
         guard !identity.isEmpty else { return nil }
@@ -1325,16 +1524,98 @@ class SessionManager {
         } else {
             session.deviceIdentity = identity
         }
-
+        if let key = session.deviceIdentity?.canonicalDeviceKey {
+            session.deviceCanonicalKey = key
+        }
         sessions[index] = session
-        if let data = try? JSONEncoder().encode(sessions) {
+
+        let targetKey = session.effectiveCanonicalDeviceKey
+        let consolidated = SessionDeviceIdentityOperations.consolidate(sessions)
+        if let data = try? JSONEncoder().encode(consolidated.sessions) {
             writeSessionsDataAsync(data)
         }
 
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
         }
-        return session
+        if let targetKey,
+           let merged = consolidated.sessions.first(where: { $0.effectiveCanonicalDeviceKey == targetKey }) {
+            return merged
+        }
+        return consolidated.sessions.first(where: { $0.id == sessionId }) ?? session
+    }
+
+    /// Updates ONLY an already-saved matching physical device's live endpoint without creating
+    /// any new card. Returns the updated session if a saved match existed, or `nil` otherwise.
+    @discardableResult
+    func updateEndpointForSavedDevice(
+        canonicalKey: String?,
+        host: String,
+        port: String,
+        serviceName: String?,
+        inferredIdentity: DeviceIdentity?
+    ) -> ScrcpySessionModel? {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanPort.isEmpty else { return nil }
+
+        var sessions = loadSessions()
+        let serviceLower = serviceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let matchedIndex: Int? = {
+            if let key = canonicalKey?.lowercased(), !key.isEmpty,
+               let idx = sessions.firstIndex(where: {
+                   $0.deviceType == .adb && !$0.useTailscale && $0.isSamePhysicalDevice(as: key)
+               }) {
+                return idx
+            }
+            if let serviceLower, !serviceLower.isEmpty,
+               let idx = sessions.firstIndex(where: {
+                   $0.deviceType == .adb && !$0.useTailscale &&
+                   ($0.discoveryServiceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == serviceLower)
+               }) {
+                return idx
+            }
+            return nil
+        }()
+
+        guard let idx = matchedIndex else { return nil }
+        let existing = sessions[idx]
+        var changed = false
+
+        if existing.hostReal.lowercased() != cleanHost.lowercased() || existing.port != cleanPort {
+            existing.recordEndpoint(host: cleanHost, port: cleanPort)
+            changed = true
+        }
+        if let key = canonicalKey?.lowercased(), !key.isEmpty, existing.deviceCanonicalKey != key {
+            existing.deviceCanonicalKey = key
+            changed = true
+        }
+        if let serviceName, !serviceName.isEmpty, existing.discoveryServiceName != serviceName {
+            existing.discoveryServiceName = serviceName
+            changed = true
+        }
+        if let inferred = inferredIdentity, !inferred.isEmpty {
+            let merged = existing.deviceIdentity?.merged(with: inferred) ?? inferred
+            if merged != existing.deviceIdentity {
+                existing.deviceIdentity = merged
+                if let mergedKey = merged.canonicalDeviceKey {
+                    existing.deviceCanonicalKey = mergedKey
+                }
+                changed = true
+            }
+        }
+
+        if changed {
+            sessions[idx] = existing
+            if let data = try? JSONEncoder().encode(sessions) {
+                writeSessionsDataAsync(data)
+            }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Notification.Name("ScrcpySessionStoreChanged"), object: nil)
+            }
+        }
+        return existing
     }
 
     /// Records the most recent successful connection timestamp for a saved session without blocking main thread.

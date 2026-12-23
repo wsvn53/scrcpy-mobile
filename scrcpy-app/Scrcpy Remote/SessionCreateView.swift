@@ -160,7 +160,7 @@ struct SessionCreateView: View {
                         }
                     }
 
-                    if discoveryService.connectableServices.isEmpty {
+                    if discoveryService.connectableDevices.isEmpty {
                         HStack(spacing: 8) {
                             if discoveryService.isScanningLAN {
                                 ProgressView()
@@ -178,7 +178,7 @@ struct SessionCreateView: View {
                             }
                         }
                     } else {
-                        ForEach(discoveryService.connectableServices) { service in
+                        ForEach(discoveryService.connectableDevices) { service in
                             Button {
                                 applyDiscoveredService(service)
                             } label: {

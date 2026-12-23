@@ -80,6 +80,12 @@ struct DeviceIdentity: Codable, Equatable {
     var deviceName: String?
     /// Android OS version or platform version if reported (e.g. "15").
     var osVersion: String?
+    /// Hardware serial number (e.g. `ro.serialno` / `ro.boot.serialno`) — stable across IP/port changes.
+    var hardwareSerial: String?
+    /// Android `settings get secure android_id` fallback when serial number is unavailable.
+    var androidId: String?
+    /// AOSP wireless debugging GUID (e.g. `adb-3B221FDH20001X-aBcDeF`).
+    var adbGUID: String?
     /// Timestamp when this identity was last refreshed.
     var lastUpdatedAt: Date?
 
@@ -91,6 +97,9 @@ struct DeviceIdentity: Codable, Equatable {
         marketName: String? = nil,
         deviceName: String? = nil,
         osVersion: String? = nil,
+        hardwareSerial: String? = nil,
+        androidId: String? = nil,
+        adbGUID: String? = nil,
         lastUpdatedAt: Date? = nil
     ) {
         self.manufacturer = DeviceIdentityResolver.sanitizeValue(manufacturer)
@@ -100,13 +109,35 @@ struct DeviceIdentity: Codable, Equatable {
         self.marketName = DeviceIdentityResolver.sanitizeValue(marketName)
         self.deviceName = DeviceIdentityResolver.sanitizeValue(deviceName)
         self.osVersion = DeviceIdentityResolver.sanitizeValue(osVersion)
+        self.hardwareSerial = DeviceIdentityResolver.sanitizeHardwareSerial(hardwareSerial)
+        self.androidId = DeviceIdentityResolver.sanitizeAndroidId(androidId)
+        self.adbGUID = DeviceIdentityResolver.sanitizeValue(adbGUID)
         self.lastUpdatedAt = lastUpdatedAt
     }
 
     var isEmpty: Bool {
         resolvedManufacturer == nil &&
         resolvedModelDisplay == nil &&
-        resolvedDeviceName == nil
+        resolvedDeviceName == nil &&
+        canonicalDeviceKey == nil
+    }
+
+    /// Stable device-level identity key shared across Wi-Fi IPs, DHCP renewals, and dynamic ADB ports.
+    /// Deliberately excludes IP/port and model names so two identical phone models never collide.
+    var canonicalDeviceKey: String? {
+        if let serial = DeviceIdentityResolver.sanitizeHardwareSerial(hardwareSerial) {
+            return "serial:\(serial.lowercased())"
+        }
+        if let guid = DeviceIdentityResolver.sanitizeValue(adbGUID) {
+            if let extracted = DeviceIdentityResolver.extractADBGUIDSerial(from: guid) {
+                return "serial:\(extracted.lowercased())"
+            }
+            return "guid:\(guid.lowercased())"
+        }
+        if let aid = DeviceIdentityResolver.sanitizeAndroidId(androidId) {
+            return "aid:\(aid.lowercased())"
+        }
+        return nil
     }
 
     /// Canonical normalized manufacturer name.
@@ -212,6 +243,9 @@ struct DeviceIdentity: Codable, Equatable {
         let mergedMarketName = newer.marketName ?? self.marketName
         let mergedDeviceName = newer.deviceName ?? self.deviceName
         let mergedOSVersion = newer.osVersion ?? self.osVersion
+        let mergedSerial = newer.hardwareSerial ?? self.hardwareSerial
+        let mergedAndroidId = newer.androidId ?? self.androidId
+        let mergedGUID = newer.adbGUID ?? self.adbGUID
 
         let normalizedMfr = DeviceIdentityResolver.normalizeManufacturer(
             manufacturer: mergedManufacturer ?? mergedRawManufacturer,
@@ -228,6 +262,9 @@ struct DeviceIdentity: Codable, Equatable {
             marketName: mergedMarketName,
             deviceName: mergedDeviceName,
             osVersion: mergedOSVersion,
+            hardwareSerial: mergedSerial,
+            androidId: mergedAndroidId,
+            adbGUID: mergedGUID,
             lastUpdatedAt: newer.lastUpdatedAt ?? Date()
         )
     }
@@ -258,7 +295,9 @@ enum DeviceIdentityResolver {
             ("vivo_marketname", "ro.vivo.market.name"),
             ("oppo_marketname", "ro.oppo.market.name"),
             ("persist_device_name", "persist.sys.device_name"),
-            ("os_version", "ro.build.version.release")
+            ("os_version", "ro.build.version.release"),
+            ("serialno", "ro.serialno"),
+            ("boot_serialno", "ro.boot.serialno")
         ]
         let body = fields
             .map { "printf '@@IDK:\($0.0)=%s@@\\n' \"$(getprop \($0.1))\"" }
@@ -266,12 +305,13 @@ enum DeviceIdentityResolver {
         return "(\(body)) | tr -d '%'"
     }()
 
-    /// Separate lightweight probe for user-assigned Android device name via `settings`.
+    /// Separate lightweight probe for user-assigned Android device name and `android_id` via `settings`.
     /// Executed independently so slow/restricted `settings` never blocks core `getprop` recognition.
     static let adbDeviceNameShellCommand: String = {
         let body = [
             "printf '@@IDK:settings_device_name=%s@@\\n' \"$(settings get global device_name 2>/dev/null)\"",
-            "printf '@@IDK:settings_bluetooth_name=%s@@\\n' \"$(settings get secure bluetooth_name 2>/dev/null)\""
+            "printf '@@IDK:settings_bluetooth_name=%s@@\\n' \"$(settings get secure bluetooth_name 2>/dev/null)\"",
+            "printf '@@IDK:android_id=%s@@\\n' \"$(settings get secure android_id 2>/dev/null)\""
         ].joined(separator: "; ")
         return "(\(body)) | tr -d '%'"
     }()
@@ -290,11 +330,14 @@ enum DeviceIdentityResolver {
             ("vivo_marketname", "ro.vivo.market.name"),
             ("oppo_marketname", "ro.oppo.market.name"),
             ("persist_device_name", "persist.sys.device_name"),
-            ("os_version", "ro.build.version.release")
+            ("os_version", "ro.build.version.release"),
+            ("serialno", "ro.serialno"),
+            ("boot_serialno", "ro.boot.serialno")
         ]
         var statements = fields.map { "printf '@@IDK:\($0.0)=%s@@\\n' \"$(getprop \($0.1))\"" }
         statements.append("printf '@@IDK:settings_device_name=%s@@\\n' \"$(settings get global device_name 2>/dev/null)\"")
         statements.append("printf '@@IDK:settings_bluetooth_name=%s@@\\n' \"$(settings get secure bluetooth_name 2>/dev/null)\"")
+        statements.append("printf '@@IDK:android_id=%s@@\\n' \"$(settings get secure android_id 2>/dev/null)\"")
         return "(\(statements.joined(separator: "; "))) | tr -d '%'"
     }()
 
@@ -324,6 +367,58 @@ enum DeviceIdentityResolver {
             return nil
         }
         return value
+    }
+
+    private static let placeholderSerials: Set<String> = [
+        "0123456789abcdef", "0000000000000000", "1234567890abcdef",
+        "unknown", "null", "none", "default", "emulator", "generic"
+    ]
+
+    /// Validates an Android hardware serial (`ro.serialno` / `ro.boot.serialno` or mDNS serial segment).
+    static func sanitizeHardwareSerial(_ raw: String?) -> String? {
+        guard let clean = sanitizeValue(raw) else { return nil }
+        let lower = clean.lowercased()
+        guard clean.count >= 4,
+              !placeholderSerials.contains(lower),
+              !lower.hasPrefix("emulator-"),
+              clean.allSatisfy({ !$0.isWhitespace }) else {
+            return nil
+        }
+        return clean
+    }
+
+    /// Validates Android `settings get secure android_id`.
+    static func sanitizeAndroidId(_ raw: String?) -> String? {
+        guard let clean = sanitizeValue(raw) else { return nil }
+        let lower = clean.lowercased()
+        guard clean.count >= 8,
+              lower.allSatisfy({ $0.isHexDigit }),
+              Set(lower) != ["0"] else {
+            return nil
+        }
+        return lower
+    }
+
+    /// Extracts the stable hardware serial embedded in AOSP wireless debugging mDNS names / pairing GUIDs:
+    /// e.g. `adb-3B221FDH20001X-aBcDeF` -> `3B221FDH20001X`.
+    static func extractADBGUIDSerial(from raw: String?) -> String? {
+        guard let clean = sanitizeValue(raw) else { return nil }
+        // Strip optional Bonjour service suffix like `._adb-tls-connect._tcp.local.`
+        var base = clean
+        if let dotIdx = base.range(of: "._adb", options: .caseInsensitive)?.lowerBound {
+            base = String(base[..<dotIdx])
+        }
+        guard base.lowercased().hasPrefix("adb-") else { return nil }
+        let remainder = String(base.dropFirst(4))
+        guard let lastDash = remainder.lastIndex(of: "-") else { return nil }
+        let serialCandidate = String(remainder[..<lastDash])
+        let suffix = String(remainder[remainder.index(after: lastDash)...])
+        // Standard AOSP suffix is 6 alphanumeric characters (accept 4...12 for OEM variance).
+        guard suffix.count >= 4 && suffix.count <= 12,
+              suffix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return nil
+        }
+        return sanitizeHardwareSerial(serialCandidate)
     }
 
     // MARK: - Manufacturer Normalization
@@ -745,6 +840,7 @@ enum DeviceIdentityResolver {
             "vendor_marketname", "oplus_marketname", "marketing_name",
             "odm_marketname", "vivo_marketname", "oppo_marketname",
             "persist_device_name", "os_version",
+            "serialno", "boot_serialno", "android_id",
             "settings_device_name", "settings_bluetooth_name"
         ]
 
@@ -836,6 +932,11 @@ enum DeviceIdentityResolver {
             deviceName: deviceName
         )
 
+        let hardwareSerial = sanitizeHardwareSerial(
+            values["serialno"] ?? values["ro.serialno"] ?? values["boot_serialno"] ?? values["ro.boot.serialno"]
+        )
+        let androidId = sanitizeAndroidId(values["android_id"])
+
         let identity = DeviceIdentity(
             manufacturer: normalizedMfr,
             rawManufacturer: rawManufacturer,
@@ -844,6 +945,8 @@ enum DeviceIdentityResolver {
             marketName: marketName,
             deviceName: deviceName,
             osVersion: osVersion,
+            hardwareSerial: hardwareSerial,
+            androidId: androidId,
             lastUpdatedAt: now
         )
 

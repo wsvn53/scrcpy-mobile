@@ -88,9 +88,9 @@ struct NearbyADBDevicesSheet: View {
                 // Connectable ADB Devices
                 Section(
                     header: Text("Ready to Connect"),
-                    footer: Text("Discovered ADB devices are automatically added to your Home list and kept up to date when their wireless port changes.")
+                    footer: Text("Connecting to a LAN device does not save it automatically. Long-press any device and choose \"Save to List\" to keep it with persistent settings.")
                 ) {
-                    if discoveryService.connectableServices.isEmpty {
+                    if discoveryService.connectableDevices.isEmpty {
                         HStack(spacing: 10) {
                             Image(systemName: "magnifyingglass")
                                 .foregroundColor(.secondary)
@@ -100,7 +100,7 @@ struct NearbyADBDevicesSheet: View {
                         }
                         .padding(.vertical, 6)
                     } else {
-                        ForEach(discoveryService.connectableServices) { service in
+                        ForEach(discoveryService.connectableDevices) { service in
                             connectableRow(for: service)
                         }
                     }
@@ -188,11 +188,7 @@ struct NearbyADBDevicesSheet: View {
 
     private func connectableRow(for service: DiscoveredADBService) -> some View {
         let savedSessions = SessionManager.shared.loadSessions()
-        let matchingSession = savedSessions.first {
-            $0.deviceType == .adb && !$0.useTailscale &&
-            $0.hostReal.lowercased() == service.host.lowercased() &&
-            $0.port == String(service.port)
-        }
+        let matchingSession = discoveryService.matchingSavedSession(for: service, in: savedSessions)
         let brand = matchingSession?.brandProfile ?? DeviceIdentityResolver.brandProfile(
             for: service.inferredIdentity?.resolvedManufacturer,
             deviceType: .adb
@@ -217,6 +213,9 @@ struct NearbyADBDevicesSheet: View {
                         .font(.caption.monospaced())
                         .foregroundColor(.secondary)
                     MetadataCapsuleTag(service.kind.localizedBadgeTitle, tint: .green)
+                    if matchingSession != nil {
+                        MetadataCapsuleTag(NSLocalizedString("Saved", comment: "LAN device already saved badge"), tint: .accentColor)
+                    }
                 }
             }
 
@@ -224,21 +223,19 @@ struct NearbyADBDevicesSheet: View {
 
             Button {
                 ScrcpyHaptics.mediumImpact()
-                let sessionModel = matchingSession ?? discoveryService.upsertPairedSession(
-                    host: service.host,
-                    port: service.port,
-                    serviceName: service.serviceName.isEmpty ? nil : service.serviceName,
-                    inferredIdentity: service.inferredIdentity,
-                    source: service.kind.rawValue
-                )
-                DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: sessionModel) { _ in }
+                let sessionModel: ScrcpySessionModel
+                if let matchingSession {
+                    sessionModel = matchingSession
+                } else {
+                    sessionModel = discoveryService.makeTemporarySession(for: service)
+                }
                 let wrapped = ScrcpySession(sessionModel: sessionModel)
                 dismiss()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                     onConnectSession?(wrapped)
                 }
             } label: {
-                Text(matchingSession != nil ? LocalizedStringKey("Connect") : LocalizedStringKey("Add"))
+                Text(LocalizedStringKey("Connect"))
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -247,5 +244,42 @@ struct NearbyADBDevicesSheet: View {
             .adaptivePointerHover(.highlight)
         }
         .padding(.vertical, 2)
+        .contextMenu {
+            Button {
+                ScrcpyHaptics.mediumImpact()
+                let target = matchingSession ?? discoveryService.makeTemporarySession(for: service)
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    onConnectSession?(ScrcpySession(sessionModel: target))
+                }
+            } label: {
+                Label("Connect", systemImage: "play.fill")
+            }
+
+            if matchingSession == nil {
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    _ = discoveryService.saveDiscoveredServiceToList(service)
+                } label: {
+                    Label(NSLocalizedString("Save to List", comment: "Save LAN device to persistent list"), systemImage: "bookmark.fill")
+                }
+            }
+
+            Button {
+                UIPasteboard.general.string = service.endpointDisplay
+                ScrcpyHaptics.lightImpact()
+            } label: {
+                Label("Copy Address", systemImage: "doc.on.doc")
+            }
+
+            if matchingSession == nil {
+                Button(role: .destructive) {
+                    ScrcpyHaptics.lightImpact()
+                    discoveryService.ignoreDiscoveredService(service)
+                } label: {
+                    Label(NSLocalizedString("Hide Device", comment: "Hide discovered LAN device"), systemImage: "eye.slash")
+                }
+            }
+        }
     }
 }

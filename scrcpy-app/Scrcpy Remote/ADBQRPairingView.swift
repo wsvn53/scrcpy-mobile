@@ -795,8 +795,8 @@ struct ADBQRPairingView: View {
                     }
 
                     Text(sessionId != nil
-                         ? LocalizedStringKey("Device has been automatically added to your Home list.")
-                         : LocalizedStringKey("Pairing succeeded. Keep Wireless debugging enabled and the device will appear automatically on Home."))
+                         ? LocalizedStringKey("Paired and ready in LAN Devices. Long-press to save to your list.")
+                         : LocalizedStringKey("Pairing succeeded. Keep Wireless debugging enabled and the device will appear in LAN Devices."))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
