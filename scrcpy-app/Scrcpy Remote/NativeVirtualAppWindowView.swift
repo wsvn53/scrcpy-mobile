@@ -335,20 +335,34 @@ public struct NativeVirtualAppWindowView: View {
     }
 
     private var compactFloatingHandle: some View {
-        Button {
+        let metricsText = (prefs.showLiveTelemetryInFloatingBar && session.state.isStreaming)
+            ? VirtualStreamTelemetryFormatter.formatCompactHandleMetrics(
+                bitrateKbps: session.currentBitrateKbps,
+                rttMs: session.currentTransportRTTMs
+            )
+            : ""
+        return Button {
             ScrcpyHaptics.lightImpact()
             cancelHandleDim()
             isMenuExpanded = true
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Circle()
                     .fill(statusIndicatorColor)
                     .frame(width: 6, height: 6)
-                Capsule()
-                    .fill(Color.white.opacity(0.85))
-                    .frame(width: 18, height: 3.5)
+                if !metricsText.isEmpty {
+                    Text(metricsText)
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundColor(.white.opacity(0.92))
+                        .lineLimit(1)
+                } else {
+                    Capsule()
+                        .fill(Color.white.opacity(0.85))
+                        .frame(width: 18, height: 3.5)
+                }
             }
-            .frame(width: 46, height: 24)
+            .padding(.horizontal, metricsText.isEmpty ? 0 : 9)
+            .frame(minWidth: 46, minHeight: 24)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(
                 Capsule()
@@ -639,20 +653,42 @@ public struct NativeVirtualAppWindowView: View {
     }
 
     private var statusHeaderRow: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(statusIndicatorColor)
-                .frame(width: 7, height: 7)
-            Text(session.currentAppLabel)
-                .font(.caption.weight(.semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            if session.videoSize.width > 0 {
-                Text("\(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · \(session.activeDPI)dpi · \(session.currentFPS)fps")
-                    .font(.system(size: 9, weight: .medium).monospacedDigit())
-                    .foregroundColor(.white.opacity(0.65))
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusIndicatorColor)
+                    .frame(width: 7, height: 7)
+                Text(session.currentAppLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
                     .lineLimit(1)
+                Spacer(minLength: 4)
+                if session.videoSize.width > 0 {
+                    let rateText = session.currentBitrateKbps > 0
+                        ? " · \(VirtualStreamTelemetryFormatter.formatBitrateLong(kbps: session.currentBitrateKbps))"
+                        : ""
+                    Text("\(Int(session.videoSize.width))×\(Int(session.videoSize.height)) · \(session.activeDPI)dpi · \(session.currentFPS)fps\(rateText)")
+                        .font(.system(size: 9, weight: .medium).monospacedDigit())
+                        .foregroundColor(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+
+            if session.state.isStreaming && (session.currentDecodeLatencyMs > 0 || session.currentFrameIntervalMs > 0 || session.currentTransportRTTMs > 0) {
+                HStack(spacing: 8) {
+                    if session.currentDecodeLatencyMs > 0 {
+                        Text(String(format: NSLocalizedString("Decode %.1fms", comment: "Decode latency metric"), session.currentDecodeLatencyMs))
+                    }
+                    if session.currentFrameIntervalMs > 0 {
+                        Text(String(format: NSLocalizedString("Frame %.1fms", comment: "Frame interval metric"), session.currentFrameIntervalMs))
+                    }
+                    if session.currentTransportRTTMs > 0 {
+                        Text(String(format: NSLocalizedString("RTT %.0fms", comment: "Transport RTT metric"), session.currentTransportRTTMs))
+                    }
+                }
+                .font(.system(size: 9, weight: .medium).monospacedDigit())
+                .foregroundColor(.cyan.opacity(0.9))
+                .lineLimit(1)
             }
         }
     }

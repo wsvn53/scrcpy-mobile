@@ -488,17 +488,7 @@ struct SessionCreateView: View {
                     Section(header: Text("ADB Session Options")) {
                         TextField("Max Screen Size", text: $sessionModel.adbOptions.maxScreenSize)
                             .keyboardType(.numberPad)
-                        TextField("Bit Rate, Default: 4M or 4000K", text: $sessionModel.adbOptions.bitRate)
-                            .autocapitalization(.none)
-                            .autocorrectionDisabled(true)
-                            .onChange(of: sessionModel.adbOptions.bitRate) { newValue in
-                                if !newValue.isEmpty {
-                                    let filteredValue = filterBitRateInput(newValue)
-                                    if filteredValue != newValue {
-                                        sessionModel.adbOptions.bitRate = filteredValue
-                                    }
-                                }
-                            }
+                        ADBVideoBitRateSliderRow(bitRateString: $sessionModel.adbOptions.bitRate)
                         Picker("Video Codec", selection: $selectedVideoCodec) {
                             ForEach(ADBVideoCodec.allCases, id: \.self) { codec in
                                 Text(codec.displayName).tag(codec)
@@ -1460,6 +1450,120 @@ struct AudioEncoderSelectionView: View {
 struct CreateSessionView_Previews: PreviewProvider {
     static var previews: some View {
         SessionCreateView()
+    }
+}
+
+public enum ADBVideoBitRatePresets {
+    public struct Step: Equatable, Identifiable {
+        public let id: String
+        public let valueString: String
+        public let bitsPerSecond: Int
+        public let isUnlimited: Bool
+
+        public var localizedLabel: String {
+            if isUnlimited {
+                return NSLocalizedString("Unlimited (Max 100M)", comment: "Unlimited video bit rate slider preset")
+            }
+            return "\(bitsPerSecond / 1_000_000) Mbps"
+        }
+    }
+
+    public static let steps: [Step] = [
+        Step(id: "1M", valueString: "1M", bitsPerSecond: 1_000_000, isUnlimited: false),
+        Step(id: "2M", valueString: "2M", bitsPerSecond: 2_000_000, isUnlimited: false),
+        Step(id: "4M", valueString: "4M", bitsPerSecond: 4_000_000, isUnlimited: false),
+        Step(id: "6M", valueString: "6M", bitsPerSecond: 6_000_000, isUnlimited: false),
+        Step(id: "8M", valueString: "8M", bitsPerSecond: 8_000_000, isUnlimited: false),
+        Step(id: "12M", valueString: "12M", bitsPerSecond: 12_000_000, isUnlimited: false),
+        Step(id: "16M", valueString: "16M", bitsPerSecond: 16_000_000, isUnlimited: false),
+        Step(id: "24M", valueString: "24M", bitsPerSecond: 24_000_000, isUnlimited: false),
+        Step(id: "32M", valueString: "32M", bitsPerSecond: 32_000_000, isUnlimited: false),
+        Step(id: "48M", valueString: "48M", bitsPerSecond: 48_000_000, isUnlimited: false),
+        Step(id: "64M", valueString: "64M", bitsPerSecond: 64_000_000, isUnlimited: false),
+        // scrcpy server passes KEY_BIT_RATE directly to MediaCodec (0 is invalid / falls back to 8M in C client).
+        // Use 100M as a safe maximum ceiling while clearly labeling it as Unlimited.
+        Step(id: "100M", valueString: "100M", bitsPerSecond: 100_000_000, isUnlimited: true)
+    ]
+
+    public static let defaultIndex: Int = 2 // 4M
+
+    public static func parseBitsPerSecond(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasSuffix("M"), let n = Double(trimmed.dropLast()), n > 0 {
+            return Int((n * 1_000_000.0).rounded())
+        }
+        if trimmed.hasSuffix("K"), let n = Double(trimmed.dropLast()), n > 0 {
+            return Int((n * 1_000.0).rounded())
+        }
+        if let n = Int(trimmed), n > 0 {
+            return n
+        }
+        return nil
+    }
+
+    public static func nearestStepIndex(for raw: String) -> Int {
+        guard let bps = parseBitsPerSecond(raw) else { return defaultIndex }
+        var bestIdx = defaultIndex
+        var bestDiff = Int.max
+        for (idx, step) in steps.enumerated() {
+            let diff = abs(step.bitsPerSecond - bps)
+            if diff < bestDiff {
+                bestDiff = diff
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+}
+
+private struct ADBVideoBitRateSliderRow: View {
+    @Binding var bitRateString: String
+    @State private var sliderIndex: Double = Double(ADBVideoBitRatePresets.defaultIndex)
+
+    private var currentStep: ADBVideoBitRatePresets.Step {
+        let idx = max(0, min(ADBVideoBitRatePresets.steps.count - 1, Int(sliderIndex.rounded())))
+        return ADBVideoBitRatePresets.steps[idx]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(NSLocalizedString("Video Bit Rate", comment: "Video bit rate slider title"))
+                Spacer()
+                Text(currentStep.localizedLabel)
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundColor(currentStep.isUnlimited ? .orange : .accentColor)
+            }
+
+            HStack(spacing: 8) {
+                Text("1M")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.secondary)
+                Slider(
+                    value: $sliderIndex,
+                    in: 0...Double(ADBVideoBitRatePresets.steps.count - 1),
+                    step: 1
+                )
+                .onChange(of: sliderIndex) { newValue in
+                    let idx = max(0, min(ADBVideoBitRatePresets.steps.count - 1, Int(newValue.rounded())))
+                    bitRateString = ADBVideoBitRatePresets.steps[idx].valueString
+                }
+                Text(NSLocalizedString("Max", comment: "Max bit rate label"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.orange)
+            }
+
+            Text(currentStep.isUnlimited
+                 ? NSLocalizedString("Requests 100 Mbps ceiling (scrcpy/MediaCodec does not accept 0); actual rate depends on hardware encoder and Wi-Fi.", comment: "Unlimited bitrate note")
+                 : NSLocalizedString("Higher bit rate improves sharpness for 2K/Native displays; lower saves Wi-Fi bandwidth.", comment: "Bitrate slider note"))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .padding(.vertical, 2)
+        .onAppear {
+            sliderIndex = Double(ADBVideoBitRatePresets.nearestStepIndex(for: bitRateString))
+        }
     }
 }
 

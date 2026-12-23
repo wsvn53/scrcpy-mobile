@@ -890,6 +890,35 @@ private struct VirtualDisplayCompatSnapshot: Sendable {
     let vdDestroyContent: Bool
 }
 
+public enum VirtualStreamTelemetryFormatter {
+    public static func formatBitrateShort(kbps: Int) -> String {
+        guard kbps > 0 else { return "0K" }
+        if kbps >= 1000 {
+            return String(format: "%.1fM", Double(kbps) / 1000.0)
+        }
+        return "\(kbps)K"
+    }
+
+    public static func formatBitrateLong(kbps: Int) -> String {
+        guard kbps > 0 else { return "0 kbps" }
+        if kbps >= 1000 {
+            return String(format: "%.1f Mbps", Double(kbps) / 1000.0)
+        }
+        return "\(kbps) kbps"
+    }
+
+    public static func formatCompactHandleMetrics(bitrateKbps: Int, rttMs: Double) -> String {
+        var parts: [String] = []
+        if bitrateKbps > 0 {
+            parts.append(formatBitrateShort(kbps: bitrateKbps))
+        }
+        if rttMs > 0 {
+            parts.append(String(format: "%.0fms", rttMs))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 // MARK: - 4. Native Multi-Instance Virtual App Session
 
 @MainActor
@@ -907,6 +936,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     @Published public private(set) var virtualDisplayId: String? = nil
     @Published public private(set) var activeDPI: Int = 220
     @Published public private(set) var currentFPS: Int = 0
+    @Published public private(set) var currentBitrateKbps: Int = 0
+    @Published public private(set) var currentDecodeLatencyMs: Double = 0
+    @Published public private(set) var currentFrameIntervalMs: Double = 0
+    @Published public private(set) var currentTransportRTTMs: Double = 0
     @Published public var isAutoResizeEnabled: Bool = true
     @Published public private(set) var resolvedSerial: String = ""
     @Published public private(set) var audioState: VirtualAppAudioState = .muted
@@ -922,6 +955,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
     private var pendingDPITarget: (dpi: Int?, scope: VirtualAppDPISaveScope, silentToast: Bool, preferRebuild: Bool)? = nil
     private weak var lastDPIOverlayWindow: UIWindow? = nil
     private var dpiWatchdogWorkItem: DispatchWorkItem? = nil
+    private var rttProbeTimer: DispatchSourceTimer? = nil
     private var hasEverStreamed: Bool = false
     private var reconnectWorkItem: DispatchWorkItem? = nil
     private var reconnectAttemptCount: Int = 0
@@ -1197,6 +1231,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
     public func handleSceneEnteredBackground() {
         isWindowBackgrounded = true
+        stopTransportRTTProbe()
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         runtimeState.currentActiveDecoder()?.suspendForBackground()
@@ -1374,8 +1409,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         resizeDebounceWorkItem = nil
         dpiWatchdogWorkItem?.cancel()
         dpiWatchdogWorkItem = nil
+        stopTransportRTTProbe()
         isDPIOperationInFlight = false
         pendingDPITarget = nil
+        currentBitrateKbps = 0
+        currentDecodeLatencyMs = 0
+        currentFrameIntervalMs = 0
+        currentTransportRTTMs = 0
         audioPlayer.stop()
         if !silent {
             reconnectionPhase = .idle
@@ -1759,6 +1799,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 self.hasEverStreamed = true
                 self.reconnectAttemptCount = 0
                 self.reconnectionPhase = .idle
+                self.startTransportRTTProbe(generation: generation)
                 NativeVirtualAppWindowTracker.shared.updateWindow(
                     windowInstanceID: self.id,
                     state: .streaming
@@ -1783,15 +1824,72 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 }
             }
 
+            final class StreamMetricsBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var bytesInWindow: Int64 = 0
+                var framesInWindow: Int = 0
+                var lastPacketTime: CFAbsoluteTime = 0
+                var emaFrameIntervalMs: Double = 0
+                var emaDecodeLatencyMs: Double = 0
+                var windowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+
+                func recordBytes(_ count: Int, isMediaFrame: Bool) {
+                    lock.lock()
+                    bytesInWindow += Int64(count)
+                    if isMediaFrame {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if lastPacketTime > 0 {
+                            let deltaMs = (now - lastPacketTime) * 1000.0
+                            if deltaMs > 0.5 && deltaMs < 1000.0 {
+                                emaFrameIntervalMs = emaFrameIntervalMs == 0
+                                    ? deltaMs
+                                    : (emaFrameIntervalMs * 0.8 + deltaMs * 0.2)
+                            }
+                        }
+                        lastPacketTime = now
+                    }
+                    lock.unlock()
+                }
+
+                func recordDecodeLatency(_ ms: Double) {
+                    lock.lock()
+                    emaDecodeLatencyMs = emaDecodeLatencyMs == 0
+                        ? ms
+                        : (emaDecodeLatencyMs * 0.75 + ms * 0.25)
+                    lock.unlock()
+                }
+
+                func recordDecodedFrameAndFlushIfDue() -> (fps: Int, bitrateKbps: Int, frameIntervalMs: Double, decodeMs: Double)? {
+                    lock.lock()
+                    framesInWindow += 1
+                    let now = CFAbsoluteTimeGetCurrent()
+                    let elapsed = now - windowStart
+                    guard elapsed >= 1.0 else {
+                        lock.unlock()
+                        return nil
+                    }
+                    let fps = Int((Double(framesInWindow) / elapsed).rounded())
+                    let kbps = Int((Double(bytesInWindow) * 8.0 / elapsed / 1000.0).rounded())
+                    let fi = emaFrameIntervalMs
+                    let dec = emaDecodeLatencyMs
+                    framesInWindow = 0
+                    bytesInWindow = 0
+                    windowStart = now
+                    lock.unlock()
+                    return (fps, kbps, fi, dec)
+                }
+            }
+
             let assembler = NativeAnnexBVideoAssembler(codec: activeCodec)
             let hwDecoder = NativeHardwareVideoDecoder()
             var payloadBuf = Data()
             let pendingSessionFlush = FlushFlagBox()
-
-            var framesInSecond = 0
-            var fpsWindowStart = CFAbsoluteTimeGetCurrent()
+            let metrics = StreamMetricsBox()
 
             runtimeState.setActiveDecoder(hwDecoder)
+            hwDecoder.onDecodeLatencySample = { ms in
+                metrics.recordDecodeLatency(ms)
+            }
             hwDecoder.onDecodeErrorNeedsReset = { [weak self] in
                 guard let self, self.isGenerationActive(generation) else { return }
                 self.resetVideo()
@@ -1803,14 +1901,13 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                 // Enqueue DIRECTLY on background decode thread — zero MainActor queueing lag!
                 self.runtimeState.deliverSampleBuffer(decodedSample, flushFirst: shouldFlush)
 
-                framesInSecond += 1
-                let now = CFAbsoluteTimeGetCurrent()
-                if now - fpsWindowStart >= 1.0 {
-                    let computedFPS = Int((Double(framesInSecond) / (now - fpsWindowStart)).rounded())
-                    framesInSecond = 0
-                    fpsWindowStart = now
+                if let snapshot = metrics.recordDecodedFrameAndFlushIfDue() {
                     Task { @MainActor [weak self] in
-                        self?.currentFPS = computedFPS
+                        guard let self, self.isGenerationActive(generation) else { return }
+                        self.currentFPS = snapshot.fps
+                        self.currentBitrateKbps = snapshot.bitrateKbps
+                        self.currentFrameIntervalMs = snapshot.frameIntervalMs
+                        self.currentDecodeLatencyMs = snapshot.decodeMs
                     }
                 }
             }
@@ -1844,6 +1941,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                         break
                     }
                     try videoSocket.readExact(into: &payloadBuf, count: Int(packetSize))
+                    metrics.recordBytes(Int(packetSize) + ScrcpyV4StreamParser.packetHeaderLength, isMediaFrame: !isConfig)
                     let packetSlice = payloadBuf.prefix(Int(packetSize))
 
                     if let compressedSample = assembler.ingestPacket(
@@ -2534,12 +2632,77 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             isBackgrounded: false
         )
         if state.isStreaming {
+            startTransportRTTProbe(generation: runtimeState.currentGeneration())
             // Re-sync cleanly after backgrounding (decoder may have been suspended to prevent -12903).
             runtimeState.currentActiveDecoder()?.invalidate()
             resetVideo()
         } else if hasEverStreamed && !reconnectionPhase.isRecovering && state.isDisconnectedOrFailed {
             triggerAutoReconnect(reason: NSLocalizedString("Resuming session after background...", comment: "Resume auto-reconnect reason"))
         }
+    }
+
+    /// Lightweight non-blocking TCP SYN/SYN-ACK RTT probe to measure live transport latency
+    /// without touching ADBClient's global lock or disturbing the active video/control sockets.
+    private func startTransportRTTProbe(generation: UInt64) {
+        stopTransportRTTProbe()
+        let serial = resolvedSerial
+        guard let colonIdx = serial.lastIndex(of: ":"),
+              let port = Int(serial[serial.index(after: colonIdx)...]),
+              port > 0, port <= 65535 else {
+            return
+        }
+        let host = String(serial[..<colonIdx])
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 0.5, repeating: 3.0)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isGenerationActive(generation) else { return }
+            if let rtt = Self.measureTCPConnectRTTMs(host: host, port: port, timeoutMs: 1200) {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isGenerationActive(generation) else { return }
+                    self.currentTransportRTTMs = rtt
+                }
+            }
+        }
+        rttProbeTimer = timer
+        timer.resume()
+    }
+
+    private func stopTransportRTTProbe() {
+        rttProbeTimer?.cancel()
+        rttProbeTimer = nil
+    }
+
+    nonisolated private static func measureTCPConnectRTTMs(host: String, port: Int, timeoutMs: Int32) -> Double? {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &res) == 0, let addrInfo = res else {
+            return nil
+        }
+        defer { freeaddrinfo(res) }
+
+        let fd = Darwin.socket(addrInfo.pointee.ai_family, addrInfo.pointee.ai_socktype, addrInfo.pointee.ai_protocol)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        let rc = Darwin.connect(fd, addrInfo.pointee.ai_addr, addrInfo.pointee.ai_addrlen)
+        if rc == 0 {
+            return max(0.1, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+        }
+        guard errno == EINPROGRESS else { return nil }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pollRC = Darwin.poll(&pfd, 1, timeoutMs)
+        guard pollRC > 0 else { return nil }
+        var soErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0, soErr == 0 else { return nil }
+        return max(0.1, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
     }
 
     private func handleUnexpectedStreamLoss(reason: String) {

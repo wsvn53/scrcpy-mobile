@@ -1146,6 +1146,8 @@ public final class NativeHardwareVideoDecoder {
     private let errorResetCooldownSeconds: CFAbsoluteTime = 1.0
 
     public var onDecodedSampleBuffer: ((CMSampleBuffer) -> Void)?
+    /// Reports real per-frame VideoToolbox hardware decode latency in milliseconds.
+    public var onDecodeLatencySample: ((Double) -> Void)?
     /// Invoked (rate-limited) when VideoToolbox hits `kVTInvalidSessionErr (-12903)` or
     /// another fatal decode error so the stream requests a fresh IDR keyframe immediately.
     public var onDecodeErrorNeedsReset: (() -> Void)?
@@ -1235,6 +1237,7 @@ public final class NativeHardwareVideoDecoder {
         }
         lock.unlock()
 
+        let decodeSubmitTime = CFAbsoluteTimeGetCurrent()
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             vtSession,
             sampleBuffer: compressedSampleBuffer,
@@ -1247,6 +1250,8 @@ public final class NativeHardwareVideoDecoder {
                 return
             }
             guard let pixelBuffer = imageBuffer else { return }
+            let elapsedMs = max(0.0, (CFAbsoluteTimeGetCurrent() - decodeSubmitTime) * 1000.0)
+            self.onDecodeLatencySample?(elapsedMs)
             guard let imageSample = Self.wrapPixelBufferForImmediateDisplay(pixelBuffer) else { return }
             self.onDecodedSampleBuffer?(imageSample)
         }

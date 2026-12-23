@@ -306,6 +306,7 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let vdIgnoreEncoderConstraints = "settings.multiwindow.virtual_display.ignore_encoder_constraints"
         static let vdDestroyContentOnClose = "settings.multiwindow.virtual_display.destroy_content_on_close"
         static let vdResolutionCap = "settings.multiwindow.virtual_display.resolution_cap"
+        static let showLiveTelemetryInFloatingBar = "settings.multiwindow.floating.show_live_telemetry"
     }
 
     private let defaults: UserDefaults
@@ -395,6 +396,10 @@ public final class MultiWindowPreferencesStore: ObservableObject {
 
     @Published public var virtualDisplayResolutionCap: VirtualDisplayResolutionCap {
         didSet { defaults.set(virtualDisplayResolutionCap.rawValue, forKey: Keys.vdResolutionCap) }
+    }
+
+    @Published public var showLiveTelemetryInFloatingBar: Bool {
+        didSet { defaults.set(showLiveTelemetryInFloatingBar, forKey: Keys.showLiveTelemetryInFloatingBar) }
     }
 
     public var secondaryFloatingControls: [FloatingControlItem] {
@@ -496,6 +501,9 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         } else {
             self.virtualDisplayResolutionCap = .native
         }
+        self.showLiveTelemetryInFloatingBar = userDefaults.object(forKey: Keys.showLiveTelemetryInFloatingBar) != nil
+            ? userDefaults.bool(forKey: Keys.showLiveTelemetryInFloatingBar)
+            : true
     }
 
     public func resetVirtualDisplayCompatToDefault() {

@@ -1204,4 +1204,49 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: 1920) == 8_000_000)
         #expect(VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: 2416) == 12_000_000)
     }
+
+    @Test func telemetryFormatter_bitratePresets_companionVersionParser_andAppListDiskCache() throws {
+        // 1. Live telemetry formatters
+        #expect(VirtualStreamTelemetryFormatter.formatBitrateShort(kbps: 640) == "640K")
+        #expect(VirtualStreamTelemetryFormatter.formatBitrateShort(kbps: 8460) == "8.5M")
+        #expect(VirtualStreamTelemetryFormatter.formatBitrateLong(kbps: 12300) == "12.3 Mbps")
+        #expect(VirtualStreamTelemetryFormatter.formatCompactHandleMetrics(bitrateKbps: 8400, rttMs: 11.4) == "8.4M · 11ms")
+
+        // 2. Nonlinear bit rate slider steps (never sends 0 to MediaCodec)
+        #expect(ADBVideoBitRatePresets.steps.last?.isUnlimited == true)
+        #expect(ADBVideoBitRatePresets.steps.last?.valueString == "100M")
+        #expect(ADBVideoBitRatePresets.nearestStepIndex(for: "4000K") == 2)
+        #expect(ADBVideoBitRatePresets.nearestStepIndex(for: "12M") == 5)
+        #expect(ADBVideoBitRatePresets.nearestStepIndex(for: "100M") == ADBVideoBitRatePresets.steps.count - 1)
+
+        // 3. Companion & Cam dumpsys version parser
+        let dump = """
+            versionCode=3 minSdk=24 targetSdk=34
+            versionName=1.2.0
+        """
+        let parsedVer = AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: dump)
+        #expect(parsedVer?.versionCode == 3)
+        #expect(parsedVer?.versionName == "1.2.0")
+        #expect(AndroidCompanionProtocol.parsePackageVersionInfo(fromDumpsysOutput: "") == nil)
+
+        // 4. Persistent app list disk cache round-trip & TTL freshness
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("AppListCacheTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let cache = RemoteAppListCacheStore(cacheDirectory: tmpDir)
+        let sampleApps = [RemoteAndroidApp(packageName: "com.tencent.mm", displayName: "微信", isSystemApp: false)]
+        let sampleUsers = [AndroidUserProfile(userId: 0, name: "Owner")]
+        let now = Date()
+        cache.save(apps: sampleApps, users: sampleUsers, forKey: "serial:test123", date: now)
+
+        // Give async disk write a moment to flush
+        Thread.sleep(forTimeInterval: 0.1)
+        let freshCache = RemoteAppListCacheStore(cacheDirectory: tmpDir)
+        let loaded = freshCache.load(forKey: "serial:test123")
+        #expect(loaded?.apps == sampleApps)
+        #expect(loaded?.users == sampleUsers)
+        if let loaded {
+            #expect(freshCache.isFresh(loaded, ttl: 300, now: now.addingTimeInterval(60)) == true)
+            #expect(freshCache.isFresh(loaded, ttl: 300, now: now.addingTimeInterval(360)) == false)
+        }
+    }
 }

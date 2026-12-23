@@ -317,6 +317,85 @@ public struct RealAndroidAppIconView: View {
     }
 }
 
+// MARK: - Persistent App List Cache (Stale-While-Revalidate for Instant Launcher Opening)
+
+public struct CachedRemoteAppList: Codable, Equatable {
+    public let apps: [RemoteAndroidApp]
+    public let users: [AndroidUserProfile]
+    public let updatedAt: Date
+}
+
+public final class RemoteAppListCacheStore {
+    public static let shared = RemoteAppListCacheStore()
+    public static let defaultTTL: TimeInterval = 300.0 // 5 minutes
+
+    private let lock = NSLock()
+    private var memoryCache: [String: CachedRemoteAppList] = [:]
+    private let cacheDirectory: URL
+
+    public init(cacheDirectory: URL? = nil) {
+        if let cacheDirectory {
+            self.cacheDirectory = cacheDirectory
+        } else {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.cacheDirectory = base.appendingPathComponent("AndroidAppLists", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: self.cacheDirectory, withIntermediateDirectories: true)
+    }
+
+    public static func cacheKey(sessionID: UUID, host: String, port: String) -> String {
+        if let saved = SessionManager.shared.getSession(id: sessionID),
+           let canonical = saved.effectiveCanonicalDeviceKey, !canonical.isEmpty {
+            return canonical
+        }
+        return "\(host.lowercased()):\(port)"
+    }
+
+    private func fileURL(for key: String) -> URL {
+        let safe = key.map { ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") ? $0 : "_" }
+        return cacheDirectory.appendingPathComponent("\(String(safe)).json")
+    }
+
+    public func load(forKey key: String) -> CachedRemoteAppList? {
+        lock.lock()
+        if let mem = memoryCache[key] {
+            lock.unlock()
+            return mem
+        }
+        lock.unlock()
+
+        let url = fileURL(for: key)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(CachedRemoteAppList.self, from: data),
+              !decoded.apps.isEmpty else {
+            return nil
+        }
+        lock.lock()
+        memoryCache[key] = decoded
+        lock.unlock()
+        return decoded
+    }
+
+    public func save(apps: [RemoteAndroidApp], users: [AndroidUserProfile], forKey key: String, date: Date = Date()) {
+        guard !apps.isEmpty else { return }
+        let entry = CachedRemoteAppList(apps: apps, users: users, updatedAt: date)
+        lock.lock()
+        memoryCache[key] = entry
+        lock.unlock()
+        let url = fileURL(for: key)
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? JSONEncoder().encode(entry) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    public func isFresh(_ entry: CachedRemoteAppList, ttl: TimeInterval = defaultTTL, now: Date = Date()) -> Bool {
+        now.timeIntervalSince(entry.updatedAt) < ttl
+    }
+}
+
 // MARK: - DeviceAppLauncherView
 
 public struct DeviceAppLauncherView: View {
@@ -456,7 +535,12 @@ public struct DeviceAppLauncherView: View {
                     AndroidAppIconCache.shared.resetTransientFailures()
                     loadApps(forceRefresh: true)
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    if isLoading && !apps.isEmpty {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
                 .disabled(isLoading)
                 .accessibilityLabel(Text("Refresh Apps"))
@@ -1084,6 +1168,24 @@ public struct DeviceAppLauncherView: View {
     private func loadApps(forceRefresh: Bool) {
         loadGeneration &+= 1
         let activeLoadGen = loadGeneration
+        let cacheKey = RemoteAppListCacheStore.cacheKey(sessionID: sessionID, host: host, port: port)
+
+        // Instant Stale-While-Revalidate: render cached list & disk icons at 0ms.
+        if let cached = RemoteAppListCacheStore.shared.load(forKey: cacheKey), !cached.apps.isEmpty {
+            if apps.isEmpty {
+                detectedUsers = cached.users
+                apps = cached.apps
+                errorMessage = nil
+            }
+            if !forceRefresh && RemoteAppListCacheStore.shared.isFresh(cached) {
+                isLoading = false
+                if resolvedSerial.isEmpty {
+                    resolvedSerial = "\(host):\(port)"
+                }
+                return
+            }
+        }
+
         isLoading = true
         errorMessage = nil
 
@@ -1153,6 +1255,7 @@ public struct DeviceAppLauncherView: View {
                     listenPort: listenPort,
                     extraClones: extraCloneHints
                 ), !companionResult.apps.isEmpty {
+                    RemoteAppListCacheStore.shared.save(apps: companionResult.apps, users: companionResult.users, forKey: cacheKey)
                     let includeSys = capturedShowSystemApps || MultiWindowPreferencesStore.shared.showSystemAppsByDefault
                     DispatchQueue.main.async {
                         guard activeLoadGen == self.loadGeneration else { return }
@@ -1179,6 +1282,7 @@ public struct DeviceAppLauncherView: View {
                     serial: effectiveSerial,
                     listenPort: listenPort
                 ), !helperResult.apps.isEmpty {
+                    RemoteAppListCacheStore.shared.save(apps: helperResult.apps, users: helperResult.users, forKey: cacheKey)
                     let includeSys = capturedShowSystemApps || MultiWindowPreferencesStore.shared.showSystemAppsByDefault
                     DispatchQueue.main.async {
                         guard activeLoadGen == self.loadGeneration else { return }
@@ -1345,6 +1449,7 @@ public struct DeviceAppLauncherView: View {
                     if allApps.isEmpty {
                         self.errorMessage = NSLocalizedString("Unable to retrieve installed apps from the device. Make sure ADB debugging is connected and authorized.", comment: "Remote app list empty error")
                     } else {
+                        RemoteAppListCacheStore.shared.save(apps: allApps, users: users, forKey: cacheKey)
                         self.apps = allApps
                         self.errorMessage = nil
                     }
