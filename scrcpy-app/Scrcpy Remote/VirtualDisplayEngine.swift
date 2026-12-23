@@ -138,7 +138,7 @@ public enum VirtualDisplayResolutionCalculator {
     public static let minDimension: Int = 480
     public static let defaultMaxLongEdgePhone: Int = 1920
     public static let defaultMaxLongEdgePad: Int = 2048
-    public static let maxAllowedLongEdge: Int = 2400
+    public static let maxAllowedLongEdge: Int = 2880
 
     /// Aligns a dimension to a multiple of `alignment` (typically 8 or 16 for H.264/H.265 encoders)
     /// while respecting minimum bounds.
@@ -211,10 +211,11 @@ public enum VirtualDisplayResolutionCalculator {
         let shortSide = min(pixelWidth, pixelHeight)
         if isPad || shortSide >= 960 {
             // smallestWidthDp = shortSide * 160 / dpi.
-            // To keep smallestWidthDp around 640-800dp while remaining crisp & readable:
+            // To keep smallestWidthDp around 640-800dp while remaining crisp & readable across
+            // both 1280px multi-window panes and full-screen iPad Pro M4 native displays (2420/2752px):
             let idealDPI = Int((Double(shortSide) * 160.0 / 680.0).rounded())
-            // Clamp into a comfortable tablet range [160, 260] and round to nearest 20
-            let clamped = max(160, min(260, idealDPI))
+            // Clamp into a comfortable tablet range [160, 420] and round to nearest 20
+            let clamped = max(160, min(420, idealDPI))
             return ((clamped + 10) / 20) * 20
         } else {
             // Compact / phone-sized window: crisp phone density

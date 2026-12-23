@@ -1278,7 +1278,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             )
         let dpiMode: VirtualDisplayDPIMode = (rememberedDPI != nil) ? .custom : .autoTablet
 
-        // Cap virtual window long edge at 1280px (or 1440px max) for silky 60fps low-latency multi-window streaming
+        let prefs = MultiWindowPreferencesStore.shared
+        let maxLongEdge = prefs.virtualDisplayResolutionCap.maxLongEdge
         let initialSpec = VirtualDisplayResolutionCalculator.calculateSpec(
             forWindowSize: initialViewportSizePoints.width > 120 && initialViewportSizePoints.height > 120
                 ? initialViewportSizePoints
@@ -1286,7 +1287,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             scale: lastViewportScale,
             dpiMode: dpiMode,
             customDPI: rememberedDPI,
-            maxLongEdge: isPad ? 1280 : 1152,
+            maxLongEdge: maxLongEdge,
             isPad: isPad
         )
         activeDPI = initialSpec.dpi
@@ -1310,9 +1311,12 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
         let payloadCopy = payload
         let codecCopy = preferredCodec
-        let bitRateCopy = videoBitRate
+        let longEdge = max(initialSpec.width, initialSpec.height)
+        let bitRateCopy = max(
+            videoBitRate,
+            VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: longEdge)
+        )
         let maxFPSCopy = maxFPS
-        let prefs = MultiWindowPreferencesStore.shared
         let compatSnapshot = VirtualDisplayCompatSnapshot(
             vdSystemDecorations: prefs.vdSystemDecorations,
             vdDesktopMode: prefs.vdDesktopMode,
@@ -2675,11 +2679,15 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let workItem = DispatchWorkItem { [weak self] in
             guard let self, self.state.isStreaming, self.isAutoResizeEnabled else { return }
             let isPad = UIDevice.current.userInterfaceIdiom == .pad
+            let prefs = MultiWindowPreferencesStore.shared
+            let rememberedDPI = self.explicitOverrideDPI
+                ?? prefs.resolvedPreferredDPI(forPackage: self.currentPackageName, userId: self.currentUserId)
             let spec = VirtualDisplayResolutionCalculator.calculateSpec(
                 forWindowSize: sizePoints,
                 scale: self.lastViewportScale,
-                dpiMode: .autoTablet,
-                maxLongEdge: isPad ? 1280 : 1152,
+                dpiMode: (rememberedDPI != nil) ? .custom : .autoTablet,
+                customDPI: rememberedDPI,
+                maxLongEdge: prefs.virtualDisplayResolutionCap.maxLongEdge,
                 isPad: isPad
             )
             let curW = Int(self.videoSize.width > 0 ? self.videoSize.width : self.lastRequestedPixelSize.width)

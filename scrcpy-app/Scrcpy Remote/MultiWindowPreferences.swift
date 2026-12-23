@@ -136,6 +136,44 @@ public enum FloatingMenuExpandDirection: String, Codable, CaseIterable, Identifi
     }
 }
 
+public enum VirtualDisplayResolutionCap: String, Codable, CaseIterable, Identifiable {
+    case balanced1280 = "1280"
+    case hd1920 = "1920"
+    case qhd2432 = "2432"
+    case native = "native"
+
+    public var id: String { rawValue }
+
+    public var maxLongEdge: Int {
+        switch self {
+        case .balanced1280: return 1280
+        case .hd1920: return 1920
+        case .qhd2432: return 2432
+        case .native: return VirtualDisplayResolutionCalculator.maxAllowedLongEdge
+        }
+    }
+
+    public var localizedTitle: String {
+        switch self {
+        case .balanced1280:
+            return NSLocalizedString("1280px (Multi-Window Smooth)", comment: "VD resolution cap 1280")
+        case .hd1920:
+            return NSLocalizedString("1920px (Balanced HD)", comment: "VD resolution cap 1920")
+        case .qhd2432:
+            return NSLocalizedString("2432px (2K Sharp)", comment: "VD resolution cap 2432")
+        case .native:
+            return NSLocalizedString("Native (Match iPad Screen)", comment: "VD resolution cap native")
+        }
+    }
+
+    /// Recommends a healthy minimum encoder bit rate for crisp text at high virtual resolutions.
+    public static func recommendedMinimumBitRate(forLongEdge longEdge: Int) -> Int {
+        if longEdge >= 2200 { return 12_000_000 }
+        if longEdge >= 1600 { return 8_000_000 }
+        return 4_000_000
+    }
+}
+
 public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
     case back = "back"
     case home = "home"
@@ -267,6 +305,7 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let vdFlexDisplayEnabled = "settings.multiwindow.virtual_display.flex_display"
         static let vdIgnoreEncoderConstraints = "settings.multiwindow.virtual_display.ignore_encoder_constraints"
         static let vdDestroyContentOnClose = "settings.multiwindow.virtual_display.destroy_content_on_close"
+        static let vdResolutionCap = "settings.multiwindow.virtual_display.resolution_cap"
     }
 
     private let defaults: UserDefaults
@@ -352,6 +391,10 @@ public final class MultiWindowPreferencesStore: ObservableObject {
 
     @Published public var vdDestroyContentOnClose: Bool {
         didSet { defaults.set(vdDestroyContentOnClose, forKey: Keys.vdDestroyContentOnClose) }
+    }
+
+    @Published public var virtualDisplayResolutionCap: VirtualDisplayResolutionCap {
+        didSet { defaults.set(virtualDisplayResolutionCap.rawValue, forKey: Keys.vdResolutionCap) }
     }
 
     public var secondaryFloatingControls: [FloatingControlItem] {
@@ -447,6 +490,12 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         self.vdDestroyContentOnClose = userDefaults.object(forKey: Keys.vdDestroyContentOnClose) != nil
             ? userDefaults.bool(forKey: Keys.vdDestroyContentOnClose)
             : true
+        if let rawCap = userDefaults.string(forKey: Keys.vdResolutionCap),
+           let parsedCap = VirtualDisplayResolutionCap(rawValue: rawCap) {
+            self.virtualDisplayResolutionCap = parsedCap
+        } else {
+            self.virtualDisplayResolutionCap = .native
+        }
     }
 
     public func resetVirtualDisplayCompatToDefault() {

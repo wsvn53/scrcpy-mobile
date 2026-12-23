@@ -1161,4 +1161,47 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: 100, framesAfter: 102) == false)
         #expect(VirtualDisplayShellControlBuilder.shouldRecoverAfterHotDPI(framesBefore: 100, framesAfter: 150) == false)
     }
+
+    @Test func virtualDisplayResolutionCap_supportsNativeIPadProM4FullResolution() {
+        // iPad Pro 11-inch M4 full-screen (~1210x834pt @2x -> 2416x1664 native aligned)
+        let pad11Native = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: CGSize(width: 1210, height: 834),
+            scale: 2.0,
+            dpiMode: .autoTablet,
+            maxLongEdge: VirtualDisplayResolutionCap.native.maxLongEdge,
+            isPad: true
+        )
+        #expect(pad11Native.width == 2416)
+        #expect(pad11Native.height == 1664)
+        #expect(pad11Native.dpi >= 360 && pad11Native.dpi <= 420)
+        let swDp = Double(min(pad11Native.width, pad11Native.height)) * 160.0 / Double(pad11Native.dpi)
+        #expect(swDp >= 600.0)
+
+        // iPad Pro 13-inch M4 (~1376x1032pt @2x -> 2752x2064 native aligned)
+        let pad13Native = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: CGSize(width: 1376, height: 1032),
+            scale: 2.0,
+            dpiMode: .autoTablet,
+            maxLongEdge: VirtualDisplayResolutionCap.native.maxLongEdge,
+            isPad: true
+        )
+        #expect(pad13Native.width == 2752)
+        #expect(pad13Native.height == 2064)
+
+        // Smooth 1280 cap keeps previous 1280x880 behavior
+        let capped1280 = VirtualDisplayResolutionCalculator.calculateSpec(
+            forWindowSize: CGSize(width: 1210, height: 834),
+            scale: 2.0,
+            dpiMode: .autoTablet,
+            maxLongEdge: VirtualDisplayResolutionCap.balanced1280.maxLongEdge,
+            isPad: true
+        )
+        #expect(capped1280.width == 1280)
+        #expect(capped1280.height == 880)
+
+        // Recommended minimum bit rate scales up cleanly for 2K / Native
+        #expect(VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: 1280) == 4_000_000)
+        #expect(VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: 1920) == 8_000_000)
+        #expect(VirtualDisplayResolutionCap.recommendedMinimumBitRate(forLongEdge: 2416) == 12_000_000)
+    }
 }

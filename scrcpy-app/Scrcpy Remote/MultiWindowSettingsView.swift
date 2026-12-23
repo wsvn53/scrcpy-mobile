@@ -108,8 +108,13 @@ public struct MultiWindowAndLauncherSettingsView: View {
             // MARK: - Virtual Display Compatibility (scrcpy v5.2)
             Section(
                 header: Text(NSLocalizedString("Virtual Display Compatibility (v5.2)", comment: "VD compat section header")),
-                footer: Text(NSLocalizedString("Tuned from OpenDeX & scrcpy v5.2 defaults. Toggle these if an OEM ROM (ColorOS / HyperOS / Android 17+) shows broken bars, resize errors, or fails to launch apps.", comment: "VD compat section footer"))
+                footer: Text(NSLocalizedString("Native matches your iPad's full pixel resolution (up to 2880px). If running 3+ windows at once stalls or hits encoder limits, lower the cap to 1280px or 1920px.", comment: "VD compat section footer"))
             ) {
+                Picker(NSLocalizedString("Resolution Cap", comment: "VD resolution cap picker"), selection: $prefs.virtualDisplayResolutionCap) {
+                    ForEach(VirtualDisplayResolutionCap.allCases) { cap in
+                        Text(cap.localizedTitle).tag(cap)
+                    }
+                }
                 Toggle(NSLocalizedString("Dynamic Flex Display", comment: "Flex display toggle"), isOn: $prefs.vdFlexDisplayEnabled)
                 Toggle(NSLocalizedString("Ignore Encoder Size Constraints", comment: "Ignore encoder constraints toggle"), isOn: $prefs.vdIgnoreEncoderConstraints)
                 Toggle(NSLocalizedString("Show System Decorations", comment: "VD system decorations toggle"), isOn: $prefs.vdSystemDecorations)
