@@ -46,9 +46,9 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(ADBSocketProtocol.parseStatus(from: Data("OK".utf8)) == nil)
     }
 
-    // MARK: - 2. scrcpy v4.0 Server Command Builder & Display ID Log Parser
+    // MARK: - 2. scrcpy v5.2 Server Command Builder & Display ID Log Parser
 
-    @Test func serverCommandBuilder_buildsSafeConcurrentV4Command() {
+    @Test func serverCommandBuilder_buildsSafeConcurrentV52Command() {
         let spec = VirtualDisplaySpec(width: 1120, height: 1488, dpi: 220)
         let config = ScrcpyV4ServerLaunchConfig(
             scid: 0x0A1B2C3D,
@@ -61,8 +61,8 @@ struct NativeMultiWindowVirtualAppTests {
         )
 
         let cmd = config.buildShellCommand()
-        #expect(cmd.contains("CLASSPATH=/data/local/tmp/scrcpy-server.jar"))
-        #expect(cmd.contains("com.genymobile.scrcpy.Server 4.0"))
+        #expect(cmd.contains("CLASSPATH=/data/local/tmp/scrcpy-server-v52.jar"))
+        #expect(cmd.contains("com.genymobile.scrcpy.Server 5.2"))
         #expect(cmd.contains("scid=0a1b2c3d"))
         #expect(cmd.contains("video=true"))
         #expect(cmd.contains("audio=false"))
@@ -72,12 +72,55 @@ struct NativeMultiWindowVirtualAppTests {
         #expect(cmd.contains("flex_display=true"))
         #expect(cmd.contains("display_ime_policy=local"))
         #expect(cmd.contains("vd_destroy_content=false"))
+        #expect(cmd.contains("vd_system_decorations=false"))
+        #expect(!cmd.contains("vd_desktop_mode=true"))
+        #expect(cmd.contains("vd_name=scrcpy_0a1b2c3d"))
         #expect(cmd.contains("power_on=false"))
         #expect(cmd.contains("cleanup=false"))
         #expect(cmd.contains("video_codec=h265"))
         #expect(cmd.contains("video_bit_rate=8000000"))
         #expect(cmd.contains("max_fps=60"))
         #expect(cmd.contains("keep_active=true"))
+    }
+
+    @Test func serverCommandBuilder_enforcesV52CompatFlagsAndDesktopModeGuard() {
+        let spec = VirtualDisplaySpec(width: 960, height: 1280, dpi: 220)
+
+        // 1. Desktop mode MUST be suppressed when vd_system_decorations is false (v5.2 assertion guard)
+        let guarded = ScrcpyV4ServerLaunchConfig(
+            scid: 0x0000_0042,
+            displaySpec: spec,
+            vdDestroyContent: true,
+            vdSystemDecorations: false,
+            vdDesktopMode: true,
+            flexDisplay: false,
+            ignoreVideoEncoderConstraints: true,
+            vdName: "Win Alpha$1"
+        )
+        let guardedCmd = guarded.buildShellCommand()
+        #expect(guardedCmd.contains("vd_destroy_content=true"))
+        #expect(guardedCmd.contains("vd_system_decorations=false"))
+        #expect(!guardedCmd.contains("vd_desktop_mode=true"))
+        #expect(!guardedCmd.contains("flex_display=true"))
+        #expect(guardedCmd.contains("ignore_video_encoder_constraints=true"))
+        #expect(guardedCmd.contains("vd_name=WinAlpha1"))
+
+        // 2. Desktop mode IS emitted when vd_system_decorations is explicitly true
+        let desktop = ScrcpyV4ServerLaunchConfig(
+            scid: 0x0000_0043,
+            displaySpec: spec,
+            vdSystemDecorations: true,
+            vdDesktopMode: true,
+            vdName: "scrcpy_desk-01"
+        )
+        let desktopCmd = desktop.buildShellCommand()
+        #expect(desktopCmd.contains("vd_system_decorations=true"))
+        #expect(desktopCmd.contains("vd_desktop_mode=true"))
+        #expect(desktopCmd.contains("vd_name=scrcpy_desk-01"))
+
+        // 3. Both v5.2 and legacy v4.0 server binaries are bundled cleanly
+        #expect(Bundle.main.path(forResource: ScrcpyV4ServerLaunchConfig.bundledResourceName, ofType: "") != nil)
+        #expect(Bundle.main.path(forResource: ScrcpyV4ServerLaunchConfig.legacyBundledResourceName, ofType: "") != nil)
     }
 
     @Test func serverLogParser_extractsVirtualDisplayId() {
@@ -836,12 +879,16 @@ struct NativeMultiWindowVirtualAppTests {
         let forceStop999 = VirtualDisplayShellControlBuilder.buildForceStopCommand(packageName: "com.tencent.mm", userId: 999)
         #expect(forceStop999.contains("am force-stop --user 999 com.tencent.mm"))
 
-        // 3. On-demand raw PCM audio protocol & LE16 -> Float32 conversion
+        // 3. On-demand raw PCM audio protocol & LE16 -> Float32 conversion (v5.2 uses send_stream_meta)
         let audioCmd = ScrcpyRawAudioProtocol.buildAudioServerCommand(scid: 0x0012_3456)
+        #expect(audioCmd.contains("CLASSPATH=/data/local/tmp/scrcpy-server-v52.jar"))
+        #expect(audioCmd.contains("com.genymobile.scrcpy.Server 5.2"))
         #expect(audioCmd.contains("video=false"))
         #expect(audioCmd.contains("audio=true"))
         #expect(audioCmd.contains("audio_codec=raw"))
         #expect(audioCmd.contains("control=false"))
+        #expect(audioCmd.contains("send_stream_meta=true"))
+        #expect(!audioCmd.contains("send_codec_meta"))
 
         let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)!
         // 1 stereo frame: Left = +16384 (~0.5), Right = -16384 (~-0.5) in little-endian Int16
@@ -1004,5 +1051,101 @@ struct NativeMultiWindowVirtualAppTests {
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         #expect(threw)
         #expect(elapsed < 2.0)
+    }
+
+    // MARK: - OpenDeX Hand-Back, Compat Preferences & Decoder Self-Healing Tests
+
+    @Test func openDexHelpers_parseDensityTaskIDAndBuildSafeHandBackCommands() {
+        // 1. Physical density parser honors plausible phone override (320...700) and ignores leaked VD DPI
+        #expect(VirtualDisplayShellControlBuilder.parsePhysicalDensity(fromWmDensityOutput: "Physical density: 520\nOverride density: 480\n") == 480)
+        #expect(VirtualDisplayShellControlBuilder.parsePhysicalDensity(fromWmDensityOutput: "Physical density: 520\nOverride density: 180\n") == 520)
+        #expect(VirtualDisplayShellControlBuilder.parsePhysicalDensity(fromWmDensityOutput: "Physical density: 440\n") == 440)
+        #expect(VirtualDisplayShellControlBuilder.parsePhysicalDensity(fromWmDensityOutput: "no density here") == nil)
+
+        // 2. Strict display-scoped task ID extraction (must NOT leak across displays)
+        let sampleDump = """
+        Display #0 (activities from top to bottom):
+          * Task{a1b2c3 #100 type=standard A=10123:com.tencent.mm}
+            ActivityRecord{1111 u0 com.tencent.mm/.ui.LauncherUI t100}
+        Display: mDisplayId=7
+          * Task{d4e5f6 #208 type=standard A=10123:com.tencent.mobileqq}
+            ActivityRecord{2222 u0 com.tencent.mobileqq/.activity.SplashActivity t208}
+        """
+        #expect(VirtualDisplayShellControlBuilder.parseTaskID(forPackage: "com.tencent.mm", displayId: "0", fromActivitiesDump: sampleDump) == "100")
+        #expect(VirtualDisplayShellControlBuilder.parseTaskID(forPackage: "com.tencent.mm", displayId: "7", fromActivitiesDump: sampleDump) == nil)
+        #expect(VirtualDisplayShellControlBuilder.parseTaskID(forPackage: "com.tencent.mobileqq", displayId: "7", fromActivitiesDump: sampleDump) == "208")
+        #expect(VirtualDisplayShellControlBuilder.parseTaskID(forPackage: "com.tencent.mobileqq", displayId: "0", fromActivitiesDump: sampleDump) == nil)
+
+        // Task header fallback when ActivityRecord line is absent
+        let taskOnlyDump = """
+        Display #9 (activities from top to bottom):
+          * Task{77ab #305 type=standard I=com.example.reader/.MainActivity}
+        """
+        #expect(VirtualDisplayShellControlBuilder.parseTaskID(forPackage: "com.example.reader", displayId: "9", fromActivitiesDump: taskOnlyDump) == "305")
+
+        // 3. Hand-back move-stack, explicit component quoting (`$InnerClass`), and cached-process cleanup
+        #expect(VirtualDisplayShellControlBuilder.buildMoveTaskToDisplayCommand(taskId: "208", displayId: "0") == "am display move-stack 208 0 2>&1")
+
+        let quotedCmd = VirtualDisplayShellControlBuilder.buildHandBackStartCommand(
+            packageName: "com.example.app",
+            userId: 999,
+            component: "com.example.app/.Main$InnerActivity"
+        )
+        #expect(quotedCmd.contains("--user 999"))
+        #expect(quotedCmd.contains("--display 0"))
+        #expect(quotedCmd.contains("-f 0x10020000 --activity-reorder-to-front"))
+        #expect(quotedCmd.contains("'com.example.app/.Main$InnerActivity'"))
+
+        let fallbackCmd = VirtualDisplayShellControlBuilder.buildHandBackStartCommand(
+            packageName: "com.example.app",
+            userId: 0,
+            component: nil
+        )
+        #expect(fallbackCmd.contains("cmd package resolve-activity --brief com.example.app"))
+        #expect(fallbackCmd.contains("--display 0"))
+
+        #expect(VirtualDisplayShellControlBuilder.buildKillCachedProcessCommand(packageName: "com.tencent.mm", userId: 0) == "am kill com.tencent.mm 2>&1")
+        #expect(VirtualDisplayShellControlBuilder.buildKillCachedProcessCommand(packageName: "com.tencent.mm", userId: 999).contains("am kill --user 999 com.tencent.mm"))
+    }
+
+    @Test func multiWindowPreferences_v52CompatDefaultsAndDesktopModeAutoClear() {
+        let suiteName = "com.scrcpy.test.v52compat.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let store = MultiWindowPreferencesStore(userDefaults: ud)
+
+        #expect(store.vdSystemDecorations == false)
+        #expect(store.vdDesktopMode == false)
+        #expect(store.vdFlexDisplayEnabled == true)
+        #expect(store.vdIgnoreEncoderConstraints == false)
+        #expect(store.vdDestroyContentOnClose == true)
+        #expect(FloatingControlItem.allCases.contains(.handBack))
+
+        store.vdSystemDecorations = true
+        store.vdDesktopMode = true
+        store.vdFlexDisplayEnabled = false
+        store.vdIgnoreEncoderConstraints = true
+        store.vdDestroyContentOnClose = false
+
+        // Turning off system decorations automatically clears desktop mode
+        store.vdSystemDecorations = false
+        #expect(store.vdDesktopMode == false)
+
+        store.resetVirtualDisplayCompatToDefault()
+        #expect(store.vdSystemDecorations == false)
+        #expect(store.vdDesktopMode == false)
+        #expect(store.vdFlexDisplayEnabled == true)
+        #expect(store.vdIgnoreEncoderConstraints == false)
+        #expect(store.vdDestroyContentOnClose == true)
+    }
+
+    @Test func hardwareVideoDecoder_suspendForBackgroundIsIdempotent() {
+        let decoder = NativeHardwareVideoDecoder()
+        var resetCallbacks = 0
+        decoder.onDecodeErrorNeedsReset = { resetCallbacks += 1 }
+        decoder.suspendForBackground()
+        decoder.suspendForBackground()
+        decoder.invalidate()
+        #expect(resetCallbacks == 0)
     }
 }

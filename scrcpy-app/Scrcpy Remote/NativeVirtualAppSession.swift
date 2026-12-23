@@ -321,11 +321,13 @@ final class NativeScrcpyServerDeployer {
 
     private init() {}
 
-    /// Ensures the target Android device is reachable via ADB and has `/data/local/tmp/scrcpy-server.jar`
-    /// matching our bundled scrcpy-server binary. Safe to call concurrently from multiple windows.
+    /// Ensures the target Android device is reachable via ADB and has the requested bundled
+    /// scrcpy-server binary deployed at `remoteJarPath`. Safe to call concurrently from multiple windows.
     func ensureDeviceReadyAndServerDeployed(
         serial: String,
         listenPort: Int,
+        bundledResourceName: String = ScrcpyV4ServerLaunchConfig.bundledResourceName,
+        remoteJarPath: String = ScrcpyV4ServerLaunchConfig.deviceJarPath,
         forcePush: Bool = false
     ) throws {
         try deployQueue.sync {
@@ -366,7 +368,7 @@ final class NativeScrcpyServerDeployer {
             }
 
             // 2. Verify local bundled scrcpy-server exists
-            guard let localServerPath = Bundle.main.path(forResource: "scrcpy-server", ofType: ""),
+            guard let localServerPath = Bundle.main.path(forResource: bundledResourceName, ofType: ""),
                   let attrs = try? FileManager.default.attributesOfItem(atPath: localServerPath),
                   let localSize = attrs[.size] as? UInt64,
                   localSize > 1024 else {
@@ -377,24 +379,25 @@ final class NativeScrcpyServerDeployer {
                 )
             }
 
-            // 3. Fast in-memory cache check + lightweight remote file-size check
-            if !forcePush && verifiedSerialSizes[serial] == localSize {
-                if let remoteSize = queryRemoteFileSize(serial: serial, listenPort: listenPort, path: ScrcpyV4ServerLaunchConfig.deviceJarPath),
+            // 3. Fast in-memory cache check + lightweight remote file-size check (scoped per jar path)
+            let cacheKey = "\(serial)|\(remoteJarPath)"
+            if !forcePush && verifiedSerialSizes[cacheKey] == localSize {
+                if let remoteSize = queryRemoteFileSize(serial: serial, listenPort: listenPort, path: remoteJarPath),
                    remoteSize == localSize {
                     return
                 }
             } else if !forcePush {
-                if let remoteSize = queryRemoteFileSize(serial: serial, listenPort: listenPort, path: ScrcpyV4ServerLaunchConfig.deviceJarPath),
+                if let remoteSize = queryRemoteFileSize(serial: serial, listenPort: listenPort, path: remoteJarPath),
                    remoteSize == localSize {
-                    verifiedSerialSizes[serial] = localSize
+                    verifiedSerialSizes[cacheKey] = localSize
                     return
                 }
             }
 
-            // 4. Push scrcpy-server to `/data/local/tmp/scrcpy-server.jar`
+            // 4. Push scrcpy-server binary to `remoteJarPath`
             var pushRC: Int32 = -1
             let pushOut = ADBClient.shared().executeADBCommand(
-                ["-s", serial, "push", localServerPath, ScrcpyV4ServerLaunchConfig.deviceJarPath],
+                ["-s", serial, "push", localServerPath, remoteJarPath],
                 returnCode: &pushRC
             )
             if pushRC != 0 {
@@ -406,7 +409,7 @@ final class NativeScrcpyServerDeployer {
                         : pushOut]
                 )
             }
-            verifiedSerialSizes[serial] = localSize
+            verifiedSerialSizes[cacheKey] = localSize
         }
     }
 
@@ -717,6 +720,8 @@ public enum VirtualAppReconnectionPhase: Equatable {
 }
 
 public enum VirtualDisplayShellControlBuilder {
+    private static let plausiblePhoneOverrideRange = 320...700
+
     public static func buildSetDensityCommand(dpi: Int, displayId: String) -> String {
         let clamped = max(120, min(640, dpi))
         let safeId = displayId.filter(\.isNumber)
@@ -731,6 +736,14 @@ public enum VirtualDisplayShellControlBuilder {
         return "am force-stop \(safePkg) 2>&1"
     }
 
+    public static func buildKillCachedProcessCommand(packageName: String, userId: Int) -> String {
+        let safePkg = packageName.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
+        if userId > 0 {
+            return "am kill --user \(userId) \(safePkg) 2>/dev/null || am kill \(safePkg) 2>&1"
+        }
+        return "am kill \(safePkg) 2>&1"
+    }
+
     public static func didDensityCommandSucceed(output: String, expectedDPI: Int) -> Bool {
         let lower = output.lowercased()
         if lower.contains("securityexception")
@@ -742,6 +755,121 @@ public enum VirtualDisplayShellControlBuilder {
         }
         return output.contains("Override density: \(expectedDPI)") || output.contains("Physical density: \(expectedDPI)")
     }
+
+    /// Parses Display 0 effective density from `wm density` using OpenDeX's rule:
+    /// a plausible override (320...700) wins, otherwise Physical density, avoiding leaked virtual DPI values.
+    public static func parsePhysicalDensity(fromWmDensityOutput output: String) -> Int? {
+        func extractInt(pattern: String) -> Int? {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: output, range: NSRange(output.startIndex..., in: output)),
+                  let range = Range(match.range(at: 1), in: output) else {
+                return nil
+            }
+            return Int(output[range])
+        }
+        let overrideDPI = extractInt(pattern: #"Override density:\s*(\d+)"#)
+        let physicalDPI = extractInt(pattern: #"Physical density:\s*(\d+)"#)
+        if let overrideDPI, plausiblePhoneOverrideRange.contains(overrideDPI) {
+            return overrideDPI
+        }
+        return physicalDPI ?? overrideDPI
+    }
+
+    /// Splits a `dumpsys activity activities` dump into `{displayId: sectionText}` strictly by display header.
+    public static func activitiesByDisplay(fromActivitiesDump dump: String) -> [String: String] {
+        guard !dump.isEmpty,
+              let regex = try? NSRegularExpression(pattern: #"(?:Display\s*#|Display:\s*mDisplayId=)(\d+)"#) else {
+            return [:]
+        }
+        let nsDump = dump as NSString
+        let matches = regex.matches(in: dump, range: NSRange(location: 0, length: nsDump.length))
+        guard !matches.isEmpty else { return [:] }
+
+        var sections: [String: String] = [:]
+        for (idx, match) in matches.enumerated() {
+            let idRange = match.range(at: 1)
+            let displayId = nsDump.substring(with: idRange)
+            let contentStart = match.range.location + match.range.length
+            let contentEnd = (idx + 1 < matches.count) ? matches[idx + 1].range.location : nsDump.length
+            let length = max(0, contentEnd - contentStart)
+            let section = nsDump.substring(with: NSRange(location: contentStart, length: length))
+            if let existing = sections[displayId] {
+                sections[displayId] = existing + "\n" + section
+            } else {
+                sections[displayId] = section
+            }
+        }
+        return sections
+    }
+
+    /// Extracts the most recent task id for `packageName` strictly inside `displayId`'s section
+    /// (no cross-display fallback, matching OpenDeX's strict `find_task_id_for_package`).
+    public static func parseTaskID(
+        forPackage packageName: String,
+        displayId: String,
+        fromActivitiesDump dump: String
+    ) -> String? {
+        let safeDisplay = displayId.filter(\.isNumber)
+        let safePkg = packageName.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
+        guard !safeDisplay.isEmpty, !safePkg.isEmpty else { return nil }
+        guard let section = activitiesByDisplay(fromActivitiesDump: dump)[safeDisplay], !section.isEmpty else {
+            return nil
+        }
+
+        let escapedPkg = NSRegularExpression.escapedPattern(for: safePkg)
+        // Prefer ActivityRecord's `t<id>` token, then Task header `#<id>`.
+        let patterns = [
+            #"ActivityRecord\{[^}]*?"# + escapedPkg + #"[^}]*?\st(\d+)\}"#,
+            #"Task\{[a-f0-9]+\s+#(\d+)[^}]*?"# + escapedPkg
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: section, range: NSRange(section.startIndex..., in: section)),
+                  let idRange = Range(match.range(at: 1), in: section) else {
+                continue
+            }
+            return String(section[idRange])
+        }
+        return nil
+    }
+
+    public static func buildMoveTaskToDisplayCommand(taskId: String, displayId: String) -> String {
+        let safeTask = taskId.filter(\.isNumber)
+        let safeDisp = displayId.filter(\.isNumber)
+        return "am display move-stack \(safeTask) \(safeDisp) 2>&1"
+    }
+
+    /// Builds an explicit Display 0 hand-back `am start` fallback command.
+    /// Single-quotes the component name so `$InnerClass` survives Android `/system/bin/sh` expansion.
+    public static func buildHandBackStartCommand(
+        packageName: String,
+        userId: Int,
+        component: String?
+    ) -> String {
+        let safePkg = packageName.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "_" }
+        let userArg = userId > 0 ? "--user \(userId) " : ""
+        let rawComponent: String? = {
+            guard let component, !component.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            let trimmed = component.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.contains("/") ? trimmed : "\(safePkg)/\(trimmed)"
+        }()
+        if let comp = rawComponent {
+            let singleQuoted = "'" + comp.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            return "am start \(userArg)--display 0 -f 0x10020000 --activity-reorder-to-front -n \(singleQuoted) 2>&1"
+        }
+        return "COMP=$(cmd package resolve-activity --brief \(userArg)\(safePkg) 2>/dev/null | tail -n 1); if [ -n \"$COMP\" ] && [ \"$COMP\" != \"No activity found\" ]; then am start \(userArg)--display 0 -f 0x10020000 --activity-reorder-to-front -n \"$COMP\" 2>&1; else am start \(userArg)--display 0 -f 0x10020000 --activity-reorder-to-front -p \(safePkg) -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>&1; fi"
+    }
+}
+
+/// Immutable snapshot of user-configurable scrcpy v5.2 virtual display compatibility switches.
+private struct VirtualDisplayCompatSnapshot: Sendable {
+    let vdSystemDecorations: Bool
+    let vdDesktopMode: Bool
+    let flexDisplay: Bool
+    let ignoreVideoEncoderConstraints: Bool
+    let vdDestroyContent: Bool
 }
 
 // MARK: - 4. Native Multi-Instance Virtual App Session
@@ -805,6 +933,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         private var serverLogTail: [String] = []
         private var videoSize: CGSize = .zero
         private var controlSocket: ADBPOSIXSocket?
+        private weak var activeDecoder: NativeHardwareVideoDecoder?
         private var onDecodedSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
         private var pendingMovePackets: [UInt64: Data] = [:]
         private var moveDrainScheduled = false
@@ -816,6 +945,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let gen = generation
             if stopped {
                 controlSocket = nil
+                activeDecoder = nil
                 pendingMovePackets.removeAll(keepingCapacity: true)
                 moveDrainScheduled = false
             }
@@ -880,6 +1010,19 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             let s = controlSocket
             lock.unlock()
             return s
+        }
+
+        func setActiveDecoder(_ decoder: NativeHardwareVideoDecoder?) {
+            lock.lock()
+            activeDecoder = decoder
+            lock.unlock()
+        }
+
+        func currentActiveDecoder() -> NativeHardwareVideoDecoder? {
+            lock.lock()
+            let d = activeDecoder
+            lock.unlock()
+            return d
         }
 
         func setSampleBufferHandler(_ handler: ((CMSampleBuffer, Bool) -> Void)?) {
@@ -1010,6 +1153,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         isWindowBackgrounded = true
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        runtimeState.currentActiveDecoder()?.suspendForBackground()
         NativeVirtualAppWindowTracker.shared.updateWindow(
             windowInstanceID: id,
             isBackgrounded: true
@@ -1122,6 +1266,14 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let codecCopy = preferredCodec
         let bitRateCopy = videoBitRate
         let maxFPSCopy = maxFPS
+        let prefs = MultiWindowPreferencesStore.shared
+        let compatSnapshot = VirtualDisplayCompatSnapshot(
+            vdSystemDecorations: prefs.vdSystemDecorations,
+            vdDesktopMode: prefs.vdDesktopMode,
+            flexDisplay: prefs.vdFlexDisplayEnabled,
+            ignoreVideoEncoderConstraints: prefs.vdIgnoreEncoderConstraints,
+            vdDestroyContent: prefs.vdDestroyContentOnClose
+        )
 
         Task {
             // Resolve Tailscale forwarded address if the saved session uses Tailscale
@@ -1148,7 +1300,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     initialSpec: initialSpec,
                     codec: codecCopy,
                     bitRate: bitRateCopy,
-                    maxFPS: maxFPSCopy
+                    maxFPS: maxFPSCopy,
+                    compat: compatSnapshot
                 )
             }
         }
@@ -1163,7 +1316,7 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         start(initialViewportSizePoints: viewport, scale: scale)
     }
 
-    public func stop(silent: Bool = false) {
+    public func stop(silent: Bool = false, skipCachedProcessKill: Bool = false) {
         _ = runtimeState.advanceGeneration(stopped: true)
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
@@ -1180,6 +1333,9 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         let sh = shellSocket
         let scidToRelease = scid
         let serialToKill = resolvedSerial
+        let pkgToClean = currentPackageName
+        let uidToClean = currentUserId
+        let shouldKillCachedProcess = !silent && !skipCachedProcessKill && explicitOverrideDPI != nil && !pkgToClean.isEmpty
         controlSocket = nil
         videoSocket = nil
         shellSocket = nil
@@ -1197,6 +1353,19 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             NativeVirtualAppResourceAllocator.shared.releaseSCID(scidToRelease)
             if !serialToKill.isEmpty {
                 Self.killRemoteServer(serial: serialToKill, scidHex: scidHex)
+                if shouldKillCachedProcess {
+                    // OpenDeX technique: drop cached process born under custom virtual DPI on true close.
+                    let listenPort = Int(ADBClient.shared().listenPort)
+                    if listenPort > 0 {
+                        let killCmd = VirtualDisplayShellControlBuilder.buildKillCachedProcessCommand(
+                            packageName: pkgToClean,
+                            userId: uidToClean
+                        )
+                        DispatchQueue.global(qos: .utility).async {
+                            _ = Self.runShellOutput(serial: serialToKill, listenPort: listenPort, command: killCmd, timeoutSeconds: 3.0)
+                        }
+                    }
+                }
             }
         }
 
@@ -1218,7 +1387,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         initialSpec: VirtualDisplaySpec,
         codec: ScrcpyV4VideoCodec,
         bitRate: Int,
-        maxFPS: Int
+        maxFPS: Int,
+        compat: VirtualDisplayCompatSnapshot
     ) {
         guard isGenerationActive(generation) else { return }
 
@@ -1248,14 +1418,20 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
 
         if !isGenerationActive(generation) { return }
 
-        // Step 3: Launch dedicated `scrcpy-server` v4.0 instance on its own shell TCP socket
+        // Step 3: Launch dedicated `scrcpy-server` v5.2 instance on its own shell TCP socket
+        let hexSCID = NativeVirtualAppResourceAllocator.hexSCID(scid)
         let launchConfig = ScrcpyV4ServerLaunchConfig(
             scid: scid,
             displaySpec: initialSpec,
             videoCodec: codec,
             videoBitRate: bitRate,
             maxFPS: maxFPS,
-            vdDestroyContent: false,
+            vdDestroyContent: compat.vdDestroyContent,
+            vdSystemDecorations: compat.vdSystemDecorations,
+            vdDesktopMode: compat.vdDesktopMode,
+            flexDisplay: compat.flexDisplay,
+            ignoreVideoEncoderConstraints: compat.ignoreVideoEncoderConstraints,
+            vdName: "scrcpy_\(hexSCID)",
             keepActive: true
         )
         let shellCmd = launchConfig.buildShellCommand()
@@ -1561,6 +1737,11 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             var framesInSecond = 0
             var fpsWindowStart = CFAbsoluteTimeGetCurrent()
 
+            runtimeState.setActiveDecoder(hwDecoder)
+            hwDecoder.onDecodeErrorNeedsReset = { [weak self] in
+                guard let self, self.isGenerationActive(generation) else { return }
+                self.resetVideo()
+            }
             hwDecoder.onDecodedSampleBuffer = { [weak self] decodedSample in
                 guard let self, self.isGenerationActive(generation) else { return }
                 let shouldFlush = pendingSessionFlush.consume()
@@ -1578,7 +1759,10 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
                     }
                 }
             }
-            defer { hwDecoder.invalidate() }
+            defer {
+                runtimeState.setActiveDecoder(nil)
+                hwDecoder.invalidate()
+            }
 
             // 4. Main packet demux loop
             while isGenerationActive(generation) {
@@ -2050,6 +2234,111 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
         }
     }
 
+    // MARK: - Hand-Back / Send to Phone Display 0 (OpenDeX Pattern)
+
+    /// Moves the running Android app task from this virtual display back to Display 0:
+    /// 1. Reads Display 0's effective physical density and performs Reverse Stealth DPI if customized.
+    /// 2. Finds `taskId` strictly scoped to `virtualDisplayId` and runs `am display move-stack <taskId> 0`.
+    /// 3. Falls back to quoted explicit-component `am start --display 0 -f 0x10020000 --activity-reorder-to-front`.
+    public func handBackToPhoneMainDisplay(
+        inWindow window: UIWindow?,
+        onComplete: @escaping () -> Void
+    ) {
+        let serial = resolvedSerial
+        let pkg = currentPackageName
+        let uid = currentUserId
+        let appTitle = currentAppLabel
+        let component = currentLauncherActivity
+        let existingVDId = virtualDisplayId
+        let hadCustomDPI = (explicitOverrideDPI != nil)
+        let listenPort = Int(ADBClient.shared().listenPort)
+
+        guard !serial.isEmpty, !pkg.isEmpty, listenPort > 0 else {
+            RemoteScreenshotController.showToast(
+                message: String(
+                    format: NSLocalizedString("Unable to move %@ to phone display", comment: "Hand-back failed toast"),
+                    appTitle
+                ),
+                systemImage: "exclamationmark.triangle.fill",
+                tint: .systemOrange,
+                in: window
+            )
+            return
+        }
+
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let vdId = existingVDId ?? Self.resolveVirtualDisplayIdViaSocket(serial: serial, listenPort: listenPort)
+
+            // Step 1: Reverse Stealth DPI on the virtual display before teleporting back to Display 0.
+            if hadCustomDPI, let vdId, !vdId.isEmpty {
+                let densityRaw = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "wm density 2>&1", timeoutSeconds: 3.0)
+                if let phoneDPI = VirtualDisplayShellControlBuilder.parsePhysicalDensity(fromWmDensityOutput: densityRaw) {
+                    let restoreCmd = VirtualDisplayShellControlBuilder.buildSetDensityCommand(dpi: phoneDPI, displayId: vdId)
+                    _ = Self.runShellOutput(serial: serial, listenPort: listenPort, command: restoreCmd, timeoutSeconds: 3.0)
+                }
+            }
+
+            // Step 2: Strictly locate the task on this window's virtual display and move-stack to 0.
+            var moved = false
+            if let vdId, !vdId.isEmpty {
+                let dump = Self.runShellOutput(serial: serial, listenPort: listenPort, command: "dumpsys activity activities 2>/dev/null", timeoutSeconds: 4.0)
+                if let taskId = VirtualDisplayShellControlBuilder.parseTaskID(forPackage: pkg, displayId: vdId, fromActivitiesDump: dump) {
+                    let moveCmd = VirtualDisplayShellControlBuilder.buildMoveTaskToDisplayCommand(taskId: taskId, displayId: "0")
+                    let moveOut = Self.runShellOutput(serial: serial, listenPort: listenPort, command: moveCmd, timeoutSeconds: 4.0)
+                    let lower = moveOut.lowercased()
+                    if (!lower.contains("error") && !lower.contains("exception") && !lower.contains("unknown") && !lower.contains("not found"))
+                        || lower.contains("current taskdisplayarea")
+                        || lower.contains("to its current") {
+                        moved = true
+                    }
+                }
+            }
+
+            // Step 3: Fallback explicit-component `am start --display 0` (single-quoted for `$InnerClass`).
+            if !moved {
+                let startCmd = VirtualDisplayShellControlBuilder.buildHandBackStartCommand(
+                    packageName: pkg,
+                    userId: uid,
+                    component: component
+                )
+                let startOut = Self.runShellOutput(serial: serial, listenPort: listenPort, command: startCmd, timeoutSeconds: 4.0)
+                let lower = startOut.lowercased()
+                moved = !lower.contains("error:") && !lower.contains("exception") && !lower.contains("does not exist")
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if moved {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    RemoteScreenshotController.showToast(
+                        message: String(
+                            format: NSLocalizedString("Sent %@ to phone display", comment: "Hand-back success toast"),
+                            appTitle
+                        ),
+                        systemImage: "iphone.and.arrow.forward",
+                        tint: .systemGreen,
+                        in: window
+                    )
+                    self.stop(silent: false, skipCachedProcessKill: true)
+                    onComplete()
+                } else {
+                    UINotificationFeedbackGenerator().notificationOccurred(.error)
+                    RemoteScreenshotController.showToast(
+                        message: String(
+                            format: NSLocalizedString("Unable to move %@ to phone display", comment: "Hand-back failed toast"),
+                            appTitle
+                        ),
+                        systemImage: "exclamationmark.triangle.fill",
+                        tint: .systemOrange,
+                        in: window
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Two-Phase Auto-Healing Reconnection Manager (Android-Dex Inspired)
 
     public func handleSceneBecameActive() {
@@ -2059,6 +2348,8 @@ public final class NativeVirtualAppSession: ObservableObject, Identifiable {
             isBackgrounded: false
         )
         if state.isStreaming {
+            // Re-sync cleanly after backgrounding (decoder may have been suspended to prevent -12903).
+            runtimeState.currentActiveDecoder()?.invalidate()
             resetVideo()
         } else if hasEverStreamed && !reconnectionPhase.isRecovering && state.isDisconnectedOrFailed {
             triggerAutoReconnect(reason: NSLocalizedString("Resuming session after background...", comment: "Resume auto-reconnect reason"))

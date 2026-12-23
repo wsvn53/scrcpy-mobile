@@ -4,7 +4,7 @@
 //
 //  On-demand, per-window independent Android audio stream player for native
 //  multi-window virtual apps.
-//  - Spawns a lightweight audio-only `scrcpy-server` v4.0 session
+//  - Spawns a lightweight audio-only `scrcpy-server` v5.2 session
 //    (`video=false audio=true audio_codec=raw control=false`) over its own
 //    isolated `scid` and ADB localabstract socket, so toggling audio on/off
 //    NEVER interrupts or restarts the window's live video stream!
@@ -38,7 +38,7 @@ public enum ScrcpyRawAudioProtocol {
     public static let sampleRate: Double = 48_000.0
     public static let channels: UInt32 = 2
 
-    /// Builds the lightweight audio-only `scrcpy-server` v4.0 shell command.
+    /// Builds the lightweight audio-only `scrcpy-server` v5.2 shell command.
     public static func buildAudioServerCommand(scid: UInt32) -> String {
         let scidHex = String(format: "%08x", scid & 0x7FFF_FFFF)
         let args = [
@@ -56,7 +56,7 @@ public enum ScrcpyRawAudioProtocol {
             "control=false",
             "cleanup=false",
             "send_device_meta=true",
-            "send_codec_meta=true",
+            "send_stream_meta=true",
             "send_frame_meta=true"
         ]
         return args.joined(separator: " ")

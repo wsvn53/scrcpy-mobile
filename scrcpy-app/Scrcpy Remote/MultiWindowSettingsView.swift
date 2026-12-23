@@ -105,6 +105,26 @@ public struct MultiWindowAndLauncherSettingsView: View {
                 }
             }
 
+            // MARK: - Virtual Display Compatibility (scrcpy v5.2)
+            Section(
+                header: Text(NSLocalizedString("Virtual Display Compatibility (v5.2)", comment: "VD compat section header")),
+                footer: Text(NSLocalizedString("Tuned from OpenDeX & scrcpy v5.2 defaults. Toggle these if an OEM ROM (ColorOS / HyperOS / Android 17+) shows broken bars, resize errors, or fails to launch apps.", comment: "VD compat section footer"))
+            ) {
+                Toggle(NSLocalizedString("Dynamic Flex Display", comment: "Flex display toggle"), isOn: $prefs.vdFlexDisplayEnabled)
+                Toggle(NSLocalizedString("Ignore Encoder Size Constraints", comment: "Ignore encoder constraints toggle"), isOn: $prefs.vdIgnoreEncoderConstraints)
+                Toggle(NSLocalizedString("Show System Decorations", comment: "VD system decorations toggle"), isOn: $prefs.vdSystemDecorations)
+                Toggle(NSLocalizedString("Android 17+ Desktop Mode", comment: "VD desktop mode toggle"), isOn: $prefs.vdDesktopMode)
+                    .disabled(!prefs.vdSystemDecorations)
+                Toggle(NSLocalizedString("Destroy App Task on Close", comment: "VD destroy content toggle"), isOn: $prefs.vdDestroyContentOnClose)
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    prefs.resetVirtualDisplayCompatToDefault()
+                } label: {
+                    Text(NSLocalizedString("Restore Recommended Defaults", comment: "Reset VD compat defaults"))
+                }
+            }
+
             // MARK: - Floating Control Overlay Direction
             Section(
                 header: Text("Floating Control Window"),

@@ -146,6 +146,7 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
     case notifications = "notifications"
     case forceStop = "force_stop"
     case switchApp = "switch_app"
+    case handBack = "hand_back"
     case textInput = "text_input"
     case pasteClipboard = "paste_clipboard"
     case screenshot = "screenshot"
@@ -186,6 +187,8 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
             return NSLocalizedString("Force Stop App", comment: "Floating control item")
         case .switchApp:
             return NSLocalizedString("Switch App", comment: "Floating control item")
+        case .handBack:
+            return NSLocalizedString("Send to Phone", comment: "Floating control item")
         case .textInput:
             return NSLocalizedString("Send Text", comment: "Floating control item")
         case .pasteClipboard:
@@ -216,6 +219,7 @@ public enum FloatingControlItem: String, Codable, CaseIterable, Identifiable {
         case .notifications: return "bell.badge.fill"
         case .forceStop: return "xmark.octagon.fill"
         case .switchApp: return "square.grid.2x2"
+        case .handBack: return "iphone.and.arrow.forward"
         case .textInput: return "keyboard"
         case .pasteClipboard: return "doc.on.clipboard"
         case .screenshot: return "camera.viewfinder"
@@ -258,6 +262,11 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         static let floatingPosRatioY = "settings.multiwindow.floating.pos_ratio_y"
         static let defaultVirtualDPI = "settings.multiwindow.virtual_display.default_dpi"
         static let perAppVirtualDPIs = "settings.multiwindow.virtual_display.per_app_dpis"
+        static let vdSystemDecorations = "settings.multiwindow.virtual_display.system_decorations"
+        static let vdDesktopMode = "settings.multiwindow.virtual_display.desktop_mode"
+        static let vdFlexDisplayEnabled = "settings.multiwindow.virtual_display.flex_display"
+        static let vdIgnoreEncoderConstraints = "settings.multiwindow.virtual_display.ignore_encoder_constraints"
+        static let vdDestroyContentOnClose = "settings.multiwindow.virtual_display.destroy_content_on_close"
     }
 
     private let defaults: UserDefaults
@@ -317,6 +326,32 @@ public final class MultiWindowPreferencesStore: ObservableObject {
     /// Per-app remembered virtual display DPI keyed by `"<packageName>"` (user 0) or `"<packageName>#u<userId>"`.
     @Published public var perAppVirtualDisplayDPIs: [String: Int] {
         didSet { defaults.set(perAppVirtualDisplayDPIs, forKey: Keys.perAppVirtualDPIs) }
+    }
+
+    /// scrcpy v5.2 / OpenDeX compatibility flags for OEM ROMs (ColorOS / HyperOS / Android 17+).
+    @Published public var vdSystemDecorations: Bool {
+        didSet {
+            defaults.set(vdSystemDecorations, forKey: Keys.vdSystemDecorations)
+            if !vdSystemDecorations && vdDesktopMode {
+                vdDesktopMode = false
+            }
+        }
+    }
+
+    @Published public var vdDesktopMode: Bool {
+        didSet { defaults.set(vdDesktopMode, forKey: Keys.vdDesktopMode) }
+    }
+
+    @Published public var vdFlexDisplayEnabled: Bool {
+        didSet { defaults.set(vdFlexDisplayEnabled, forKey: Keys.vdFlexDisplayEnabled) }
+    }
+
+    @Published public var vdIgnoreEncoderConstraints: Bool {
+        didSet { defaults.set(vdIgnoreEncoderConstraints, forKey: Keys.vdIgnoreEncoderConstraints) }
+    }
+
+    @Published public var vdDestroyContentOnClose: Bool {
+        didSet { defaults.set(vdDestroyContentOnClose, forKey: Keys.vdDestroyContentOnClose) }
     }
 
     public var secondaryFloatingControls: [FloatingControlItem] {
@@ -394,6 +429,32 @@ public final class MultiWindowPreferencesStore: ObservableObject {
         let storedDefaultDPI = userDefaults.integer(forKey: Keys.defaultVirtualDPI)
         self.defaultVirtualDisplayDPI = (120...640).contains(storedDefaultDPI) ? storedDefaultDPI : 0
         self.perAppVirtualDisplayDPIs = (userDefaults.dictionary(forKey: Keys.perAppVirtualDPIs) as? [String: Int]) ?? [:]
+
+        let storedSystemDecorations = userDefaults.object(forKey: Keys.vdSystemDecorations) != nil
+            ? userDefaults.bool(forKey: Keys.vdSystemDecorations)
+            : false
+        self.vdSystemDecorations = storedSystemDecorations
+        let storedDesktopMode = userDefaults.object(forKey: Keys.vdDesktopMode) != nil
+            ? userDefaults.bool(forKey: Keys.vdDesktopMode)
+            : false
+        self.vdDesktopMode = storedSystemDecorations && storedDesktopMode
+        self.vdFlexDisplayEnabled = userDefaults.object(forKey: Keys.vdFlexDisplayEnabled) != nil
+            ? userDefaults.bool(forKey: Keys.vdFlexDisplayEnabled)
+            : true
+        self.vdIgnoreEncoderConstraints = userDefaults.object(forKey: Keys.vdIgnoreEncoderConstraints) != nil
+            ? userDefaults.bool(forKey: Keys.vdIgnoreEncoderConstraints)
+            : false
+        self.vdDestroyContentOnClose = userDefaults.object(forKey: Keys.vdDestroyContentOnClose) != nil
+            ? userDefaults.bool(forKey: Keys.vdDestroyContentOnClose)
+            : true
+    }
+
+    public func resetVirtualDisplayCompatToDefault() {
+        vdSystemDecorations = false
+        vdDesktopMode = false
+        vdFlexDisplayEnabled = true
+        vdIgnoreEncoderConstraints = false
+        vdDestroyContentOnClose = true
     }
 
     public static func sanitizedPrimaryItems(from rawValues: [String]) -> [FloatingControlItem] {

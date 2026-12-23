@@ -713,6 +713,11 @@ public struct NativeVirtualAppWindowView: View {
         case .switchApp:
             collapseFloatingMenu()
             showAppSwitcherSheet = true
+        case .handBack:
+            collapseFloatingMenu()
+            session.handBackToPhoneMainDisplay(inWindow: hostWindow) {
+                closeThisWindow()
+            }
         case .textInput:
             collapseFloatingMenu()
             showTextInputSheet = true

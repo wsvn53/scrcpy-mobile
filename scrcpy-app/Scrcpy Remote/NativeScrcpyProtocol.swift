@@ -339,8 +339,16 @@ public enum ScrcpyV4VideoCodec: String, Codable, CaseIterable {
 }
 
 public struct ScrcpyV4ServerLaunchConfig: Equatable {
-    public static let serverVersion = "4.0"
-    public static let deviceJarPath = "/data/local/tmp/scrcpy-server.jar"
+    /// Dedicated virtual-display server binary (scrcpy v5.2), kept isolated from the
+    /// legacy C/SDL3 main-screen mirroring server (`scrcpy-server`, v4.0).
+    public static let serverVersion = "5.2"
+    public static let bundledResourceName = "scrcpy-server-v52"
+    public static let deviceJarPath = "/data/local/tmp/scrcpy-server-v52.jar"
+
+    /// Legacy v4.0 identifiers preserved exclusively for C/SDL3 main-screen mirroring.
+    public static let legacyServerVersion = "4.0"
+    public static let legacyBundledResourceName = "scrcpy-server"
+    public static let legacyDeviceJarPath = "/data/local/tmp/scrcpy-server.jar"
 
     public let scid: UInt32
     public let displaySpec: VirtualDisplaySpec
@@ -349,6 +357,11 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
     public let maxFPS: Int
     public let iFrameIntervalSeconds: Int
     public let vdDestroyContent: Bool
+    public let vdSystemDecorations: Bool
+    public let vdDesktopMode: Bool
+    public let flexDisplay: Bool
+    public let ignoreVideoEncoderConstraints: Bool
+    public let vdName: String?
     public let keepActive: Bool
 
     public init(
@@ -358,7 +371,12 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         videoBitRate: Int = 4_000_000,
         maxFPS: Int = 60,
         iFrameIntervalSeconds: Int = 2,
-        vdDestroyContent: Bool = false,
+        vdDestroyContent: Bool = true,
+        vdSystemDecorations: Bool = false,
+        vdDesktopMode: Bool = false,
+        flexDisplay: Bool = true,
+        ignoreVideoEncoderConstraints: Bool = false,
+        vdName: String? = nil,
         keepActive: Bool = true
     ) {
         self.scid = scid & 0x7FFF_FFFF
@@ -368,20 +386,28 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
         self.maxFPS = max(0, maxFPS)
         self.iFrameIntervalSeconds = max(0, iFrameIntervalSeconds)
         self.vdDestroyContent = vdDestroyContent
+        self.vdSystemDecorations = vdSystemDecorations
+        // scrcpy v5.2 asserts `!vdDesktopMode || vdSystemDecorations`.
+        self.vdDesktopMode = vdSystemDecorations && vdDesktopMode
+        self.flexDisplay = flexDisplay
+        self.ignoreVideoEncoderConstraints = ignoreVideoEncoderConstraints
+        let sanitizedName = vdName?.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+        self.vdName = (sanitizedName?.isEmpty == false) ? sanitizedName : nil
         self.keepActive = keepActive
     }
 
-    /// Builds the exact `app_process` shell command for `scrcpy-server` v4.0.
+    /// Builds the exact `app_process` shell command for `scrcpy-server` v5.2.
     /// Uses `cleanup=false` and `power_on=false` so multiple concurrent virtual displays
     /// never delete each other's JAR or wake/touch the Android phone's physical screen.
     public func buildShellCommand() -> String {
+        let hexSCID = NativeVirtualAppResourceAllocator.hexSCID(scid)
         var args: [String] = [
             "CLASSPATH=\(Self.deviceJarPath)",
             "app_process",
             "/",
             "com.genymobile.scrcpy.Server",
             Self.serverVersion,
-            "scid=\(NativeVirtualAppResourceAllocator.hexSCID(scid))",
+            "scid=\(hexSCID)",
             "log_level=info",
             "video=true",
             "audio=false",
@@ -392,15 +418,28 @@ public struct ScrcpyV4ServerLaunchConfig: Equatable {
             "send_stream_meta=true",
             "send_frame_meta=true",
             "new_display=\(displaySpec.scrcpyFlagValue)",
-            "flex_display=true",
             "display_ime_policy=local",
             "vd_destroy_content=\(vdDestroyContent ? "true" : "false")",
-            "vd_system_decorations=true",
+            "vd_system_decorations=\(vdSystemDecorations ? "true" : "false")",
             "power_on=false",
             "cleanup=false",
             "video_codec=\(videoCodec.rawValue)",
             "video_bit_rate=\(videoBitRate)"
         ]
+        if flexDisplay {
+            args.append("flex_display=true")
+        }
+        if vdDesktopMode && vdSystemDecorations {
+            args.append("vd_desktop_mode=true")
+        }
+        if ignoreVideoEncoderConstraints {
+            args.append("ignore_video_encoder_constraints=true")
+        }
+        if let vdName, !vdName.isEmpty {
+            args.append("vd_name=\(vdName)")
+        } else {
+            args.append("vd_name=scrcpy_\(hexSCID)")
+        }
         if maxFPS > 0 {
             args.append("max_fps=\(maxFPS)")
         }
@@ -1099,11 +1138,17 @@ public final class NativeAnnexBVideoAssembler {
 /// Mirrors the main screen's `ScrcpyRuntime.m` rendering pipeline so `AVSampleBufferDisplayLayer`
 /// never stalls on compressed reference frames or PTS jitter.
 public final class NativeHardwareVideoDecoder {
+    private let lock = NSLock()
     private var session: VTDecompressionSession?
     private var activeFormatDescription: CMVideoFormatDescription?
     private var waitingForKeyFrame = true
+    private var lastErrorResetTime: CFAbsoluteTime = 0
+    private let errorResetCooldownSeconds: CFAbsoluteTime = 1.0
 
     public var onDecodedSampleBuffer: ((CMSampleBuffer) -> Void)?
+    /// Invoked (rate-limited) when VideoToolbox hits `kVTInvalidSessionErr (-12903)` or
+    /// another fatal decode error so the stream requests a fresh IDR keyframe immediately.
+    public var onDecodeErrorNeedsReset: (() -> Void)?
 
     public init() {}
 
@@ -1112,16 +1157,55 @@ public final class NativeHardwareVideoDecoder {
     }
 
     public func invalidate() {
-        if let s = session {
-            VTDecompressionSessionInvalidate(s)
-            session = nil
-        }
+        lock.lock()
+        let old = session
+        session = nil
         activeFormatDescription = nil
         waitingForKeyFrame = true
+        lock.unlock()
+
+        if let old {
+            VTDecompressionSessionInvalidate(old)
+        }
+    }
+
+    /// Tears down the hardware session proactively before iOS background suspension
+    /// reclaims accelerator contexts (prevents `-12903` black frames on resume).
+    public func suspendForBackground() {
+        invalidate()
     }
 
     public func resetForNewSession() {
         invalidate()
+    }
+
+    private func handleDecodeFailure(status: OSStatus, notifyReset: Bool) {
+        let isInvalidSession = (status == kVTInvalidSessionErr) || (status == kVTVideoDecoderMalfunctionErr)
+        var shouldReset = false
+        var oldSession: VTDecompressionSession? = nil
+
+        lock.lock()
+        if isInvalidSession || status != noErr {
+            oldSession = session
+            session = nil
+            activeFormatDescription = nil
+            waitingForKeyFrame = true
+        }
+        if notifyReset {
+            let now = CFAbsoluteTimeGetCurrent()
+            if (now - lastErrorResetTime) >= errorResetCooldownSeconds {
+                lastErrorResetTime = now
+                shouldReset = true
+            }
+        }
+        lock.unlock()
+
+        if let oldSession {
+            VTDecompressionSessionInvalidate(oldSession)
+        }
+        if shouldReset {
+            onDecodeErrorNeedsReset?()
+        }
     }
 
     public func decode(
@@ -1129,17 +1213,27 @@ public final class NativeHardwareVideoDecoder {
         formatDescription: CMVideoFormatDescription,
         isKeyFrame: Bool
     ) {
-        if session == nil || !CMFormatDescriptionEqual(activeFormatDescription, otherFormatDescription: formatDescription) {
+        lock.lock()
+        let needsRecreate = (session == nil) || !CMFormatDescriptionEqual(activeFormatDescription, otherFormatDescription: formatDescription)
+        lock.unlock()
+
+        if needsRecreate {
             recreateSession(for: formatDescription)
-            waitingForKeyFrame = true
         }
 
+        lock.lock()
         if waitingForKeyFrame {
-            guard isKeyFrame else { return }
+            guard isKeyFrame else {
+                lock.unlock()
+                return
+            }
             waitingForKeyFrame = false
         }
-
-        guard let vtSession = session else { return }
+        guard let vtSession = session else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
 
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             vtSession,
@@ -1147,21 +1241,32 @@ public final class NativeHardwareVideoDecoder {
             flags: [],
             infoFlagsOut: nil
         ) { [weak self] status, _, imageBuffer, _, _ in
-            guard status == noErr, let pixelBuffer = imageBuffer else { return }
+            guard let self else { return }
+            if status != noErr {
+                self.handleDecodeFailure(status: status, notifyReset: true)
+                return
+            }
+            guard let pixelBuffer = imageBuffer else { return }
             guard let imageSample = Self.wrapPixelBufferForImmediateDisplay(pixelBuffer) else { return }
-            self?.onDecodedSampleBuffer?(imageSample)
+            self.onDecodedSampleBuffer?(imageSample)
         }
 
         if decodeStatus != noErr {
-            // Re-sync cleanly on next keyframe rather than feeding broken reference frames
-            waitingForKeyFrame = true
+            // Immediately invalidate & rebuild on next keyframe, and ask Android encoder for a fresh IDR.
+            handleDecodeFailure(status: decodeStatus, notifyReset: true)
         }
     }
 
     private func recreateSession(for formatDescription: CMVideoFormatDescription) {
-        if let old = session {
+        lock.lock()
+        let old = session
+        session = nil
+        activeFormatDescription = nil
+        waitingForKeyFrame = true
+        lock.unlock()
+
+        if let old {
             VTDecompressionSessionInvalidate(old)
-            session = nil
         }
 
         // Match scrcpy-server SurfaceEncoder's COLOR_RANGE_LIMITED (VideoRange) natively
@@ -1181,13 +1286,14 @@ public final class NativeHardwareVideoDecoder {
             decompressionSessionOut: &created
         )
         guard status == noErr, let created else {
-            activeFormatDescription = nil
             return
         }
 
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        lock.lock()
         session = created
         activeFormatDescription = formatDescription
+        lock.unlock()
     }
 
     public static func wrapPixelBufferForImmediateDisplay(_ pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
