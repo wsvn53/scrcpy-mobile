@@ -8,6 +8,7 @@
 #define avcodec_send_packet(...)        avcodec_send_packet_hijack(__VA_ARGS__)
 #define avcodec_receive_frame(...)        avcodec_receive_frame_hijack(__VA_ARGS__)
 
+#include <stdint.h>
 #include <time.h>
 
 #include "decoder.c"
@@ -21,6 +22,25 @@ bool GetUpdateApplicationBackgroundState(bool update);
 int avcodec_send_packet(AVCodecContext *avctx, const AVPacket *avpkt);
 int avcodec_receive_frame(AVCodecContext *avctx, AVFrame *frame);
 AVFrame * ScrcpyHandleFrame(AVFrame *pending_frame);
+
+__attribute__((weak))
+void ScrcpyTelemetryOnVideoPacketSubmitted(int packetBytes, uint64_t submitTimeNs) {
+    (void)packetBytes;
+    (void)submitTimeNs;
+}
+
+__attribute__((weak))
+void ScrcpyTelemetryOnVideoFrameDecoded(int width, int height, uint64_t decodeTimeNs) {
+    (void)width;
+    (void)height;
+    (void)decodeTimeNs;
+}
+
+static uint64_t sc_monotonic_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 // Static buffer for converted YUV planes
 static Uint8 *converted_Y_buffer = NULL;
@@ -113,7 +133,12 @@ static bool sc_should_log_decode_error(double *last_log_time, int *suppressed) {
 }
 
 int avcodec_send_packet_hijack(AVCodecContext *avctx, const AVPacket *avpkt) {
+    uint64_t submitNs = sc_monotonic_now_ns();
     int ret = avcodec_send_packet(avctx, avpkt);
+    if (ret >= 0 && avctx && avctx->codec_type == AVMEDIA_TYPE_VIDEO && avpkt && avpkt->size > 0 && avpkt->pts != AV_NOPTS_VALUE) {
+        // Include scrcpy's 12-byte frame packet header to match native virtual display telemetry.
+        ScrcpyTelemetryOnVideoPacketSubmitted(avpkt->size + 12, submitNs);
+    }
     if (ret < 0) {
         static double last_log_time = 0;
         static int suppressed = 0;
@@ -142,6 +167,9 @@ int avcodec_send_packet_hijack(AVCodecContext *avctx, const AVPacket *avpkt) {
 
 int avcodec_receive_frame_hijack(AVCodecContext *avctx, AVFrame *frame) {
     int ret = avcodec_receive_frame(avctx, frame);
+    if (ret == 0 && avctx && avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+        ScrcpyTelemetryOnVideoFrameDecoded(frame->width, frame->height, sc_monotonic_now_ns());
+    }
     if (ret == 0 && ScrcpyEnableHardwareDecoding() > 0) {
 		ScrcpyHandleFrame(frame);
         return 0;

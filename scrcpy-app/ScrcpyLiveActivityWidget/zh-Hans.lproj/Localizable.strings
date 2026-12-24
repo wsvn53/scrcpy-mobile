@@ -1,0 +1,19 @@
+/* Localizable.strings for ScrcpyLiveActivityWidget (Simplified Chinese) */
+
+"Connected" = "已连接";
+"Connecting" = "连接中";
+"Connection Failed" = "连接失败";
+"Disconnected" = "已断开";
+"ADB Connected" = "ADB 已连接";
+"Initializing" = "正在初始化";
+"Window Created" = "已创建窗口";
+"Disconnected in background" = "已在后台断开连接";
+"SDL Inited" = "显示引擎已初始化";
+"SDL initialized successfully" = "SDL 初始化成功";
+"Scrcpy connected" = "Scrcpy 已连接";
+"SDL Window Created" = "投屏窗口已创建";
+"SDL window created successfully" = "投屏窗口已创建";
+"First frame rendered" = "首帧画面已渲染";
+"Scrcpy connect failed" = "Scrcpy 连接失败";
+"Scrcpy disconnected" = "Scrcpy 已断开连接";
+

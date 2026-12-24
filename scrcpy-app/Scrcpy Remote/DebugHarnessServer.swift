@@ -455,6 +455,55 @@ final class DebugHarnessServer {
                 return ["windows": result.count, "tree": result]
             }))
 
+        list.append(HarnessMethod(
+            name: "views.snapshot",
+            summary: "Render the primary UIWindow to PNG (base64) for automated visual verification.",
+            params: [
+                HarnessParam(name: "width", type: "int", required: false, desc: "optional override width in pt"),
+                HarnessParam(name: "height", type: "int", required: false, desc: "optional override height in pt"),
+            ],
+            example: ["width": 1194, "height": 834],
+            handler: { p in
+                let reqW = Self.intParam(p, "width")
+                let reqH = Self.intParam(p, "height")
+                var b64 = ""
+                var outW = 0
+                var outH = 0
+                DispatchQueue.main.sync {
+                    let windows = UIApplication.shared.connectedScenes
+                        .compactMap { $0 as? UIWindowScene }
+                        .flatMap { $0.windows }
+                    guard let w = windows.first(where: { $0.isKeyWindow }) ?? windows.first else { return }
+                    let origFrame = w.frame
+                    if let rw = reqW, let rh = reqH, rw > 100, rh > 100 {
+                        w.frame = CGRect(x: 0, y: 0, width: rw, height: rh)
+                        w.setNeedsLayout()
+                        w.layoutIfNeeded()
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+                        w.layoutIfNeeded()
+                    }
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = 2.0
+                    let renderer = UIGraphicsImageRenderer(bounds: w.bounds, format: format)
+                    let img = renderer.image { ctx in
+                        if !w.drawHierarchy(in: w.bounds, afterScreenUpdates: true) {
+                            w.layer.render(in: ctx.cgContext)
+                        }
+                    }
+                    if reqW != nil && reqH != nil {
+                        w.frame = origFrame
+                        w.setNeedsLayout()
+                        w.layoutIfNeeded()
+                    }
+                    outW = Int(w.bounds.width * format.scale)
+                    outH = Int(w.bounds.height * format.scale)
+                    if let data = img.pngData() {
+                        b64 = data.base64EncodedString()
+                    }
+                }
+                return ["width": outW, "height": outH, "png_base64": b64]
+            }))
+
         // ----- sessions -----
         list.append(HarnessMethod(
             name: "sessions.list",

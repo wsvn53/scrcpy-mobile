@@ -515,6 +515,20 @@ struct DraggableKeyItemView: View {
     
     @State private var dragOffset = CGSize.zero
     @State private var showingControls = false
+
+    private var cardBackgroundColor: Color {
+        if isDragged { return Color.blue.opacity(0.2) }
+        if showingControls { return Color.blue.opacity(0.1) }
+        return Color.gray.opacity(0.05)
+    }
+
+    private var cardStrokeColor: Color {
+        (isDragged || showingControls) ? Color.blue : Color.gray.opacity(0.3)
+    }
+
+    private var cardStrokeWidth: CGFloat {
+        isDragged ? 3 : (showingControls ? 2 : 1)
+    }
     
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -554,12 +568,11 @@ struct DraggableKeyItemView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity)
-            .background(isDragged ? Color.blue.opacity(0.2) : (showingControls ? Color.blue.opacity(0.1) : Color.gray.opacity(0.05)))
+            .background(cardBackgroundColor)
             .cornerRadius(8)
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(isDragged ? Color.blue : (showingControls ? Color.blue : Color.gray.opacity(0.3)), 
-                           lineWidth: isDragged ? 3 : (showingControls ? 2 : 1))
+                    .stroke(cardStrokeColor, lineWidth: cardStrokeWidth)
             )
             .scaleEffect(isDragged ? 1.1 : 1.0)
             .shadow(color: isDragged ? Color.black.opacity(0.3) : Color.clear, radius: isDragged ? 12 : 0)
@@ -1111,6 +1124,20 @@ struct DraggableVNCKeyItemView: View {
     
     @State private var dragOffset = CGSize.zero
     @State private var showingControls = false
+
+    private var cardBackgroundColor: Color {
+        if isDragged { return Color.blue.opacity(0.2) }
+        if showingControls { return Color.blue.opacity(0.1) }
+        return Color.gray.opacity(0.05)
+    }
+
+    private var cardStrokeColor: Color {
+        (isDragged || showingControls) ? Color.blue : Color.gray.opacity(0.3)
+    }
+
+    private var cardStrokeWidth: CGFloat {
+        isDragged ? 3 : (showingControls ? 2 : 1)
+    }
     
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -1150,12 +1177,11 @@ struct DraggableVNCKeyItemView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity)
-            .background(isDragged ? Color.blue.opacity(0.2) : (showingControls ? Color.blue.opacity(0.1) : Color.gray.opacity(0.05)))
+            .background(cardBackgroundColor)
             .cornerRadius(8)
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(isDragged ? Color.blue : (showingControls ? Color.blue : Color.gray.opacity(0.3)), 
-                           lineWidth: isDragged ? 3 : (showingControls ? 2 : 1))
+                    .stroke(cardStrokeColor, lineWidth: cardStrokeWidth)
             )
             .scaleEffect(isDragged ? 1.1 : 1.0)
             .shadow(color: isDragged ? Color.black.opacity(0.3) : Color.clear, radius: isDragged ? 12 : 0)

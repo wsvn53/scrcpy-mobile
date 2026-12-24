@@ -32,6 +32,8 @@ void ScrcpySendKeycodeEvent(SDL_Scancode scancode, SDL_Keycode keycode, SDL_Keym
 #endif
 
 @interface ScrcpyADBClient : NSObject
++ (NSString *)resolvedAudioMixModeForRawValue:(nullable NSString *)rawValue;
++ (NSArray<NSString *> *)buildScrcpyArgsForSerial:(NSString *)serial sessionArguments:(NSDictionary *)sessionArguments;
 @end
 
 NS_ASSUME_NONNULL_END

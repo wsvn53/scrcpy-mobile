@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AVFoundation
 import UniformTypeIdentifiers
 import SafariServices
 
@@ -15,6 +16,73 @@ enum Appearance: String, Codable, CaseIterable, Identifiable {
     case light = "Light"
 
     var id: String { self.rawValue }
+}
+
+enum NavBarIconStyle: String, Codable, CaseIterable, Identifiable {
+    case classic = "classic"
+    case original = "original"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .classic:
+            return NSLocalizedString("Classic 3-Button (Recommended)", comment: "Nav bar icon style option")
+        case .original:
+            return NSLocalizedString("Original Icons", comment: "Nav bar icon style option")
+        }
+    }
+}
+
+enum NavBarButtonOrder: String, Codable, CaseIterable, Identifiable {
+    case backLeft = "back_left"
+    case backRight = "back_right"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .backLeft:
+            return NSLocalizedString("Back on Left (◁ ○ □)", comment: "Nav bar button order option")
+        case .backRight:
+            return NSLocalizedString("Back on Right (□ ○ ◁)", comment: "Nav bar button order option")
+        }
+    }
+}
+
+enum AudioMixMode: String, Codable, CaseIterable, Identifiable {
+    case mix = "mix"
+    case duck = "duck"
+    case solo = "solo"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .mix:
+            return NSLocalizedString("Normal Mix", comment: "Audio mix mode: mix 1:1 with background music")
+        case .duck:
+            return NSLocalizedString("Duck Background Music", comment: "Audio mix mode: lower background music volume")
+        case .solo:
+            return NSLocalizedString("Solo Playback", comment: "Audio mix mode: pause other apps audio")
+        }
+    }
+
+    var avAudioSessionCategoryOptions: AVAudioSession.CategoryOptions {
+        switch self {
+        case .mix:
+            return [.mixWithOthers]
+        case .duck:
+            return [.mixWithOthers, .duckOthers]
+        case .solo:
+            return []
+        }
+    }
+
+    static var current: AudioMixMode {
+        let raw = UserDefaults.standard.string(forKey: kUserDefaultsAudioMixMode)
+        return raw.flatMap { AudioMixMode(rawValue: $0.lowercased()) } ?? .mix
+    }
 }
 
 enum BackgroundActiveDuration: String, Codable, CaseIterable, Identifiable {
@@ -50,6 +118,65 @@ class AppSettings: ObservableObject {
     
     @AppStorage("settings.background_active_duration")
     var backgroundActiveDuration: BackgroundActiveDuration = .fiveMinutes
+
+    @AppStorage("settings.navbar.icon_style")
+    var navBarIconStyle: NavBarIconStyle = .classic {
+        didSet {
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationNavBarStyleChanged),
+                object: nil
+            )
+        }
+    }
+
+    @AppStorage("settings.navbar.button_order")
+    var navBarButtonOrder: NavBarButtonOrder = .backLeft {
+        didSet {
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationNavBarStyleChanged),
+                object: nil
+            )
+        }
+    }
+
+    @AppStorage("settings.audio.mix_mode")
+    var audioMixMode: AudioMixMode = .mix {
+        didSet {
+            SDL_SetHint(kSDLHintAudioMixMode, audioMixMode.rawValue)
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationAudioMixModeChanged),
+                object: nil
+            )
+        }
+    }
+
+    @AppStorage("settings.screen.defer_edge_gestures")
+    var deferEdgeGestures: Bool = true {
+        didSet {
+            NotificationCenter.default.post(
+                name: Notification.Name(kNotificationDeferEdgeGesturesChanged),
+                object: nil,
+                userInfo: ["enabled": deferEdgeGestures]
+            )
+        }
+    }
+
+    @AppStorage(RemoteHapticSettings.syncEnabledKey)
+    var syncAndroidHaptics: Bool = RemoteHapticSettings.defaultSyncEnabled {
+        didSet {
+            RemoteCameraOverlayController.shared.setHapticSyncEnabled(syncAndroidHaptics)
+        }
+    }
+
+    @AppStorage(RemoteHapticSettings.intensityScaleKey)
+    var hapticIntensityScale: Double = RemoteHapticSettings.defaultIntensityScale {
+        didSet {
+            let clamped = RemoteHapticMath.clampScale(hapticIntensityScale)
+            if abs(clamped - hapticIntensityScale) > 0.0001 {
+                hapticIntensityScale = clamped
+            }
+        }
+    }
     
     // Logging related settings
     @AppStorage("settings.logging.enabled")
@@ -262,6 +389,25 @@ struct SettingsView: View {
     @EnvironmentObject var appSettings: AppSettings
     @StateObject private var logManager = AppLogManager.shared
     @Environment(\.presentationMode) var presentationMode
+    @AppStorage(RemoteCameraSettings.transferModeKey) private var remoteCamModeRaw: String = RemoteCameraTransferMode.h264AllIntra.rawValue
+    @AppStorage(RemoteCameraSettings.resolutionKey) private var remoteCamResolutionRaw: String = RemoteCameraResolution.p720.rawValue
+    @AppStorage(RemoteCameraSettings.portKey) private var remoteCamPortStored: Int = Int(RemoteCameraHeader.defaultPort)
+    @AppStorage(RemoteCameraSettings.autoFollowCameraKey) private var remoteCamAutoFollow: Bool = true
+
+    private var multiWindowSettingsSummary: String {
+        let p = MultiWindowPreferencesStore.shared
+        return "\(p.launcherLayoutStyle.localizedTitle) · \(p.floatingExpandDirection.localizedTitle)"
+    }
+
+    private var remoteCameraSummaryText: String {
+        let mode = RemoteCameraTransferMode(rawValue: remoteCamModeRaw) ?? RemoteCameraSettings.transferMode
+        let res = RemoteCameraResolution(rawValue: remoteCamResolutionRaw) ?? RemoteCameraSettings.preferredResolution
+        let port = (remoteCamPortStored > 0 && remoteCamPortStored <= Int(UInt16.max)) ? remoteCamPortStored : Int(RemoteCameraHeader.defaultPort)
+        let followTag = remoteCamAutoFollow
+            ? NSLocalizedString("Auto Follow", comment: "Remote camera auto follow summary tag")
+            : NSLocalizedString("Manual", comment: "Remote camera manual summary tag")
+        return "\(mode.shortLabel) · \(res.shortLabel) · \(followTag) · :\(port)"
+    }
 
     // Check if there are any ADB type sessions
     private var hasADBSessions: Bool {
@@ -269,149 +415,301 @@ struct SettingsView: View {
         return sessions.contains { $0.deviceType == .adb }
     }
     
-    var body: some View {
-        NavigationView {
-            List {
-                Section(header: Text("General")) {
-                    NavigationLink(destination: AppearanceSettingsView()) {
+    private var settingsListContent: some View {
+        List {
+            Section(header: Text("General")) {
+                NavigationLink(destination: AppearanceSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "circle.lefthalf.filled", color: .indigo)
                         Text("Appearance")
                     }
+                }
 
-                    Picker("Background Active", selection: $appSettings.backgroundActiveDuration) {
-                        ForEach(BackgroundActiveDuration.allCases) {
-                            Text($0.rawValue).tag($0)
+                Picker(selection: $appSettings.navBarIconStyle) {
+                    ForEach(NavBarIconStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "dock.rectangle", color: .blue)
+                        Text("Navigation Bar Icon Style")
+                    }
+                }
+
+                Picker(selection: $appSettings.navBarButtonOrder) {
+                    ForEach(NavBarButtonOrder.allCases) { order in
+                        Text(order.displayName).tag(order)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "arrow.left.arrow.right", color: .teal)
+                        Text("3-Button Navigation Order")
+                    }
+                }
+
+                NavBarPreviewRow(
+                    iconStyle: appSettings.navBarIconStyle,
+                    buttonOrder: appSettings.navBarButtonOrder
+                )
+
+                Picker(selection: $appSettings.audioMixMode) {
+                    ForEach(AudioMixMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "speaker.wave.2.fill", color: .pink)
+                        Text("Audio & Background Music")
+                    }
+                }
+
+                Toggle(isOn: $appSettings.deferEdgeGestures) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "hand.draw.fill", color: .orange)
+                        Text("Prevent Accidental Edge Gestures (Swipe Twice to Exit)")
+                    }
+                }
+
+                Toggle(isOn: $appSettings.syncAndroidHaptics) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "iphone.radiowaves.left.and.right", color: .purple)
+                        Text("Sync Android Haptics")
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Haptic Intensity")
+                        Spacer()
+                        Text("\(Int((RemoteHapticMath.clampScale(appSettings.hapticIntensityScale) * 100).rounded()))%")
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: $appSettings.hapticIntensityScale,
+                        in: RemoteHapticMath.minScale...RemoteHapticMath.maxScale,
+                        step: 0.1
+                    )
+                }
+                .padding(.vertical, 2)
+                .disabled(!appSettings.syncAndroidHaptics)
+                .opacity(appSettings.syncAndroidHaptics ? 1.0 : 0.5)
+
+                Picker(selection: $appSettings.backgroundActiveDuration) {
+                    ForEach(BackgroundActiveDuration.allCases) {
+                        Text(LocalizedStringKey($0.rawValue)).tag($0)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "clock.fill", color: .cyan)
+                        Text("Background Active")
+                    }
+                }
+
+                Toggle(isOn: $appSettings.autoReconnectEnabled) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "arrow.triangle.2.circlepath", color: .green)
+                        Text("Auto Reconnect When Foregrounded")
+                    }
+                }
+
+                if #available(iOS 16.1, *) {
+                    Toggle(isOn: $appSettings.liveActivityEnabled) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "sparkles.rectangle.stack.fill", color: .mint)
+                            Text("Live Activity in Dynamic Island")
                         }
                     }
 
-                    Toggle(NSLocalizedString("Auto Reconnect When Foregrounded", comment: "Auto reconnect setting"), isOn: $appSettings.autoReconnectEnabled)
-
-                    if #available(iOS 16.1, *) {
-                        Toggle("Live Activity in Dynamic Island", isOn: $appSettings.liveActivityEnabled)
-                        
-                        #if DEBUG
-                        NavigationLink(destination: LiveActivityDebugView()) {
-                            HStack {
-                                Text("Debug Live Activity")
-                                Spacer()
-                                Image(systemName: "ladybug")
-                                    .foregroundColor(.orange)
-                                    .font(.caption)
-                            }
+                    #if DEBUG
+                    NavigationLink(destination: LiveActivityDebugView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "ladybug.fill", color: .orange)
+                            Text("Debug Live Activity")
                         }
-                        #endif
                     }
+                    #endif
+                }
 
-                    NavigationLink(destination: AboutView()) {
+                NavigationLink(destination: MultiWindowAndLauncherSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "macwindow.on.rectangle", color: .indigo)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("App List & Floating Controls")
+                            Text(multiWindowSettingsSummary)
+                                .foregroundColor(.secondary)
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                NavigationLink(destination: AboutView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "info.circle.fill", color: .gray)
                         Text("About Scrcpy Remote")
                     }
                 }
-                Section(header: Text("Networking")) {
-                    // NavigationLink(destination: ProxySettingsView()) {
-                    //    Text("Use Socks Proxy")
-                    // }
-                    NavigationLink(destination: TailscaleAuthSettingsView()) {
+            }
+            Section(header: Text("Networking")) {
+                NavigationLink(destination: TailscaleAuthSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "network", color: .blue)
                         Text("Tailscale Auth Setting")
                     }
                 }
-                // Only show ADB management options when there are ADB type sessions
-                if hasADBSessions {
-                    Section(header: Text("ADB Managements")) {
-                        NavigationLink(destination: ADBKeysManagementView()) {
-                            Text("Manage ADB Keys")
-                        }
-                        NavigationLink(destination: ADBPairingView()) {
-                            Text("Pair ADB with Pairing Code")
-                        }
-                        NavigationLink(destination: SendFilesSettingsView()) {
-                            HStack {
-                                Text("Send Files Default Path")
-                                Spacer()
-                                Text(appSettings.sendFilesDefaultPath)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
+                NavigationLink(destination: RemoteCameraSettingsView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "video.fill", color: .red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Remote Camera")
+                            Text(remoteCameraSummaryText)
+                                .foregroundColor(.secondary)
+                                .font(.caption)
+                                .lineLimit(1)
                         }
                     }
                 }
-                Section(header: Text("Application Logs")) {
-                    Toggle("Enable Log Recording", isOn: $appSettings.loggingEnabled)
-                    
-                    NavigationLink(destination: LogsManagementView()) {
-                        HStack {
-                            Text("Logs Management")
-                            Spacer()
-                            if logManager.logFilesCount > 0 {
-                                Text(String(
-                                    format: NSLocalizedString("(%d files)", comment: "Number of log files"),
-                                    logManager.logFilesCount
-                                ))
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
+            }
+            // Only show ADB management options when there are ADB type sessions
+            if hasADBSessions {
+                Section(header: Text("ADB Managements")) {
+                    NavigationLink(destination: ADBKeysManagementView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "key.fill", color: .yellow)
+                            Text("Manage ADB Keys")
                         }
                     }
-                    
-                    Button(action: {
-                        showingClearAllLogsAlert = true
-                    }) {
+                    NavigationLink(destination: ADBPairingView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "qrcode", color: .green)
+                            Text("Pair ADB with Pairing Code")
+                        }
+                    }
+                    NavigationLink(destination: SendFilesSettingsView()) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(systemName: "folder.fill", color: .blue)
+                            Text("Send Files Default Path")
+                            Spacer()
+                            Text(appSettings.sendFilesDefaultPath)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            Section(header: Text("Application Logs")) {
+                Toggle(isOn: $appSettings.loggingEnabled) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "doc.text.fill", color: .brown)
+                        Text("Enable Log Recording")
+                    }
+                }
+
+                NavigationLink(destination: LogsManagementView()) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "tray.full.fill", color: .secondary)
+                        Text("Logs Management")
+                        Spacer()
+                        if logManager.logFilesCount > 0 {
+                            Text(String(
+                                format: NSLocalizedString("(%d files)", comment: "Number of log files"),
+                                logManager.logFilesCount
+                            ))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                Button(action: {
+                    showingClearAllLogsAlert = true
+                }) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "trash.fill", color: .red)
                         Text("Clear All Logs")
                             .foregroundColor(.red)
                     }
-                    .alert(isPresented: $showingClearAllLogsAlert) {
-                        Alert(
-                            title: Text("Clear All Logs"),
-                            message: Text("This will permanently delete all log files. This action cannot be undone!"),
-                            primaryButton: .destructive(Text("Clear All")) {
-                                logManager.clearAllLogs()
-                            },
-                            secondaryButton: .cancel()
-                        )
-                    }
-                    
-                    if logManager.totalLogFilesSize > 0 {
-                        HStack {
-                            Text("Total logs size:")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Text(ByteCountFormatter.string(fromByteCount: logManager.totalLogFilesSize, countStyle: .file))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
                 }
-                Section(header: Text("Request & Support")) {
-                    Button(action: {
-                        currentSafariURL = URL(string: "https://github.com/wsvn53/scrcpy-mobile/issues")
-                        showingSafariController = true
-                    }) {
-                        HStack {
-                            Text("Submit an Issue")
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.caption)
-                        }
-                    }
-                    .foregroundColor(.blue)
+                .alert(isPresented: $showingClearAllLogsAlert) {
+                    Alert(
+                        title: Text("Clear All Logs"),
+                        message: Text("This will permanently delete all log files. This action cannot be undone!"),
+                        primaryButton: .destructive(Text("Clear All")) {
+                            logManager.clearAllLogs()
+                        },
+                        secondaryButton: .cancel()
+                    )
+                }
 
-                    Button(action: {
-                        currentSafariURL = URL(string: "https://scrcpy-remote.github.io/")
-                        showingSafariController = true
-                    }) {
-                        HStack {
-                            Text("Usage Guide")
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.caption)
-                        }
+                if logManager.totalLogFilesSize > 0 {
+                    HStack {
+                        Text("Total logs size:")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text(ByteCountFormatter.string(fromByteCount: logManager.totalLogFilesSize, countStyle: .file))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
-                    .foregroundColor(.blue)
                 }
             }
-            .navigationBarTitle("Settings", displayMode: .inline)
-            .navigationBarItems(trailing: Button("Done") {
-                presentationMode.wrappedValue.dismiss()
-            })
+            Section(header: Text("Request & Support")) {
+                Button(action: {
+                    currentSafariURL = URL(string: "https://github.com/wsvn53/scrcpy-mobile/issues")
+                    showingSafariController = true
+                }) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "exclamationmark.bubble.fill", color: .blue)
+                        Text("Submit an Issue")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Button(action: {
+                    currentSafariURL = URL(string: "https://scrcpy-remote.github.io/")
+                    showingSafariController = true
+                }) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "book.fill", color: .teal)
+                        Text("Usage Guide")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationBarTitle("Settings", displayMode: .inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Done") {
+                    presentationMode.wrappedValue.dismiss()
+                }
+                .font(.body.weight(.semibold))
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if #available(iOS 16.0, *) {
+                NavigationStack {
+                    settingsListContent
+                }
+            } else {
+                NavigationView {
+                    settingsListContent
+                }
+                .navigationViewStyle(StackNavigationViewStyle())
+            }
         }
         .sheet(isPresented: $showingSafariController) {
             if let url = currentSafariURL {
@@ -425,6 +723,37 @@ struct SettingsView: View {
     }
 }
 
+struct NavBarPreviewRow: View {
+    let iconStyle: NavBarIconStyle
+    let buttonOrder: NavBarButtonOrder
+
+    var body: some View {
+        let orderedTypes = ScrcpyMenuView.orderedNavButtonTypes(forOrder: buttonOrder.rawValue)
+        HStack {
+            Text("Navigation Bar Preview")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+            HStack(spacing: 18) {
+                ForEach(orderedTypes, id: \.self) { buttonType in
+                    let uiImage = ScrcpyMenuView.navIcon(forButtonType: buttonType, style: iconStyle.rawValue)
+                    Image(uiImage: uiImage)
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 18, height: 18)
+                        .foregroundColor(.white)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color(white: 0.16))
+            .clipShape(Capsule())
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 struct AppearanceSettingsView: View {
     @EnvironmentObject var appSettings: AppSettings
 
@@ -435,7 +764,7 @@ struct AppearanceSettingsView: View {
                     appSettings.apperance = mode
                 }) {
                     HStack {
-                        Text(mode.rawValue)
+                        Text(LocalizedStringKey(mode.rawValue))
                         if mode == appSettings.apperance {
                             Spacer()
                             Image(systemName: "checkmark")
@@ -518,7 +847,10 @@ struct TailscaleAuthSettingsView: View {
                                 Text("Generated via OAuth")
                                     .font(.caption2)
                                     .foregroundColor(.green)
-                                Text("• Expires: \(formatExpiryDate(appSettings.tailscaleAuthKeyExpiresAt))")
+                                Text(String(
+                                    format: NSLocalizedString("• Expires: %@", comment: "OAuth key expiry date"),
+                                    formatExpiryDate(appSettings.tailscaleAuthKeyExpiresAt)
+                                ))
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -604,7 +936,7 @@ struct TailscaleAuthSettingsView: View {
                                 } else {
                                     Image(systemName: "key.viewfinder")
                                 }
-                                Text(isGeneratingKey ? "Generating..." : "Generate Auth Key")
+                                Text(isGeneratingKey ? LocalizedStringKey("Generating...") : LocalizedStringKey("Generate Auth Key"))
                             }
                             .frame(maxWidth: .infinity)
                         }
@@ -711,7 +1043,7 @@ struct TailscaleAuthSettingsView: View {
                                 .progressViewStyle(CircularProgressViewStyle())
                                 .scaleEffect(0.8)
                         }
-                        Text(isConnecting ? "Connecting..." : "Connect & Test Tailscale")
+                        Text(isConnecting ? LocalizedStringKey("Connecting...") : LocalizedStringKey("Connect & Test Tailscale"))
                     }
                 }
                 .disabled(isConnecting || appSettings.tailscaleAuthKey.isEmpty)
@@ -877,7 +1209,7 @@ struct TailscaleAuthSettingsView: View {
         guard !appSettings.tailscaleOAuthClientID.isEmpty,
               !appSettings.tailscaleOAuthClientSecret.isEmpty,
               !appSettings.tailscaleOAuthTag.isEmpty else {
-            oauthResult = "Please fill in all OAuth fields"
+            oauthResult = NSLocalizedString("Please fill in all OAuth fields", comment: "OAuth validation error")
             oauthSuccess = false
             return
         }
@@ -896,7 +1228,7 @@ struct TailscaleAuthSettingsView: View {
             ) else {
                 DispatchQueue.main.async {
                     self.isGeneratingKey = false
-                    self.oauthResult = "Failed to set OAuth credentials"
+                    self.oauthResult = NSLocalizedString("Failed to set OAuth credentials", comment: "OAuth error")
                     self.oauthSuccess = false
                 }
                 return
@@ -915,7 +1247,7 @@ struct TailscaleAuthSettingsView: View {
             ) else {
                 DispatchQueue.main.async {
                     self.isGeneratingKey = false
-                    self.oauthResult = "Failed to initiate auth key creation"
+                    self.oauthResult = NSLocalizedString("Failed to initiate auth key creation", comment: "OAuth error")
                     self.oauthSuccess = false
                 }
                 return
@@ -937,23 +1269,23 @@ struct TailscaleAuthSettingsView: View {
                             self.appSettings.tailscaleAuthKey = authKey
                             self.appSettings.tailscaleAuthKeyGeneratedViaOAuth = true
                             self.appSettings.tailscaleAuthKeyExpiresAt = expiresAt
-                            self.oauthResult = "Auth key generated successfully!"
+                            self.oauthResult = NSLocalizedString("Auth key generated successfully!", comment: "OAuth success")
                             self.oauthSuccess = true
                         }
                     } else {
                         DispatchQueue.main.async {
                             self.isGeneratingKey = false
-                            self.oauthResult = "Key generated but could not be retrieved"
+                            self.oauthResult = NSLocalizedString("Key generated but could not be retrieved", comment: "OAuth error")
                             self.oauthSuccess = false
                         }
                     }
                     return
                 } else if status == -1 {
                     // Error
-                    let errorMsg = manager.getOAuthLastError() ?? "Unknown error"
+                    let errorMsg = manager.getOAuthLastError() ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
                     DispatchQueue.main.async {
                         self.isGeneratingKey = false
-                        self.oauthResult = "Failed: \(errorMsg)"
+                        self.oauthResult = String(format: NSLocalizedString("Failed: %@", comment: "Generic failure with message"), errorMsg)
                         self.oauthSuccess = false
                     }
                     return
@@ -966,7 +1298,7 @@ struct TailscaleAuthSettingsView: View {
             // Timeout
             DispatchQueue.main.async {
                 self.isGeneratingKey = false
-                self.oauthResult = "Timeout waiting for auth key generation"
+                self.oauthResult = NSLocalizedString("Timeout waiting for auth key generation", comment: "OAuth timeout")
                 self.oauthSuccess = false
             }
         }
@@ -985,13 +1317,13 @@ struct TailscaleAuthSettingsView: View {
 
             // Get detailed connection info
             if let info = manager.getConnectionInfo() {
-                connectionResult = "Already connected to Tailscale network!\n\(info)"
+                connectionResult = String(format: NSLocalizedString("Already connected to Tailscale network!\n%@", comment: "Tailscale connected status"), info)
             } else {
-                connectionResult = "Already connected to Tailscale network!"
+                connectionResult = NSLocalizedString("Already connected to Tailscale network!", comment: "Tailscale connected status")
             }
         } else if manager.hasPersistentState() {
             // Show that persistent state exists but not currently connected
-            connectionResult = "Persistent Tailscale state found at: \(manager.getStateDirectoryPath())\nTap 'Connect & Test Tailscale' to restore connection."
+            connectionResult = String(format: NSLocalizedString("Persistent Tailscale state found at: %@\nTap 'Connect & Test Tailscale' to restore connection.", comment: "Tailscale persistent state info"), manager.getStateDirectoryPath())
         }
     }
     
@@ -1001,7 +1333,7 @@ struct TailscaleAuthSettingsView: View {
             
             DispatchQueue.main.async {
                 self.isConnected = false
-                self.connectionResult = "Cleaned up \(cleanedCount) connections. Tailscale disconnected."
+                self.connectionResult = String(format: NSLocalizedString("Cleaned up %d connections. Tailscale disconnected.", comment: "Tailscale cleanup result"), cleanedCount)
                 self.tailscaleIPv4 = ""
                 self.tailscaleIPv6 = ""
                 self.tailscaleMagicDNS = ""
@@ -1026,9 +1358,9 @@ struct TailscaleAuthSettingsView: View {
                 self.tailscaleMagicDNS = ""
                 
                 if success {
-                    self.connectionResult = "Persistent state cleared successfully. Cleaned up \(cleanedCount) connections."
+                    self.connectionResult = String(format: NSLocalizedString("Persistent state cleared successfully. Cleaned up %d connections.", comment: "Tailscale clear state success"), cleanedCount)
                 } else {
-                    self.connectionResult = "Failed to clear persistent state. Cleaned up \(cleanedCount) connections."
+                    self.connectionResult = String(format: NSLocalizedString("Failed to clear persistent state. Cleaned up %d connections.", comment: "Tailscale clear state failure"), cleanedCount)
                 }
             }
         }
@@ -1061,7 +1393,7 @@ struct TailscaleAuthSettingsView: View {
                 DispatchQueue.main.async {
                     self.isConnecting = false
                     self.isConnected = false
-                    self.connectionResult = "Failed to set authentication key. Please check if the key format is correct."
+                    self.connectionResult = NSLocalizedString("Failed to set authentication key. Please check if the key format is correct.", comment: "Tailscale error")
                 }
                 return
             }
@@ -1074,7 +1406,7 @@ struct TailscaleAuthSettingsView: View {
                 DispatchQueue.main.async {
                     self.isConnecting = false
                     self.isConnected = false
-                    self.connectionResult = "Failed to set hostname '\(self.appSettings.tailscaleHostname)'. Please check the hostname format."
+                    self.connectionResult = String(format: NSLocalizedString("Failed to set hostname '%@'. Please check the hostname format.", comment: "Tailscale hostname error"), self.appSettings.tailscaleHostname)
                 }
                 return
             }
@@ -1087,7 +1419,7 @@ struct TailscaleAuthSettingsView: View {
                 DispatchQueue.main.async {
                     self.isConnecting = false
                     self.isConnected = false
-                    self.connectionResult = "Failed to setup persistent state directory. Check app permissions."
+                    self.connectionResult = NSLocalizedString("Failed to setup persistent state directory. Check app permissions.", comment: "Tailscale state dir error")
                 }
                 return
             }
@@ -1136,22 +1468,22 @@ struct TailscaleAuthSettingsView: View {
                         self.tailscaleMagicDNS = magicDNS ?? ""
                         
                         var resultComponents: [String] = []
-                        resultComponents.append("Successfully connected to Tailscale network!")
+                        resultComponents.append(NSLocalizedString("Successfully connected to Tailscale network!", comment: "Tailscale connected"))
                         
                         if let hostname = hostname, !hostname.isEmpty {
-                            resultComponents.append("Hostname: \(hostname)")
+                            resultComponents.append(String(format: NSLocalizedString("Hostname: %@", comment: "Tailscale hostname label"), hostname))
                         }
                         
                         if let magicDNS = magicDNS, !magicDNS.isEmpty {
-                            resultComponents.append("MagicDNS: \(magicDNS)")
+                            resultComponents.append(String(format: NSLocalizedString("MagicDNS: %@", comment: "Tailscale MagicDNS label"), magicDNS))
                         }
                         
                         if manager.isStarted() {
-                            resultComponents.append("TSNet server is running")
+                            resultComponents.append(NSLocalizedString("TSNet server is running", comment: "Tailscale TSNet running"))
                             print("[Tailscale] TSNet server is confirmed running")
                             
                             if let allIPs = manager.getTailscaleIPs(), !allIPs.isEmpty {
-                                resultComponents.append("Available IPs: \(allIPs)")
+                                resultComponents.append(String(format: NSLocalizedString("Available IPs: %@", comment: "Tailscale available IPs"), allIPs))
                                 print("[Tailscale] All available IPs: \(allIPs)")
                             }
                         } else {
@@ -1169,9 +1501,9 @@ struct TailscaleAuthSettingsView: View {
                         self.isConnecting = false
                         self.isConnected = false
 
-                        let errorMessage = manager.getLastError() ?? "Unknown error"
+                        let errorMessage = manager.getLastError() ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
                         print("[Tailscale] Error message: \(errorMessage)")
-                        self.connectionResult = "Connection failed: \(errorMessage)\n\nTroubleshooting:\n• Check if Auth Key is valid and not expired\n• Ensure network connectivity\n• Verify Tailscale account permissions"
+                        self.connectionResult = String(format: NSLocalizedString("Connection failed: %@\n\nTroubleshooting:\n• Check if Auth Key is valid and not expired\n• Ensure network connectivity\n• Verify Tailscale account permissions", comment: "Tailscale failure details"), errorMessage)
                     }
                     return
                 }
@@ -1186,7 +1518,7 @@ struct TailscaleAuthSettingsView: View {
             DispatchQueue.main.async {
                 self.isConnecting = false
                 self.isConnected = false
-                self.connectionResult = "Connection timeout after \(timeoutSeconds) seconds.\n\nPossible causes:\n• Auth Key is invalid or expired\n• Network connectivity issues\n• Tailscale service unavailable\n• Firewall blocking connection\n\nPlease check your Auth Key and network connection."
+                self.connectionResult = String(format: NSLocalizedString("Connection timeout after %d seconds.\n\nPossible causes:\n• Auth Key is invalid or expired\n• Network connectivity issues\n• Tailscale service unavailable\n• Firewall blocking connection\n\nPlease check your Auth Key and network connection.", comment: "Tailscale timeout details"), timeoutSeconds)
             }
         }
     }
@@ -1466,7 +1798,10 @@ struct LogsManagementView: View {
         .alert(isPresented: $showingDeleteAlert) {
             Alert(
                 title: Text("Delete Log File"),
-                message: Text("Are you sure you want to delete \(selectedLogFile?.fileName ?? "this log file")?"),
+                message: Text(String(
+                    format: NSLocalizedString("Are you sure you want to delete %@?", comment: "Delete log file confirmation"),
+                    selectedLogFile?.fileName ?? NSLocalizedString("this log file", comment: "Fallback log file name")
+                )),
                 primaryButton: .destructive(Text("Delete")) {
                     if let logFile = selectedLogFile {
                         logManager.deleteLogFile(logFile.filePath)
@@ -1775,7 +2110,7 @@ struct ADBKeysManagementView: View {
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: showPrivateKey ? "eye.slash" : "eye")
-                                Text(showPrivateKey ? "Hide" : "Show")
+                                Text(showPrivateKey ? LocalizedStringKey("Hide") : LocalizedStringKey("Show"))
                             }
                             .font(.caption)
                         }
@@ -1884,7 +2219,7 @@ struct ADBKeysManagementView: View {
                     importKeys(from: url)
                 }
             case .failure(let error):
-                setStatus("Import failed: \(error.localizedDescription)", isError: true)
+                setStatus(String(format: NSLocalizedString("Import failed: %@", comment: "ADB key import error"), error.localizedDescription), isError: true)
             }
         }
         .fileExporter(
@@ -1897,7 +2232,7 @@ struct ADBKeysManagementView: View {
             case .success(let url):
                 exportKeys(to: url)
             case .failure(let error):
-                setStatus("Export failed: \(error.localizedDescription)", isError: true)
+                setStatus(String(format: NSLocalizedString("Export failed: %@", comment: "ADB key export error"), error.localizedDescription), isError: true)
             }
         }
         .alert("⚠️ Generate New ADB Key Pair", isPresented: $showingGenerateAlert) {
@@ -1923,11 +2258,11 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
                 
                 if loadedPrivateKey.isEmpty && loadedPublicKey.isEmpty {
-                    self.setStatus("No ADB keys found. You may need to generate a new key pair.", isError: false)
+                    self.setStatus(NSLocalizedString("No ADB keys found. You may need to generate a new key pair.", comment: "ADB keys status"), isError: false)
                 } else if loadedPrivateKey.isEmpty || loadedPublicKey.isEmpty {
-                    self.setStatus("Incomplete key pair found. Some keys are missing.", isError: true)
+                    self.setStatus(NSLocalizedString("Incomplete key pair found. Some keys are missing.", comment: "ADB keys status"), isError: true)
                 } else {
-                    self.setStatus("ADB keys loaded successfully", isError: false)
+                    self.setStatus(NSLocalizedString("ADB keys loaded successfully", comment: "ADB keys status"), isError: false)
                 }
             }
         }
@@ -1936,7 +2271,7 @@ struct ADBKeysManagementView: View {
     private func saveKeys() {
         guard !privateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
               !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            setStatus("Both private and public keys must be provided", isError: true)
+            setStatus(NSLocalizedString("Both private and public keys must be provided", comment: "ADB keys validation"), isError: true)
             return
         }
         
@@ -1950,12 +2285,12 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
                 
                 if privateSuccess && publicSuccess {
-                    self.setStatus("ADB keys saved successfully", isError: false)
+                    self.setStatus(NSLocalizedString("ADB keys saved successfully", comment: "ADB keys saved"), isError: false)
                 } else {
-                    var errorMessage = "Failed to save keys:"
-                    if !privateSuccess { errorMessage += " private key" }
-                    if !publicSuccess { errorMessage += " public key" }
-                    self.setStatus(errorMessage, isError: true)
+                    var failedParts: [String] = []
+                    if !privateSuccess { failedParts.append(NSLocalizedString("private key", comment: "Private key label")) }
+                    if !publicSuccess { failedParts.append(NSLocalizedString("public key", comment: "Public key label")) }
+                    self.setStatus(String(format: NSLocalizedString("Failed to save keys: %@", comment: "ADB keys save error"), failedParts.joined(separator: ", ")), isError: true)
                 }
             }
         }
@@ -1971,9 +2306,9 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
 
                 if success {
-                    self.setStatus("ADB keys exported successfully to \(url.lastPathComponent)", isError: false)
+                    self.setStatus(String(format: NSLocalizedString("ADB keys exported successfully to %@", comment: "ADB keys export success"), url.lastPathComponent), isError: false)
                 } else {
-                    self.setStatus("Failed to export ADB keys", isError: true)
+                    self.setStatus(NSLocalizedString("Failed to export ADB keys", comment: "ADB keys export failure"), isError: true)
                 }
             }
         }
@@ -1997,11 +2332,11 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
 
                 if success {
-                    self.setStatus("ADB keys imported successfully from \(url.lastPathComponent)", isError: false)
+                    self.setStatus(String(format: NSLocalizedString("ADB keys imported successfully from %@", comment: "ADB keys import success"), url.lastPathComponent), isError: false)
                     // Reload the keys after import
                     self.loadKeys()
                 } else {
-                    self.setStatus("Failed to import ADB keys. Make sure the folder contains both 'adbkey' and 'adbkey.pub' files.", isError: true)
+                    self.setStatus(NSLocalizedString("Failed to import ADB keys. Make sure the folder contains both 'adbkey' and 'adbkey.pub' files.", comment: "ADB keys import failure"), isError: true)
                 }
             }
         }
@@ -2017,11 +2352,11 @@ struct ADBKeysManagementView: View {
                 self.isLoading = false
                 
                 if success {
-                    self.setStatus("New ADB key pair generated successfully", isError: false)
+                    self.setStatus(NSLocalizedString("New ADB key pair generated successfully", comment: "ADB keygen success"), isError: false)
                     // Reload the keys after generation
                     self.loadKeys()
                 } else {
-                    self.setStatus("Failed to generate new ADB key pair", isError: true)
+                    self.setStatus(NSLocalizedString("Failed to generate new ADB key pair", comment: "ADB keygen failure"), isError: true)
                 }
             }
         }
@@ -2172,7 +2507,7 @@ struct ADBPairingView: View {
                         } else {
                             Image(systemName: "link")
                         }
-                        Text(isPairing ? "Pairing..." : "Pair Device")
+                        Text(isPairing ? LocalizedStringKey("Pairing...") : LocalizedStringKey("Pair Device"))
                     }
                 }
                 .disabled(adbPairHostPort.trimmingCharacters(in: .whitespaces).isEmpty || 
@@ -2199,7 +2534,7 @@ struct ADBPairingView: View {
     private func pairADBDevice() {
         guard !adbPairHostPort.trimmingCharacters(in: .whitespaces).isEmpty,
               !adbPairCode.trimmingCharacters(in: .whitespaces).isEmpty else {
-            pairResultMessage = "Please enter both Host:Port and Pairing Code."
+            pairResultMessage = NSLocalizedString("Please enter both Host:Port and Pairing Code.", comment: "ADB pairing validation")
             pairResultIsError = true
             return
         }
@@ -2218,7 +2553,7 @@ struct ADBPairingView: View {
                 isPairing = false
 
                 if returnCode == 0, let output = output, output.lowercased().contains("success") {
-                    pairResultMessage = "Pairing succeeded! You can now connect via ADB wireless."
+                    pairResultMessage = NSLocalizedString("Pairing succeeded! You can now connect via ADB wireless.", comment: "ADB pairing success")
                     pairResultIsError = false
 
                     // Add to pairing history
@@ -2228,8 +2563,8 @@ struct ADBPairingView: View {
                     adbPairHostPort = ""
                     adbPairCode = ""
                 } else {
-                    let errorMessage = output ?? "Unknown error"
-                    pairResultMessage = "Pairing failed: \(errorMessage)"
+                    let errorMessage = output ?? NSLocalizedString("Unknown error", comment: "Generic unknown error")
+                    pairResultMessage = String(format: NSLocalizedString("Pairing failed: %@", comment: "ADB pairing failure"), errorMessage)
                     pairResultIsError = true
                 }
             }
@@ -2358,7 +2693,7 @@ struct SendFilesSettingsView: View {
                 editingPath = defaultPath
             }
         } message: {
-            Text("This will reset the path to '\(defaultPath)'.")
+            Text(String(format: NSLocalizedString("This will reset the path to '%@'.", comment: "Reset send files path confirmation"), defaultPath))
         }
     }
 }
@@ -2366,6 +2701,163 @@ struct SendFilesSettingsView: View {
 #Preview {
     SettingsView()
         .environmentObject(AppSettings())
+}
+
+// MARK: - RemoteCameraSettingsView
+struct RemoteCameraSettingsView: View {
+    @State private var portText: String = "\(RemoteCameraSettings.defaultPort)"
+    @State private var selectedTransferMode: RemoteCameraTransferMode = RemoteCameraSettings.transferMode
+    @State private var selectedResolution: RemoteCameraResolution = RemoteCameraSettings.preferredResolution
+    @State private var selectedRotation: RemoteCameraRotation = RemoteCameraSettings.defaultRotation
+    @State private var mirrorFront: Bool = RemoteCameraSettings.mirrorFrontCamera
+    @State private var autoFollowCamera: Bool = RemoteCameraSettings.autoFollowCamera
+    @State private var isLoadingFromStore: Bool = false
+
+    var body: some View {
+        Form {
+            Section(
+                header: Text("自动跟随与后台提醒"),
+                footer: Text("开启后，Scrcpy 连接 Android 时自动维持轻量控制连接（复用 19527 端口，未推流时不启动相机、零相机耗电）。Android 打开摄像头时自动以折叠迷你小窗拉起对应前/后摄；App 在后台或锁屏时通过本地通知提醒一键开启。")
+            ) {
+                Toggle("自动跟随 Android 摄像头", isOn: $autoFollowCamera)
+            }
+
+            Section(
+                header: Text("SCAM / SCMC 连接地址"),
+                footer: Text("Android 虚拟摄像头接收端 TCP 端口（默认 19527，音视频推流与 SCMC 状态控制复用）。目标 IP 默认自动读取当前活跃 Scrcpy 会话。")
+            ) {
+                HStack {
+                    Text("默认端口")
+                    Spacer()
+                    TextField("19527", text: $portText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 100)
+                }
+            }
+
+            Section(
+                header: Text("编码与码率模式（点击立即切换）"),
+                footer: Text("当前已选：\(selectedTransferMode.displayName)。切换后立即热更新编码流并持久化保存。")
+            ) {
+                ForEach(RemoteCameraTransferMode.allCases) { mode in
+                    Button(action: {
+                        selectedTransferMode = mode
+                    }) {
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(mode.displayName)
+                                    .font(.body)
+                                    .foregroundColor(.primary)
+                                Text(mode.detailDescription)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if selectedTransferMode == mode {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.blue)
+                                    .padding(.top, 2)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Section(header: Text("分辨率、旋转与镜像")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("采集分辨率")
+                        .font(.subheadline)
+                    Picker("采集分辨率", selection: $selectedResolution) {
+                        ForEach(RemoteCameraResolution.allCases) { res in
+                            Text(res.displayName).tag(res)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("默认画面旋转")
+                        .font(.subheadline)
+                    Picker("默认画面旋转", selection: $selectedRotation) {
+                        ForEach(RemoteCameraRotation.allCases) { rot in
+                            Text(rot.label).tag(rot)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .padding(.vertical, 2)
+
+                Toggle("前置摄像头默认水平镜像", isOn: $mirrorFront)
+            }
+
+            Section {
+                Button("恢复默认设置") {
+                    portText = "\(RemoteCameraHeader.defaultPort)"
+                    selectedTransferMode = .h264AllIntra
+                    selectedResolution = .p720
+                    selectedRotation = .deg0
+                    mirrorFront = true
+                    autoFollowCamera = true
+                    persistSettings()
+                }
+            }
+        }
+        .navigationBarTitle("Remote Camera", displayMode: .inline)
+        .onAppear {
+            loadFromStore()
+        }
+        .onChange(of: portText) { _ in persistIfNotLoading() }
+        .onChange(of: selectedTransferMode) { _ in persistIfNotLoading() }
+        .onChange(of: selectedResolution) { _ in persistIfNotLoading() }
+        .onChange(of: selectedRotation) { _ in persistIfNotLoading() }
+        .onChange(of: mirrorFront) { _ in persistIfNotLoading() }
+        .onChange(of: autoFollowCamera) { _ in persistIfNotLoading() }
+    }
+
+    private func loadFromStore() {
+        isLoadingFromStore = true
+        portText = "\(RemoteCameraSettings.defaultPort)"
+        selectedTransferMode = RemoteCameraSettings.transferMode
+        selectedResolution = RemoteCameraSettings.preferredResolution
+        selectedRotation = RemoteCameraSettings.defaultRotation
+        mirrorFront = RemoteCameraSettings.mirrorFrontCamera
+        autoFollowCamera = RemoteCameraSettings.autoFollowCamera
+        DispatchQueue.main.async {
+            isLoadingFromStore = false
+        }
+    }
+
+    private func persistIfNotLoading() {
+        guard !isLoadingFromStore else { return }
+        persistSettings()
+    }
+
+    private func persistSettings() {
+        var parsedPort: UInt16?
+        if let parsed = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
+            RemoteCameraSettings.defaultPort = parsed
+            parsedPort = parsed
+        }
+        RemoteCameraSettings.transferMode = selectedTransferMode
+        RemoteCameraSettings.preferredResolution = selectedResolution
+        RemoteCameraSettings.defaultRotation = selectedRotation
+        RemoteCameraSettings.mirrorFrontCamera = mirrorFront
+        RemoteCameraSettings.autoFollowCamera = autoFollowCamera
+        RemoteCameraOverlayController.shared.applyLiveSettings(
+            transferMode: selectedTransferMode,
+            resolution: selectedResolution,
+            rotation: selectedRotation,
+            mirrorFront: mirrorFront,
+            port: parsedPort,
+            autoFollow: autoFollowCamera
+        )
+    }
 }
 
 // MARK: - SafariView
@@ -2390,6 +2882,15 @@ struct ShareSheet: UIViewControllerRepresentable {
     
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: applicationActivities)
+        // Defensive iPadOS popover configuration in case UIActivityViewController is presented outside a sheet
+        if let popover = controller.popoverPresentationController, popover.sourceView == nil {
+            if let windowScene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+               let window = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first {
+                popover.sourceView = window
+                popover.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.midY, width: 1, height: 1)
+                popover.permittedArrowDirections = []
+            }
+        }
         return controller
     }
     

@@ -6,328 +6,1521 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Session Display Wrapper
 
 struct ScrcpySession: Codable, Identifiable {
     var id: UUID {
         sessionModel.id
     }
+
     var title: String {
-        if !sessionModel.sessionName.isEmpty {
-            return sessionModel.sessionName
-        } else {
-            return "\(sessionModel.hostReal):\(sessionModel.port)"
-        }
+        sessionModel.displayTitle
     }
+
     var imageName: String = ""
+
     var deviceType: String {
         sessionModel.deviceType.rawValue
     }
-    
-    // 根据设备类型获取背景图片名称
-    var deviceBackgroundImageName: String {
-        return "\(deviceType)-background"
+
+    var deviceIdentity: DeviceIdentity? {
+        sessionModel.effectiveIdentity
     }
-    
-    var backgroundColor: LinearGradient {
-        // Background color based on UUID to randomize colors
-        let colors: [Color] = [.blue, .cyan, .orange, .pink, .purple, .red, .yellow]
-        // Convert title to fixed int
-        let titleNumber = title.unicodeScalars.map { code in
-            Int(code.value)
-        }.reduce(0, +)
-        let index = titleNumber % colors.count
-        let color = colors[abs(index)]
-        // Gradient for background
-        return LinearGradient(gradient: Gradient(colors: [color.opacity(0.9), color.opacity(0.7)]), startPoint: .top, endPoint: .bottom)
+
+    var brandProfile: DeviceBrandProfile {
+        sessionModel.brandProfile
     }
-    
-    // 根据背景颜色计算 Y 轴偏移
-    var backgroundImageOffset: CGFloat {
-        let colors: [Color] = [.blue, .green, .orange, .pink, .purple, .red, .yellow]
-        let titleNumber = title.unicodeScalars.map { code in
-            Int(code.value)
-        }.reduce(0, +)
-        let index = titleNumber % colors.count
-        let colorIndex = abs(index)
-        
-        // 根据颜色索引返回不同的 Y 轴偏移值
-        switch colorIndex {
-        case 0: return -30  // blue
-        case 1: return -50  // cyan
-        case 2: return -40    // orange
-        case 3: return 10   // pink
-        case 4: return 20   // purple
-        case 5: return -15  // red
-        case 6: return 40   // yellow
-        default: return 0
+
+    /// Clean metadata subtitle showing manufacturer, market/model name, or device name.
+    var identitySubtitle: String? {
+        deviceIdentity?.summarySubtitle(excludingTitle: title)
+    }
+
+    /// Secondary device name when the user gave this session a custom alias that differs
+    /// from the device's own configured name.
+    var originalDeviceNameIfDifferent: String? {
+        guard sessionModel.isCustomNamed,
+              let devName = deviceIdentity?.resolvedDeviceName,
+              devName.caseInsensitiveCompare(title) != .orderedSame else {
+            return nil
         }
+        return devName
     }
-    
+
+    var addressDisplay: String {
+        "\(sessionModel.hostReal):\(sessionModel.port)"
+    }
+
+    var protocolDisplayName: String {
+        sessionModel.deviceType == .adb ? "ADB" : "VNC"
+    }
+
     var sessionModel: ScrcpySessionModel = ScrcpySessionModel()
-    
+
     init() {}
-    
+
     init(sessionModel: ScrcpySessionModel) {
         self.sessionModel = sessionModel
     }
 }
 
+// MARK: - Protocol Filter
+
+private enum SessionFilterOption: String, CaseIterable, Identifiable {
+    case all
+    case adb
+    case vnc
+    case tailscale
+
+    var id: String { rawValue }
+
+    var titleKey: LocalizedStringKey {
+        switch self {
+        case .all: return "All"
+        case .adb: return "ADB"
+        case .vnc: return "VNC"
+        case .tailscale: return "Tailscale"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .adb: return "smartphone"
+        case .vnc: return "desktopcomputer"
+        case .tailscale: return "network"
+        }
+    }
+
+    func matches(_ session: ScrcpySession) -> Bool {
+        switch self {
+        case .all: return true
+        case .adb: return session.sessionModel.deviceType == .adb
+        case .vnc: return session.sessionModel.deviceType == .vnc
+        case .tailscale: return session.sessionModel.useTailscale
+        }
+    }
+}
+
+// MARK: - SessionsView
+
 struct SessionsView: View {
     @Binding var savedSessions: [ScrcpySession]
     var onDeleteSession: ((UUID) -> Void)?
+    var onDeleteSessions: ((Set<UUID>) -> Void)? = nil
+    var onReorderSessions: (([UUID]) -> Void)? = nil
+    var onAssignGroup: ((String?, Set<UUID>) -> Void)? = nil
+    var onRenameGroup: ((String, String) -> Void)? = nil
+    var onClearGroup: ((String) -> Void)? = nil
     var onConnectSession: ((ScrcpySession) -> Void)?
+    var onConnectVirtualDesktop: ((ScrcpySession) -> Void)? = nil
+    var onOpenAppLauncher: ((ScrcpySession) -> Void)? = nil
     var onEditSession: ((ScrcpySession) -> Void)?
     var onDuplicateSession: ((ScrcpySession) -> Void)?
-    
+    var onCreateSession: (() -> Void)? = nil
+    var onQRPairing: (() -> Void)? = nil
+    var onOpenNearbyDevices: (() -> Void)? = nil
+    var onSaveDiscoveredDevice: ((DiscoveredADBService) -> Void)? = nil
+
+    @ObservedObject private var discoveryService = ADBDiscoveryService.shared
+    @ObservedObject private var listPrefs = SessionListPreferencesStore.shared
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @State private var searchText: String = ""
+    @State private var selectedFilter: SessionFilterOption = .all
+
     @State private var testingLatencySessionId: UUID? = nil
+    @State private var probingIdentitySessionIds: Set<UUID> = []
+    @State private var identityFeedbacks: [UUID: IdentityFeedbackBanner] = [:]
     @State private var latencyResults: [UUID: Double] = [:]
     @State private var latencyErrors: [UUID: String] = [:]
     @State private var isRefreshing: Bool = false
     @State private var showingDeleteAlert = false
     @State private var sessionToDelete: ScrcpySession? = nil
+    @State private var isManagingList: Bool = false
+    @State private var selectedSessionIds: Set<UUID> = []
+    @State private var showingBatchDeleteAlert: Bool = false
+    @State private var draggingSessionId: UUID? = nil
+    @State private var showingNewGroupAlert: Bool = false
+    @State private var newGroupTargetIds: Set<UUID> = []
+    @State private var newGroupNameDraft: String = ""
+    @State private var renamingGroupOldName: String? = nil
+    @State private var renameGroupDraft: String = ""
     @State private var showingCopyConfirmation = false
-    @State private var copiedURLScheme = ""
-    
-    // 新增状态管理变量
+    @State private var copyConfirmationTitle = ""
+    @State private var copyConfirmationMessage = ""
+
+    // Auto latency test state
     @State private var hasInitialized: Bool = false
     @State private var lastSessionsHash: Int = 0
     @State private var autoTestEnabled: Bool = true
 
-    var body: some View {
-        Group {
-            if savedSessions.isEmpty {
-                VStack {
-                    Image(systemName: "inset.filled.rectangle.badge.record")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 60, height: 60)
-                        .foregroundColor(.gray)
-                    Text("No Scrcpy Sessions")
-                        .font(.title2)
-                        .bold()
-                        .padding(2)
-                    Text("Start a new scrcpy session by tapping the + button.\nSessions will be saved here for quick access.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.init(top: 1, leading: 20, bottom: 1, trailing: 20))
-                        .multilineTextAlignment(.center)
-                }
-            } else {
-                List(savedSessions) { session in
-                    ZStack {
-                        // 背景图片和渐变色的组合
-                        ZStack {
-                            // 渐变背景色覆盖
-                            session.backgroundColor
-                                .frame(height: 110)
-                            
-                            // 设备背景图片
-                            Image(session.deviceBackgroundImageName)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(height: 110)
-                                .offset(y: session.backgroundImageOffset)
-                                .opacity(0.08)
-                                .clipped()
-                                .foregroundStyle(.clear)
-                        }
-                        .background(Color.clear)
-                        .cornerRadius(10)
-                        .overlay(
-                            // Left top corner: device type icon + title
-                            HStack(spacing: 4) {
-                                deviceTypeIcon(for: session)
-                                Text(session.title)
-                                    .font(.headline)
-                                    .bold()
-                                    .foregroundColor(.white)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(),
-                            alignment: .topLeading
-                        )
-                        .overlay(
-                            // Right bottom corner: device type text + latency test  
-                            HStack(spacing: 2) {
-                                latencyTestView(for: session)
-                            }
-                            .padding(),
-                            alignment: .topTrailing
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(Color.white.opacity(0.3), lineWidth: 0)
-                        )
-                    }
-                    .listRowInsets(EdgeInsets())
-                    .padding(8)
-                    .listRowSeparator(.hidden)
-                    .contextMenu {
-                        Button(action: {
-                            onConnectSession?(session)
-                        }) {
-                            Label("Connect Session", systemImage: "play")
-                        }
-                        Button(action: {
-                            onEditSession?(session)
-                        }) {
-                            Label("Edit Session", systemImage: "pencil")
-                        }
-                        Button(action: {
-                            onDuplicateSession?(createDuplicateSession(from: session))
-                        }) {
-                            Label("Duplicate Session", systemImage: "doc.on.doc.fill")
-                        }
-                        Button(action: {
-                            // Copy URL scheme to clipboard
-                            let urlScheme = "scrcpy2://\(session.sessionModel.id.uuidString)"
-                            UIPasteboard.general.string = urlScheme
-                            
-                            // Show confirmation feedback
-                            copiedURLScheme = urlScheme
-                            showingCopyConfirmation = true
-                        }) {
-                            Label("Copy URL Scheme", systemImage: "doc.on.doc")
-                        }
-                        Button(role: .destructive, action: {
-                            sessionToDelete = session
-                            showingDeleteAlert = true
-                        }) {
-                            Label("Delete Session", systemImage: "trash")
-                        }
-                    }
-                    .onTapGesture {
-                        onConnectSession?(session)
-                    }
-                }
-                .listStyle(.plain)
-                .padding(.horizontal, 8)
-                .safeAreaInset(edge: .top) {
-                    Color.clear.frame(height: 2)
-                }
-                .safeAreaInset(edge: .bottom) {
-                    Color.clear.frame(height: 2)
-                }
-                .ignoresSafeArea(.container, edges: [.leading, .trailing])
-                .refreshable {
-                    // 手动刷新：重置状态并重新测试所有会话
-                    await performManualRefresh()
-                }
-                .onAppear {
-                    // 智能延迟测试：只在首次加载或会话列表发生变化时进行测试
-                    let currentSessionsHash = savedSessions.map { $0.id }.hashValue
-                    
-                    // 检查是否需要触发自动测试
-                    let shouldTest = shouldTriggerAutoTest(
-                        currentHash: currentSessionsHash,
-                        hasInitialized: hasInitialized,
-                        autoTestEnabled: autoTestEnabled
-                    )
-                    
-                    if shouldTest {
-                        // 执行延迟测试
-                        performAutoLatencyTest()
-                        
-                        // 更新状态
-                        hasInitialized = true
-                        lastSessionsHash = currentSessionsHash
-                    }
-                }
-            }
+    private var availableCustomGroups: [String] {
+        SessionListOperations.availableCustomGroups(
+            in: savedSessions.map(\.sessionModel),
+            preferredOrder: listPrefs.customGroupOrder
+        )
+    }
+
+    private var filteredSessions: [ScrcpySession] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = savedSessions.filter { session in
+            guard selectedFilter.matches(session) else { return false }
+            guard !query.isEmpty else { return true }
+
+            let haystackParts: [String?] = [
+                session.title,
+                session.sessionModel.sessionName,
+                session.sessionModel.normalizedGroupName,
+                session.sessionModel.hostReal,
+                session.sessionModel.port,
+                session.protocolDisplayName,
+                session.deviceIdentity?.resolvedManufacturer,
+                session.deviceIdentity?.localizedManufacturerName,
+                session.deviceIdentity?.resolvedModelDisplay,
+                session.deviceIdentity?.model,
+                session.deviceIdentity?.resolvedDeviceName
+            ]
+            return haystackParts.compactMap { $0?.lowercased() }.contains { $0.contains(query) }
         }
-        .alert(isPresented: $showingDeleteAlert) {
-            Alert(
-                title: Text("Delete Session"),
-                message: Text("Are you sure you want to delete '\(sessionToDelete?.title ?? "")'?\n\nThis action cannot be undone."),
-                primaryButton: .destructive(Text("Delete")) {
-                    if let session = sessionToDelete {
-                        // Remove from UI immediately for responsive feedback
-                        savedSessions.removeAll { $0.id == session.id }
-                        
-                        // Then perform the backend deletion
-                        onDeleteSession?(session.id)
-                        sessionToDelete = nil
-                    }
-                },
-                secondaryButton: .cancel {
-                    sessionToDelete = nil
-                }
-            )
+        guard listPrefs.sortOrder != .custom else { return filtered }
+        let sortedModels = SessionListOperations.sorted(filtered.map(\.sessionModel), by: listPrefs.sortOrder)
+        return sortedModels.map { ScrcpySession(sessionModel: $0) }
+    }
+
+    private var groupedSections: [SessionGroupSection] {
+        SessionListOperations.groupedSections(
+            sessions: filteredSessions,
+            groupingMode: listPrefs.groupingMode,
+            customGroupOrder: listPrefs.customGroupOrder
+        )
+    }
+
+    private var availableFilters: [SessionFilterOption] {
+        var filters: [SessionFilterOption] = [.all]
+        if savedSessions.contains(where: { $0.sessionModel.deviceType == .adb }) {
+            filters.append(.adb)
         }
-        .alert("URL Scheme Copied", isPresented: $showingCopyConfirmation) {
-            Button("OK") { }
-        } message: {
-            Text("URL scheme has been copied to clipboard:\n\n\(copiedURLScheme)")
+        if savedSessions.contains(where: { $0.sessionModel.deviceType == .vnc }) {
+            filters.append(.vnc)
+        }
+        if savedSessions.contains(where: { $0.sessionModel.useTailscale }) {
+            filters.append(.tailscale)
+        }
+        return filters
+    }
+
+    private func gridColumns(for width: CGFloat) -> [GridItem] {
+        let count = IPadLayoutMetrics.sessionGridColumnCount(
+            containerWidth: width,
+            isRegularWidth: horizontalSizeClass == .regular
+        )
+        let spacing: CGFloat = horizontalSizeClass == .regular ? 16 : ScrcpyDesign.gridSpacing
+        return Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: count)
+    }
+
+    private var unsavedLANDevices: [DiscoveredADBService] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard selectedFilter == .all || selectedFilter == .adb else { return [] }
+        let devices = discoveryService.unsavedConnectableDevices(excluding: savedSessions.map(\.sessionModel))
+        guard !query.isEmpty else { return devices }
+        return devices.filter { service in
+            let parts: [String?] = [
+                service.displayTitle,
+                service.host,
+                String(service.port),
+                service.serviceName,
+                service.inferredIdentity?.resolvedManufacturer,
+                service.inferredIdentity?.resolvedModelDisplay
+            ]
+            return parts.compactMap { $0?.lowercased() }.contains { $0.contains(query) }
         }
     }
-    
-    // Create a duplicate session with a new UUID and numbered suffix
-    private func createDuplicateSession(from originalSession: ScrcpySession) -> ScrcpySession {
-        // Create a new session model based on the original
-        var newSessionModel = originalSession.sessionModel
-        newSessionModel.id = UUID() // Generate new UUID
-        
-        // Determine the base name for duplicate detection
-        let baseName: String
-        if !originalSession.sessionModel.sessionName.isEmpty {
-            // Use existing sessionName as base
-            baseName = originalSession.sessionModel.sessionName
-        } else {
-            // Use host:port combination as base name
-            baseName = "\(originalSession.sessionModel.hostReal):\(originalSession.sessionModel.port)"
-        }
-        
-        // Find the next available number suffix
-        var nextNumber = 2
-        
-        // Check existing sessions to find the highest number suffix for this base name
-        let existingSessions = savedSessions
-        
-        for session in existingSessions {
-            let sessionName = session.sessionModel.sessionName
-            let compareBaseName: String
-            
-            if !sessionName.isEmpty {
-                compareBaseName = sessionName
+
+    var body: some View {
+        ZStack {
+            Color(UIColor.systemGroupedBackground)
+                .ignoresSafeArea()
+
+            if savedSessions.isEmpty && unsavedLANDevices.isEmpty {
+                emptyStateView
             } else {
-                compareBaseName = "\(session.sessionModel.hostReal):\(session.sessionModel.port)"
+                sessionsScrollContent
             }
-            
-            // Check if this session name starts with our base name
-            if compareBaseName.hasPrefix(baseName) {
-                // Extract potential number suffix
-                if let numberSuffix = extractNumberSuffix(from: compareBaseName, withBase: baseName) {
-                    nextNumber = max(nextNumber, numberSuffix + 1)
+        }
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: Text("Search devices, models, or hosts")
+        )
+        .onAppear {
+            triggerAutoLatencyTestIfNeeded()
+        }
+        .onChange(of: savedSessions.map(\.id)) { newIds in
+            if !availableFilters.contains(selectedFilter) {
+                selectedFilter = .all
+            }
+            let validSet = Set(newIds)
+            selectedSessionIds = selectedSessionIds.intersection(validSet)
+            if savedSessions.isEmpty {
+                isManagingList = false
+            }
+            triggerAutoLatencyTestIfNeeded()
+        }
+        .alert("Delete Selected Sessions", isPresented: $showingBatchDeleteAlert) {
+            Button(
+                String(
+                    format: NSLocalizedString("Delete (%d)", comment: "Confirm batch delete button"),
+                    selectedSessionIds.count
+                ),
+                role: .destructive
+            ) {
+                let idsToDelete = selectedSessionIds
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    savedSessions.removeAll { idsToDelete.contains($0.id) }
+                    selectedSessionIds.removeAll()
+                    if savedSessions.isEmpty {
+                        isManagingList = false
+                    }
+                }
+                if let onDeleteSessions {
+                    onDeleteSessions(idsToDelete)
+                } else {
+                    for id in idsToDelete {
+                        onDeleteSession?(id)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text(String(
+                format: NSLocalizedString("Are you sure you want to delete %d selected session(s)?\n\nThis action cannot be undone.", comment: "Batch delete sessions confirmation"),
+                selectedSessionIds.count
+            ))
+        }
+        .alert("Delete Session", isPresented: $showingDeleteAlert) {
+            Button("Delete", role: .destructive) {
+                if let session = sessionToDelete {
+                    savedSessions.removeAll { $0.id == session.id }
+                    onDeleteSession?(session.id)
+                    sessionToDelete = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                sessionToDelete = nil
+            }
+        } message: {
+            Text(String(
+                format: NSLocalizedString("Are you sure you want to delete '%@'?\n\nThis action cannot be undone.", comment: "Delete session confirmation"),
+                sessionToDelete?.title ?? ""
+            ))
+        }
+        .alert("New Group", isPresented: $showingNewGroupAlert) {
+            TextField("Group name (e.g. Daily Phones)", text: $newGroupNameDraft)
+            Button("Save") {
+                let trimmed = newGroupNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    assignGroupToSessions(trimmed, ids: newGroupTargetIds)
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        listPrefs.groupingMode = .customGroup
+                    }
+                }
+                newGroupNameDraft = ""
+                newGroupTargetIds = []
+            }
+            Button("Cancel", role: .cancel) {
+                newGroupNameDraft = ""
+                newGroupTargetIds = []
+            }
+        } message: {
+            Text("Enter a group name to organize the selected device(s).")
+        }
+        .alert("Rename Group", isPresented: Binding(
+            get: { renamingGroupOldName != nil },
+            set: { if !$0 { renamingGroupOldName = nil } }
+        )) {
+            TextField("Group name", text: $renameGroupDraft)
+            Button("Save") {
+                let trimmed = renameGroupDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let oldName = renamingGroupOldName, !trimmed.isEmpty, oldName != trimmed {
+                    renameCustomGroup(from: oldName, to: trimmed)
+                }
+                renamingGroupOldName = nil
+                renameGroupDraft = ""
+            }
+            Button("Cancel", role: .cancel) {
+                renamingGroupOldName = nil
+                renameGroupDraft = ""
+            }
+        } message: {
+            Text("Rename this device group.")
+        }
+        .alert(copyConfirmationTitle, isPresented: $showingCopyConfirmation) {
+            Button("OK") { }
+        } message: {
+            Text(copyConfirmationMessage)
+        }
+    }
+
+    // MARK: - Main Scroll Content
+
+    private var shouldShowDiscoveryBanner: Bool {
+        discoveryService.isScanningLAN ||
+        discoveryService.recentAutoAddedMessage != nil ||
+        !discoveryService.pairingServices.isEmpty
+    }
+
+    private var sessionsScrollContent: some View {
+        GeometryReader { geometry in
+            let isRegular = horizontalSizeClass == .regular
+            let hPadding = IPadLayoutMetrics.pageHorizontalPadding(isRegularWidth: isRegular)
+            let effectiveWidth = min(geometry.size.width, IPadLayoutMetrics.maxGridContainerWidth) - hPadding * 2
+            let columns = gridColumns(for: max(320, effectiveWidth))
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: isRegular ? 16 : 14) {
+                    if shouldShowDiscoveryBanner && !isManagingList {
+                        discoveryStatusBanner
+                    }
+
+                    if isManagingList {
+                        batchManagementBar
+                    } else {
+                        listControlsToolbarRow
+                    }
+
+                    // Dedicated LAN Devices section (never auto-saved; tap connects, long-press saves)
+                    if !isManagingList && !unsavedLANDevices.isEmpty {
+                        lanDevicesSection(columns: columns, isRegular: isRegular)
+                    }
+
+                    if savedSessions.isEmpty {
+                        savedListCompactEmptyHint
+                    } else if filteredSessions.isEmpty {
+                        filteredEmptyView
+                    } else {
+                        let sections = groupedSections
+                        let customGroupNames = sections.filter(\.isCustomGroup).map(\.title)
+                        VStack(alignment: .leading, spacing: isRegular ? 20 : 16) {
+                            ForEach(sections) { section in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    if listPrefs.groupingMode != .none {
+                                        groupSectionHeader(section: section, activeCustomGroupNames: customGroupNames)
+                                    }
+
+                                    if listPrefs.groupingMode == .none || !listPrefs.collapsedGroupIDs.contains(section.id) {
+                                        let sectionIds = section.sessions.map(\.id)
+                                        LazyVGrid(columns: columns, spacing: isRegular ? 16 : ScrcpyDesign.gridSpacing) {
+                                            ForEach(Array(section.sessions.enumerated()), id: \.element.id) { index, session in
+                                                SessionHomeCardView(
+                                                    session: session,
+                                                    latencyMs: latencyResults[session.id],
+                                                    hasLatencyError: latencyErrors[session.id] != nil,
+                                                    isTestingLatency: testingLatencySessionId == session.id,
+                                                    isProbingIdentity: probingIdentitySessionIds.contains(session.id),
+                                                    identityFeedback: identityFeedbacks[session.id],
+                                                    isManagingList: isManagingList,
+                                                    isSelected: selectedSessionIds.contains(session.id),
+                                                    canMoveEarlier: index > 0,
+                                                    canMoveLater: index < sectionIds.count - 1,
+                                                    availableCustomGroups: availableCustomGroups,
+                                                    onToggleSelect: {
+                                                        ScrcpyHaptics.selectionChanged()
+                                                        if selectedSessionIds.contains(session.id) {
+                                                            selectedSessionIds.remove(session.id)
+                                                        } else {
+                                                            selectedSessionIds.insert(session.id)
+                                                        }
+                                                    },
+                                                    onMoveTop: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        moveSessionWithinSection(id: session.id, sectionIds: sectionIds, by: Int.min)
+                                                    },
+                                                    onMoveEarlier: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        moveSessionWithinSection(id: session.id, sectionIds: sectionIds, by: -1)
+                                                    },
+                                                    onMoveLater: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        moveSessionWithinSection(id: session.id, sectionIds: sectionIds, by: 1)
+                                                    },
+                                                    onAssignGroup: { group in
+                                                        ScrcpyHaptics.selectionChanged()
+                                                        assignGroupToSessions(group, ids: [session.id])
+                                                    },
+                                                    onCreateNewGroupForSession: {
+                                                        newGroupTargetIds = [session.id]
+                                                        newGroupNameDraft = ""
+                                                        showingNewGroupAlert = true
+                                                    },
+                                                    onEnterManageMode: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                                            isManagingList = true
+                                                            selectedSessionIds = [session.id]
+                                                        }
+                                                    },
+                                                    onConnect: {
+                                                        onConnectSession?(session)
+                                                    },
+                                                    onConnectVirtualDesktop: {
+                                                        onConnectVirtualDesktop?(session)
+                                                    },
+                                                    onOpenAppLauncher: {
+                                                        onOpenAppLauncher?(session)
+                                                    },
+                                                    onTapLatency: {
+                                                        guard testingLatencySessionId == nil else { return }
+                                                        ScrcpyHaptics.lightImpact()
+                                                        testLatency(for: session)
+                                                    },
+                                                    onEdit: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        onEditSession?(session)
+                                                    },
+                                                    onRefreshIdentity: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        refreshDeviceIdentity(for: session)
+                                                    },
+                                                    onDismissFeedback: {
+                                                        withAnimation(.easeOut(duration: 0.2)) {
+                                                            identityFeedbacks.removeValue(forKey: session.id)
+                                                        }
+                                                    },
+                                                    onCopyAddress: {
+                                                        copyAddress(for: session)
+                                                    },
+                                                    onDuplicate: {
+                                                        ScrcpyHaptics.lightImpact()
+                                                        onDuplicateSession?(createDuplicateSession(from: session))
+                                                    },
+                                                    onCopyURLScheme: {
+                                                        copyURLScheme(for: session)
+                                                    },
+                                                    onDelete: {
+                                                        sessionToDelete = session
+                                                        showingDeleteAlert = true
+                                                    }
+                                                )
+                                                .onDrag {
+                                                    guard isManagingList else { return NSItemProvider() }
+                                                    draggingSessionId = session.id
+                                                    return NSItemProvider(object: session.id.uuidString as NSString)
+                                                }
+                                                .onDrop(
+                                                    of: [UTType.plainText],
+                                                    delegate: SessionReorderDropDelegate(
+                                                        targetSessionId: session.id,
+                                                        isEnabled: isManagingList,
+                                                        draggingSessionId: $draggingSessionId,
+                                                        onMove: { sourceId, targetId in
+                                                            moveSession(sourceId: sourceId, toTargetId: targetId)
+                                                        }
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, hPadding)
+                .padding(.top, isRegular ? 12 : 8)
+                .padding(.bottom, 28)
+                .frame(maxWidth: IPadLayoutMetrics.maxGridContainerWidth)
+                .frame(maxWidth: .infinity)
+            }
+            .refreshable {
+                await performManualRefresh()
+            }
+        }
+    }
+
+    // MARK: - List Controls (Filters + Grouping + Sort + Multi-Select Management)
+
+    private var listControlsToolbarRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if availableFilters.count > 2 {
+                filterStrip
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // Grouping mode picker
+                    Menu {
+                        ForEach(SessionListGroupingMode.allCases) { mode in
+                            Button {
+                                ScrcpyHaptics.selectionChanged()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    listPrefs.groupingMode = mode
+                                }
+                            } label: {
+                                HStack {
+                                    Label(mode.localizedTitle, systemImage: mode.symbolName)
+                                    if listPrefs.groupingMode == mode {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: listPrefs.groupingMode == .none ? "folder" : "folder.fill")
+                                .font(.caption.weight(.semibold))
+                            Text(listPrefs.groupingMode.shortBadgeTitle)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(listPrefs.groupingMode == .none ? .primary : .white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(
+                            tint: listPrefs.groupingMode == .none ? nil : .accentColor,
+                            interactive: true
+                        )
+                    }
+
+                    // Dynamic Sort mode picker (Custom / Recently Connected / Name / Protocol / Host)
+                    Menu {
+                        ForEach(SessionListSortOrder.allCases) { order in
+                            Button {
+                                ScrcpyHaptics.selectionChanged()
+                                selectSortMode(order)
+                            } label: {
+                                HStack {
+                                    Label(order.localizedTitle, systemImage: order.symbolName)
+                                    if listPrefs.sortOrder == order {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            enterCustomReorderMode()
+                        } label: {
+                            Label("Custom Order (Drag / Move)", systemImage: "arrow.up.and.down.text.horizontal")
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.caption.weight(.semibold))
+                            Text(listPrefs.sortOrder.shortBadgeTitle)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(listPrefs.sortOrder == .recentConnected ? .white : .primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(
+                            tint: listPrefs.sortOrder == .recentConnected ? .teal : nil,
+                            interactive: true
+                        )
+                    }
+
+                    // Multi-select & Reorder mode entry
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            selectedSessionIds.removeAll()
+                            isManagingList = true
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.caption.weight(.semibold))
+                            Text("Select")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private var batchManagementBar: some View {
+        let visibleIds = Set(filteredSessions.map(\.id))
+        let allVisibleSelected = !visibleIds.isEmpty && visibleIds.isSubset(of: selectedSessionIds)
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    ScrcpyHaptics.selectionChanged()
+                    if allVisibleSelected {
+                        selectedSessionIds.subtract(visibleIds)
+                    } else {
+                        selectedSessionIds.formUnion(visibleIds)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: allVisibleSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(allVisibleSelected ? .accentColor : .secondary)
+                        Text(allVisibleSelected ? "Deselect All" : "Select All")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .adaptiveGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                // Batch assign group menu
+                Menu {
+                    if !availableCustomGroups.isEmpty {
+                        ForEach(availableCustomGroups, id: \.self) { group in
+                            Button {
+                                ScrcpyHaptics.selectionChanged()
+                                assignGroupToSessions(group, ids: selectedSessionIds)
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    listPrefs.groupingMode = .customGroup
+                                }
+                            } label: {
+                                Label(group, systemImage: "folder.fill")
+                            }
+                        }
+                        Divider()
+                    }
+                    Button {
+                        newGroupTargetIds = selectedSessionIds
+                        newGroupNameDraft = ""
+                        showingNewGroupAlert = true
+                    } label: {
+                        Label("New Group...", systemImage: "folder.badge.plus")
+                    }
+                    Button(role: .destructive) {
+                        ScrcpyHaptics.selectionChanged()
+                        assignGroupToSessions(nil, ids: selectedSessionIds)
+                    } label: {
+                        Label("Remove from Group", systemImage: "folder.badge.minus")
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.caption.weight(.semibold))
+                        Text("Group")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundColor(selectedSessionIds.isEmpty ? .secondary : .accentColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .adaptiveGlassCapsule(interactive: true)
+                }
+                .disabled(selectedSessionIds.isEmpty)
+
+                Button {
+                    ScrcpyHaptics.mediumImpact()
+                    showingBatchDeleteAlert = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "trash.fill")
+                            .font(.caption.weight(.semibold))
+                        Text(
+                            selectedSessionIds.isEmpty
+                                ? NSLocalizedString("Delete", comment: "Delete button")
+                                : String(format: NSLocalizedString("Delete (%d)", comment: "Delete selected count button"), selectedSessionIds.count)
+                        )
+                        .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundColor(selectedSessionIds.isEmpty ? .secondary : .white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule()
+                            .fill(selectedSessionIds.isEmpty ? Color(UIColor.tertiarySystemFill) : Color.red)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedSessionIds.isEmpty)
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        isManagingList = false
+                        selectedSessionIds.removeAll()
+                        draggingSessionId = nil
+                    }
+                } label: {
+                    Text("Done")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .adaptiveGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func groupSectionHeader(section: SessionGroupSection, activeCustomGroupNames: [String]) -> some View {
+        let isCollapsed = listPrefs.collapsedGroupIDs.contains(section.id)
+        let customIdx = activeCustomGroupNames.firstIndex(of: section.title)
+
+        HStack(spacing: 8) {
+            Button {
+                ScrcpyHaptics.selectionChanged()
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                    listPrefs.toggleCollapsed(groupID: section.id)
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 12)
+
+                    Image(systemName: section.symbolName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(section.isUngroupedBucket ? .secondary : .accentColor)
+
+                    Text(section.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+
+                    Text("\(section.sessions.count)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color(UIColor.tertiarySystemFill)))
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            if section.isCustomGroup {
+                if isManagingList, let idx = customIdx {
+                    HStack(spacing: 4) {
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                listPrefs.moveCustomGroup(section.title, by: -1, activeGroupNames: activeCustomGroupNames)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(idx > 0 ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 26, height: 26)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(idx <= 0)
+
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                listPrefs.moveCustomGroup(section.title, by: 1, activeGroupNames: activeCustomGroupNames)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(idx < activeCustomGroupNames.count - 1 ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 26, height: 26)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(idx >= activeCustomGroupNames.count - 1)
+                    }
+                }
+
+                Menu {
+                    Button {
+                        renamingGroupOldName = section.title
+                        renameGroupDraft = section.title
+                    } label: {
+                        Label("Rename Group", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        ScrcpyHaptics.lightImpact()
+                        clearCustomGroup(section.title)
+                    } label: {
+                        Label("Ungroup Devices", systemImage: "folder.badge.minus")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 28, height: 26)
                 }
             }
         }
-        
-        // Set the new sessionName with number suffix
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    private func selectSortMode(_ order: SessionListSortOrder) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            listPrefs.sortOrder = order
+        }
+    }
+
+    private func enterCustomReorderMode() {
+        // Materialize current display order into savedSessions before switching to .custom
+        // so dragging/moving starts smoothly from what the user currently sees.
+        if listPrefs.sortOrder != .custom {
+            let materialized = SessionListOperations.sorted(savedSessions.map(\.sessionModel), by: listPrefs.sortOrder)
+            savedSessions = materialized.map { ScrcpySession(sessionModel: $0) }
+            onReorderSessions?(materialized.map(\.id))
+            listPrefs.sortOrder = .custom
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            isManagingList = true
+        }
+    }
+
+    private func ensureCustomOrderMaterialized() {
+        guard listPrefs.sortOrder != .custom else { return }
+        let materialized = SessionListOperations.sorted(savedSessions.map(\.sessionModel), by: listPrefs.sortOrder)
+        savedSessions = materialized.map { ScrcpySession(sessionModel: $0) }
+        listPrefs.sortOrder = .custom
+    }
+
+    private func moveSessionWithinSection(id: UUID, sectionIds: [UUID], by delta: Int) {
+        ensureCustomOrderMaterialized()
+        guard let localIdx = sectionIds.firstIndex(of: id) else { return }
+        let targetLocalIdx: Int = (delta == Int.min)
+            ? 0
+            : max(0, min(sectionIds.count - 1, localIdx + delta))
+        guard targetLocalIdx != localIdx else { return }
+        let targetId = sectionIds[targetLocalIdx]
+        moveSession(sourceId: id, toTargetId: targetId)
+    }
+
+    private func moveSession(sourceId: UUID, toTargetId targetId: UUID) {
+        ensureCustomOrderMaterialized()
+        let models = savedSessions.map(\.sessionModel)
+        let reordered = SessionListOperations.moving(sourceId: sourceId, toTargetId: targetId, in: models)
+        let orderedIds = reordered.map(\.id)
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            savedSessions = reordered.map { ScrcpySession(sessionModel: $0) }
+        }
+        onReorderSessions?(orderedIds)
+    }
+
+    private func assignGroupToSessions(_ groupName: String?, ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let models = savedSessions.map(\.sessionModel)
+        let updated = SessionListOperations.assigningGroup(groupName, to: ids, in: models)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            savedSessions = updated.map { ScrcpySession(sessionModel: $0) }
+        }
+        if let onAssignGroup {
+            onAssignGroup(groupName, ids)
+        } else {
+            SessionManager.shared.assignGroup(groupName, to: ids)
+        }
+    }
+
+    private func renameCustomGroup(from oldName: String, to newName: String) {
+        let models = savedSessions.map(\.sessionModel)
+        let updated = SessionListOperations.renamingGroup(from: oldName, to: newName, in: models)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            savedSessions = updated.map { ScrcpySession(sessionModel: $0) }
+        }
+        if let onRenameGroup {
+            onRenameGroup(oldName, newName)
+        } else {
+            SessionManager.shared.renameGroup(from: oldName, to: newName)
+        }
+    }
+
+    private func clearCustomGroup(_ groupName: String) {
+        let models = savedSessions.map(\.sessionModel)
+        let updated = SessionListOperations.clearingGroup(groupName, in: models)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            savedSessions = updated.map { ScrcpySession(sessionModel: $0) }
+        }
+        if let onClearGroup {
+            onClearGroup(groupName)
+        } else {
+            SessionManager.shared.clearGroup(groupName)
+        }
+    }
+
+    // MARK: - Filter Strip
+
+    private var filterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(availableFilters) { option in
+                        let isSelected = selectedFilter == option
+                        Button {
+                            ScrcpyHaptics.selectionChanged()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                selectedFilter = option
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: option.symbolName)
+                                    .font(.caption.weight(.semibold))
+                                Text(option.titleKey)
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundColor(isSelected ? .white : .primary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                            .adaptiveGlassCapsule(
+                                tint: isSelected ? .accentColor : nil,
+                                interactive: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .adaptivePointerHover(.highlight)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    // MARK: - Discovery Status Banner
+
+    private var discoveryStatusBanner: some View {
+        Button {
+            ScrcpyHaptics.lightImpact()
+            onOpenNearbyDevices?()
+        } label: {
+            HStack(spacing: 10) {
+                if discoveryService.isScanningLAN {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if discoveryService.recentAutoAddedMessage != nil {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.green)
+                } else {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    if let bannerMsg = discoveryService.recentAutoAddedMessage {
+                        Text(bannerMsg)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                    } else if discoveryService.isScanningLAN {
+                        Text("Scanning local Wi-Fi for ADB devices...")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                    } else if !discoveryService.pairingServices.isEmpty {
+                        Text(String(
+                            format: NSLocalizedString("%d Android device(s) waiting to pair nearby", comment: "Home banner: nearby pairing devices"),
+                            discoveryService.pairingServices.count
+                        ))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    }
+
+                    Text("Tap to view nearby devices or pair with QR code")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if discoveryService.recentAutoAddedMessage != nil {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        discoveryService.dismissAutoAddedBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.secondary)
+                            .padding(6)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .adaptiveGlassRounded(cornerRadius: 16, tint: nil, interactive: true)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Dedicated Unsaved LAN Devices Section
+
+    private func lanDevicesSection(columns: [GridItem], isRegular: Bool) -> some View {
+        let devices = unsavedLANDevices
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label {
+                    Text(NSLocalizedString("LAN Devices", comment: "Home section header for discovered unsaved LAN ADB devices"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                } icon: {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.teal)
+                }
+
+                Text("\(devices.count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundColor(.teal)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.teal.opacity(0.14), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Text(NSLocalizedString("Long-press to save", comment: "Short hint for LAN devices section"))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    discoveryService.triggerManualFullScan()
+                } label: {
+                    if discoveryService.isScanningLAN {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.teal)
+                    }
+                }
+                .buttonStyle(.plain)
+                .frame(width: 24, height: 24)
+                .accessibilityLabel(Text(NSLocalizedString("Rescan", comment: "Rescan LAN devices")))
+            }
+
+            LazyVGrid(columns: columns, spacing: isRegular ? 14 : ScrcpyDesign.gridSpacing) {
+                ForEach(devices) { service in
+                    lanDeviceCard(for: service)
+                }
+            }
+        }
+    }
+
+    private func lanDeviceCard(for service: DiscoveredADBService) -> some View {
+        let brand = DeviceIdentityResolver.brandProfile(
+            for: service.inferredIdentity?.resolvedManufacturer,
+            deviceType: .adb
+        )
+        let extraCount = service.alternateEndpoints.count
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ManufacturerLogoBadgeView(
+                    brandProfile: brand,
+                    size: 40,
+                    cornerRadius: 11
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(service.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        Text(service.endpointDisplay)
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        if extraCount > 0 {
+                            Text("+\(extraCount)")
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundColor(.teal)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.teal.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                MetadataCapsuleTag(service.kind.localizedBadgeTitle, tint: .teal)
+            }
+
+            HStack(spacing: 8) {
+                if let serial = DeviceIdentityResolver.extractADBGUIDSerial(from: service.adbGUID ?? service.serviceName) {
+                    Text("ID: \(serial.prefix(8))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(NSLocalizedString("Temporary (not saved)", comment: "Unsaved LAN device indicator"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    ScrcpyHaptics.mediumImpact()
+                    let tempModel = discoveryService.makeTemporarySession(for: service)
+                    onConnectSession?(ScrcpySession(sessionModel: tempModel))
+                } label: {
+                    Label(LocalizedStringKey("Connect"), systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                }
+                .adaptiveProminentCapsuleButton(tint: brand.accentColor)
+                .adaptivePointerHover(.highlight)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.teal.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onTapGesture {
+            ScrcpyHaptics.mediumImpact()
+            let tempModel = discoveryService.makeTemporarySession(for: service)
+            onConnectSession?(ScrcpySession(sessionModel: tempModel))
+        }
+        .contextMenu {
+            Button {
+                ScrcpyHaptics.mediumImpact()
+                let tempModel = discoveryService.makeTemporarySession(for: service)
+                onConnectSession?(ScrcpySession(sessionModel: tempModel))
+            } label: {
+                Label("Connect", systemImage: "play.fill")
+            }
+
+            Button {
+                ScrcpyHaptics.lightImpact()
+                let tempModel = discoveryService.makeTemporarySession(for: service)
+                onOpenAppLauncher?(ScrcpySession(sessionModel: tempModel))
+            } label: {
+                Label(NSLocalizedString("Apps & Multi-Window", comment: "Open app launcher"), systemImage: "square.grid.2x2")
+            }
+
+            Button {
+                ScrcpyHaptics.lightImpact()
+                let tempModel = discoveryService.makeTemporarySession(for: service)
+                onConnectVirtualDesktop?(ScrcpySession(sessionModel: tempModel))
+            } label: {
+                Label(NSLocalizedString("Open in Virtual Desktop (DeX)", comment: "Open in virtual desktop"), systemImage: "macwindow.on.rectangle")
+            }
+
+            Divider()
+
+            Button {
+                ScrcpyHaptics.mediumImpact()
+                if let onSaveDiscoveredDevice {
+                    onSaveDiscoveredDevice(service)
+                } else {
+                    _ = discoveryService.saveDiscoveredServiceToList(service)
+                }
+            } label: {
+                Label(NSLocalizedString("Save to List", comment: "Save LAN device to persistent list"), systemImage: "bookmark.fill")
+            }
+
+            Button {
+                UIPasteboard.general.string = service.endpointDisplay
+                ScrcpyHaptics.lightImpact()
+            } label: {
+                Label("Copy Address", systemImage: "doc.on.doc")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                ScrcpyHaptics.lightImpact()
+                discoveryService.ignoreDiscoveredService(service)
+            } label: {
+                Label(NSLocalizedString("Hide Device", comment: "Hide discovered LAN device"), systemImage: "eye.slash")
+            }
+        }
+    }
+
+    private var savedListCompactEmptyHint: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "bookmark")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            Text(NSLocalizedString("No saved devices yet. Long-press any LAN device above and choose \"Save to List\" to keep its configuration.", comment: "Compact hint when only unsaved LAN devices exist"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
+        )
+    }
+
+    // MARK: - Empty States
+
+    private var emptyStateView: some View {
+        VStack(spacing: 20) {
+            ZStack {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.22), Color.cyan.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 92, height: 92)
+                Image(systemName: discoveryService.isScanningLAN ? "antenna.radiowaves.left.and.right" : "qrcode.viewfinder")
+                    .font(.system(size: 38, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            VStack(spacing: 8) {
+                Text("No Scrcpy Sessions")
+                    .font(.title2.weight(.bold))
+                    .foregroundColor(.primary)
+                Text("Pair your Android phone with a QR code or scan your Wi-Fi network to add ADB devices automatically — no manual IP entry required.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+            }
+            .padding(.horizontal, 20)
+
+            if discoveryService.isScanningLAN {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning local Wi-Fi for ADB devices...")
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .adaptiveGlassCapsule()
+            }
+
+            VStack(spacing: 10) {
+                if let onQRPairing = onQRPairing {
+                    Button {
+                        ScrcpyHaptics.mediumImpact()
+                        onQRPairing()
+                    } label: {
+                        Label("QR Code Pairing", systemImage: "qrcode.viewfinder")
+                            .font(.headline)
+                            .frame(maxWidth: 260)
+                            .padding(.vertical, 4)
+                    }
+                    .adaptiveProminentCapsuleButton()
+                    .controlSize(.large)
+                }
+
+                Button {
+                    ScrcpyHaptics.lightImpact()
+                    discoveryService.triggerManualFullScan()
+                    onOpenNearbyDevices?()
+                } label: {
+                    Label("Scan Nearby Devices", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: 260)
+                        .padding(.vertical, 4)
+                }
+                .adaptiveGlassCapsuleButton()
+                .controlSize(.large)
+
+                if let onCreateSession = onCreateSession {
+                    Button {
+                        ScrcpyHaptics.lightImpact()
+                        onCreateSession()
+                    } label: {
+                        Label("Add Manually", systemImage: "plus")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .padding(.top, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(28)
+        .frame(maxWidth: 420)
+    }
+
+    private var filteredEmptyView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 32, weight: .medium))
+                .foregroundColor(.secondary)
+            Text("No Matching Devices")
+                .font(.headline)
+            Text("Try adjusting your search or protocol filter.")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            Button("Reset Filters") {
+                ScrcpyHaptics.lightImpact()
+                withAnimation {
+                    searchText = ""
+                    selectedFilter = .all
+                }
+            }
+            .adaptiveGlassCapsuleButton()
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 52)
+    }
+
+    // MARK: - Actions & Clipboard Helpers
+
+    private func refreshDeviceIdentity(for session: ScrcpySession) {
+        let sessionId = session.id
+        guard !probingIdentitySessionIds.contains(sessionId) else { return }
+
+        withAnimation(.easeInOut(duration: 0.18)) {
+            probingIdentitySessionIds.insert(sessionId)
+            identityFeedbacks.removeValue(forKey: sessionId)
+        }
+
+        DeviceIdentityProbeService.shared.refreshIdentityWithOutcome(for: session.sessionModel) { outcome in
+            let feedback: IdentityFeedbackBanner
+            switch outcome {
+            case .success(let identity):
+                let summary = identity.summarySubtitle() ?? identity.resolvedDeviceName ?? identity.resolvedModelDisplay ?? session.addressDisplay
+                let text = String(
+                    format: NSLocalizedString("Identified: %@", comment: "Device identity probe succeeded banner"),
+                    summary
+                )
+                feedback = IdentityFeedbackBanner(isSuccess: true, message: text)
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.success)
+
+                // Immediately reflect updated identity in the bound array as well
+                if let idx = savedSessions.firstIndex(where: { $0.id == sessionId }) {
+                    var updated = savedSessions[idx]
+                    updated.sessionModel.deviceIdentity = updated.sessionModel.deviceIdentity?.merged(with: identity) ?? identity
+                    savedSessions[idx] = updated
+                }
+
+            case .failure(let reason):
+                feedback = IdentityFeedbackBanner(isSuccess: false, message: reason.localizedMessage)
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(.warning)
+            }
+
+            withAnimation(.easeInOut(duration: 0.22)) {
+                probingIdentitySessionIds.remove(sessionId)
+                identityFeedbacks[sessionId] = feedback
+            }
+
+            let token = feedback.id
+            let dismissDelay: TimeInterval = feedback.isSuccess ? 4.0 : 6.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + dismissDelay) {
+                if identityFeedbacks[sessionId]?.id == token {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        identityFeedbacks.removeValue(forKey: sessionId)
+                    }
+                }
+            }
+        }
+    }
+
+    private func copyAddress(for session: ScrcpySession) {
+        ScrcpyHaptics.lightImpact()
+        UIPasteboard.general.string = session.addressDisplay
+        copyConfirmationTitle = NSLocalizedString("Address Copied", comment: "Address copied alert title")
+        copyConfirmationMessage = String(
+            format: NSLocalizedString("Device address copied to clipboard:\n\n%@", comment: "Address copied alert body"),
+            session.addressDisplay
+        )
+        showingCopyConfirmation = true
+    }
+
+    private func copyURLScheme(for session: ScrcpySession) {
+        ScrcpyHaptics.lightImpact()
+        let urlScheme = "scrcpy2://\(session.sessionModel.id.uuidString)"
+        UIPasteboard.general.string = urlScheme
+        copyConfirmationTitle = NSLocalizedString("URL Scheme Copied", comment: "URL scheme copied alert title")
+        copyConfirmationMessage = String(
+            format: NSLocalizedString("URL scheme has been copied to clipboard:\n\n%@", comment: "URL scheme copied message"),
+            urlScheme
+        )
+        showingCopyConfirmation = true
+    }
+
+    // MARK: - Duplicate Session
+
+    private func createDuplicateSession(from originalSession: ScrcpySession) -> ScrcpySession {
+        let source = originalSession.sessionModel
+        let newSessionModel = ScrcpySessionModel(host: source.host, port: source.port, sessionName: source.sessionName)
+        newSessionModel.id = UUID()
+        newSessionModel.deviceId = UUID()
+        newSessionModel.useTailscale = source.useTailscale
+        newSessionModel.vncOptions = source.vncOptions
+        newSessionModel.adbOptions = source.adbOptions
+        newSessionModel.deviceIdentity = source.deviceIdentity
+        newSessionModel.hasCustomSessionName = true
+
+        let baseName: String
+        if !source.sessionName.isEmpty {
+            baseName = source.sessionName
+        } else {
+            baseName = originalSession.title
+        }
+
+        var nextNumber = 2
+        for session in savedSessions {
+            let compareBaseName = !session.sessionModel.sessionName.isEmpty
+                ? session.sessionModel.sessionName
+                : session.title
+            if compareBaseName.hasPrefix(baseName),
+               let numberSuffix = extractNumberSuffix(from: compareBaseName, withBase: baseName) {
+                nextNumber = max(nextNumber, numberSuffix + 1)
+            }
+        }
+
         if extractNumberSuffix(from: baseName, withBase: baseName) != nil {
-            // If the base name already has a number, replace it
             let nameWithoutSuffix = removeNumberSuffix(from: baseName)
             newSessionModel.sessionName = "\(nameWithoutSuffix) \(nextNumber)"
         } else {
-            // Add new number suffix to the base name
             newSessionModel.sessionName = "\(baseName) \(nextNumber)"
         }
-        
+
         return ScrcpySession(sessionModel: newSessionModel)
     }
-    
-    // Extract number suffix from name string, considering the base name
+
     private func extractNumberSuffix(from name: String, withBase baseName: String) -> Int? {
-        // Remove the base name and check what's left
         if name.hasPrefix(baseName) {
             let remainder = String(name.dropFirst(baseName.count)).trimmingCharacters(in: .whitespaces)
             if let number = Int(remainder) {
                 return number
             }
         }
-        
-        // Fallback to the original logic
         let components = name.trimmingCharacters(in: .whitespaces).components(separatedBy: " ")
         if let lastComponent = components.last,
            let number = Int(lastComponent),
@@ -336,8 +1529,7 @@ struct SessionsView: View {
         }
         return nil
     }
-    
-    // Remove number suffix from name string (e.g., "host 2" returns "host")
+
     private func removeNumberSuffix(from name: String) -> String {
         let components = name.trimmingCharacters(in: .whitespaces).components(separatedBy: " ")
         if components.count > 1,
@@ -347,172 +1539,98 @@ struct SessionsView: View {
         }
         return name
     }
-    
-    // Test sessions one by one with a delay between each test
+
+    // MARK: - Latency Testing
+
+    private func triggerAutoLatencyTestIfNeeded() {
+        let currentSessionsHash = savedSessions.map { $0.id }.hashValue
+        let shouldTest = shouldTriggerAutoTest(
+            currentHash: currentSessionsHash,
+            hasInitialized: hasInitialized,
+            autoTestEnabled: autoTestEnabled
+        )
+        if shouldTest {
+            performAutoLatencyTest()
+            hasInitialized = true
+            lastSessionsHash = currentSessionsHash
+        }
+    }
+
     private func testSessionsSequentially(sessions: [ScrcpySession], index: Int = 0) {
         guard index < sessions.count else { return }
-        
-        // Check if any latency test is already in progress
+
         if testingLatencySessionId != nil {
-            // Try again after a delay
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 testSessionsSequentially(sessions: sessions, index: index)
             }
             return
         }
-        
+
         let session = sessions[index]
-        
-        // Skip auto-testing for Tailscale sessions
         if !session.sessionModel.useTailscale {
             testLatency(for: session)
         }
-        
-        // Schedule next test with delay
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             testSessionsSequentially(sessions: sessions, index: index + 1)
         }
     }
-    
-    @ViewBuilder
-    private func latencyTestView(for session: ScrcpySession) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: "wifi")
-                .foregroundColor(.white)
-                .font(.system(size: 12))
-            if testingLatencySessionId == session.id {
-                // Replace spinner with dots animation
-                DotLoadingView()
-                    .frame(width: 24, height: 12)
-            } else if let latency = latencyResults[session.id] {
-                // Show latency result with color and icon based on value
-                HStack(spacing: 2) {
-                    Text("\(Int(latency))ms")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(latencyColor(for: latency))
 
-                    Image(systemName: latencyIcon(for: latency))
-                        .font(.system(size: 8))
-                        .foregroundColor(latencyColor(for: latency))
-                }
-            } else if latencyErrors[session.id] != nil {
-                // Show error icon
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundColor(.yellow)
-                    .font(.system(size: 12))
-            } else if session.sessionModel.useTailscale {
-                // Show "~" for Tailscale sessions that haven't been tested
-                Text("Tailscale")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.white.opacity(0.8))
-            }
-        }
-        .padding(5)
-        .padding(.horizontal, 8)
-        .background(Color.black.opacity(0.6))
-        .cornerRadius(15)
-        .padding(.horizontal, 0)
-        .frame(height: 30)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard testingLatencySessionId == nil else { return }
-            testLatency(for: session)
-        }
-    }
-    
     private func testLatency(for session: ScrcpySession) {
-        // Clear previous results for this session
         latencyResults[session.id] = nil
         latencyErrors[session.id] = nil
-        
-        // Set testing state
         testingLatencySessionId = session.id
-        
-        // For Tailscale sessions, get connection info first
+
         if session.sessionModel.useTailscale {
-            // Check if Tailscale configuration is valid
             guard TailscaleManager.shared.isConfigurationValid() else {
-                latencyErrors[session.id] = "Tailscale not configured. Please set Auth Key in Settings."
+                latencyErrors[session.id] = NSLocalizedString("Tailscale not configured. Please set Auth Key in Settings.", comment: "Latency test error")
                 testingLatencySessionId = nil
                 return
             }
-            
+
             Task {
                 guard let connectionInfo = await SessionNetworking.shared.getConnectionInfo(for: session.sessionModel) else {
                     await MainActor.run {
-                        // Provide more specific error message based on Tailscale status
                         let manager = TailscaleManager.shared
                         if !manager.isConfigurationValid() {
-                            latencyErrors[session.id] = "Tailscale configuration invalid"
+                            latencyErrors[session.id] = NSLocalizedString("Tailscale configuration invalid", comment: "Latency test error")
                         } else if let lastError = manager.getLastError() {
-                            latencyErrors[session.id] = "Tailscale error: \(lastError)"
+                            latencyErrors[session.id] = String(format: NSLocalizedString("Tailscale error: %@", comment: "Tailscale error"), lastError)
                         } else {
-                            latencyErrors[session.id] = "Failed to setup Tailscale connection"
+                            latencyErrors[session.id] = NSLocalizedString("Failed to setup Tailscale connection", comment: "Latency test error")
                         }
                         testingLatencySessionId = nil
                     }
                     return
                 }
-                
-                // Test latency using the proxied connection
                 await testLatencyWithConnectionInfo(for: session, connectionInfo: connectionInfo)
             }
         } else {
-            // Direct connection - use original logic
-            testLatencyDirect(for: session)
+            performLatencyTest(for: session, host: session.sessionModel.hostReal, port: session.sessionModel.port)
         }
     }
-    
-    private func testLatencyDirect(for session: ScrcpySession) {
-        // Get host and port for direct connection
-        let host = session.sessionModel.hostReal
-        let port = session.sessionModel.port
-        
-        // Use the common latency test logic
-        performLatencyTest(for: session, host: host, port: port)
-    }
-    
+
     @MainActor
     private func testLatencyWithConnectionInfo(for session: ScrcpySession, connectionInfo: NetworkConnectionInfo) async {
-        // Use the proxied host and port from connection info
-        let host = connectionInfo.host
-        let port = connectionInfo.port
-        
-        // Always use TCP latency tester for proxied connections (force VNC type for consistency)
         await withCheckedContinuation { continuation in
-            performLatencyTest(for: session, host: host, port: port) {
+            performLatencyTest(for: session, host: connectionInfo.host, port: connectionInfo.port) {
                 continuation.resume()
             }
         }
     }
-    
-    /// Common latency test logic that can be used for both direct and proxied connections
-    /// - Parameters:
-    ///   - session: The session to test
-    ///   - host: The host to connect to
-    ///   - port: The port to connect to
-    ///   - deviceType: The device type to determine which tester to use
-    ///   - completion: Optional completion handler
+
     private func performLatencyTest(for session: ScrcpySession, host: String, port: String, completion: (() -> Void)? = nil) {
-        // Choose the appropriate latency tester based on device type
         switch session.sessionModel.deviceType {
         case .adb:
-            // Use ADBLatencyTester for ADB devices
             let tester = ADBLatencyTester(session: session.sessionModel.toDict())
-            
-            // Run latency test with 1 iteration for a quick result
             tester.testAverageLatency(withCount: 1) { latency, error in
                 DispatchQueue.main.async {
                     self.handleLatencyTestResult(for: session, latency: latency, error: error)
                     completion?()
                 }
             }
-            
         case .vnc:
-            // Use TCPLatencyTester for VNC devices or proxied connections
             let tester = TCPLatencyTester(host: host, port: port)
-            
-            // Run latency test with 1 iteration for a quick result
             tester.testAverageLatency(withCount: 1) { latency, error in
                 DispatchQueue.main.async {
                     self.handleLatencyTestResult(for: session, latency: latency, error: error)
@@ -521,170 +1639,61 @@ struct SessionsView: View {
             }
         }
     }
-    
-    /// Handle the result of latency test (success or error)
-    /// - Parameters:
-    ///   - session: The session that was tested
-    ///   - latency: The latency result (if successful)
-    ///   - error: The error (if failed)
+
     private func handleLatencyTestResult(for session: ScrcpySession, latency: NSNumber?, error: Error?) {
         if let latency = latency?.doubleValue {
             latencyResults[session.id] = latency
         } else if let error = error {
             latencyErrors[session.id] = error.localizedDescription
         }
-        
-        // Reset testing state
         testingLatencySessionId = nil
     }
-    
-    // Helper function to determine color based on latency value
-    private func latencyColor(for latency: Double) -> Color {
-        switch latency {
-        case ..<60:
-            return .green       // Excellent latency
-        case 60..<150:
-            return .yellow      // Good latency
-        default:
-            return .red         // Poor latency
-        }
-    }
-    
-    // Helper function to determine icon based on latency value
-    private func latencyIcon(for latency: Double) -> String {
-        switch latency {
-        case ..<60:
-            return "bolt.fill"        // Fast/lightning icon for excellent latency
-        case 60..<150:
-            return "checkmark.circle"  // Checkmark for good latency
-        default:
-            return "exclamationmark.triangle"  // Warning for poor latency
-        }
-    }
-    
-    // Add merged icon and text in one elliptical background
-    private func deviceTypeIcon(for session: ScrcpySession) -> some View {
-        let deviceType = session.deviceType
-        let iconName: String
-        
-        switch deviceType {
-        case "adb":
-            iconName = "android"  // Use android icon from Assets
-        case "vnc":
-            iconName = "vnc"      // Use vnc icon from Assets
-        default:
-            iconName = "questionmark.circle"
-        }
-        
-        return Image(iconName)
-            .resizable()
-            .scaledToFit()
-            .frame(width: 16, height: 16)
-            .padding(4)
-            .foregroundColor(.white)
-            .colorMultiply(.white)
-            .background(Color.black.opacity(0.6))
-            .clipShape(Circle())
-    }
-    
-    // Device type text only with matching style
-    private func deviceTypeTextOnly(for session: ScrcpySession) -> some View {
-        let deviceType = session.deviceType
-        
-        return Text(deviceType)
-            .frame(width: 50, height: 24)
-            .font(.system(size: 12, weight: .bold))
-            .foregroundColor(.white)
-            .background(Color.black.opacity(0.6))
-            .cornerRadius(20)
-    }
-    
-    // MARK: - 优化的刷新逻辑辅助方法
-    
-    /// 判断是否应该触发自动延迟测试
-    /// - Parameters:
-    ///   - currentHash: 当前会话列表的哈希值
-    ///   - hasInitialized: 是否已经初始化过
-    ///   - autoTestEnabled: 是否启用自动测试
-    /// - Returns: 是否应该触发测试
+
     private func shouldTriggerAutoTest(
         currentHash: Int,
         hasInitialized: Bool,
         autoTestEnabled: Bool
     ) -> Bool {
-        // 如果自动测试被禁用，不触发
-        guard autoTestEnabled else { return false }
-        
-        // 如果会话列表为空，不触发
-        guard !savedSessions.isEmpty else { return false }
-        
-        // 如果正在测试中，不触发
-        guard testingLatencySessionId == nil else { return false }
-        
-        // 首次加载时触发
-        if !hasInitialized {
-            return true
+        guard autoTestEnabled, !savedSessions.isEmpty, testingLatencySessionId == nil else {
+            return false
         }
-        
-        // 会话列表发生变化时触发
-        if currentHash != lastSessionsHash {
-            return true
-        }
-        
-        // 其他情况不触发
-        return false
+        return !hasInitialized || currentHash != lastSessionsHash
     }
-    
-    /// 执行自动延迟测试
+
     private func performAutoLatencyTest() {
-        // 重置测试状态
         latencyResults = [:]
         latencyErrors = [:]
-        
-        // 开始顺序测试
         testSessionsSequentially(sessions: savedSessions)
     }
-    
-    /// 执行手动刷新
+
     @MainActor
     private func performManualRefresh() async {
-        // 设置刷新状态
         isRefreshing = true
-        
-        // 重置所有延迟测试结果
+        discoveryService.triggerManualFullScan()
         latencyResults = [:]
         latencyErrors = [:]
-        
-        // 等待当前测试完成（如果有的话）
+
         while testingLatencySessionId != nil {
-            try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        
-        // 开始测试所有会话
+
         testSessionsSequentially(sessions: savedSessions)
-        
-        // 等待测试完成
+
         while testingLatencySessionId != nil {
-            try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        
-        // 标记刷新完成
         isRefreshing = false
     }
-    
-    /// 启用或禁用自动延迟测试
-    /// - Parameter enabled: 是否启用
+
     func setAutoTestEnabled(_ enabled: Bool) {
         autoTestEnabled = enabled
     }
-    
-    /// 手动触发延迟测试（用于外部调用）
+
     func triggerLatencyTest() {
         guard autoTestEnabled && !savedSessions.isEmpty else { return }
         performAutoLatencyTest()
     }
-    
-    /// 清除所有延迟测试结果
+
     func clearLatencyResults() {
         latencyResults = [:]
         latencyErrors = [:]
@@ -692,19 +1701,676 @@ struct SessionsView: View {
     }
 }
 
-// Add a dot loading animation view
-struct DotLoadingView: View {
-    @State private var animationStep = 0
-    
-    let timer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
-    
+// MARK: - Identity Probe Feedback Banner Model
+
+private struct IdentityFeedbackBanner: Equatable {
+    let id = UUID()
+    let isSuccess: Bool
+    let message: String
+}
+
+// MARK: - Drag-to-Reorder Drop Delegate
+
+private struct SessionReorderDropDelegate: DropDelegate {
+    let targetSessionId: UUID
+    let isEnabled: Bool
+    @Binding var draggingSessionId: UUID?
+    let onMove: (UUID, UUID) -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard isEnabled,
+              let sourceId = draggingSessionId,
+              sourceId != targetSessionId else { return }
+        onMove(sourceId, targetSessionId)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: isEnabled ? .move : .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingSessionId = nil
+        return isEnabled
+    }
+}
+
+// MARK: - Modern Home Session Card
+
+private struct SessionHomeCardView: View {
+    let session: ScrcpySession
+    let latencyMs: Double?
+    let hasLatencyError: Bool
+    let isTestingLatency: Bool
+    let isProbingIdentity: Bool
+    let identityFeedback: IdentityFeedbackBanner?
+    let isManagingList: Bool
+    let isSelected: Bool
+    let canMoveEarlier: Bool
+    let canMoveLater: Bool
+    let availableCustomGroups: [String]
+
+    let onToggleSelect: () -> Void
+    let onMoveTop: () -> Void
+    let onMoveEarlier: () -> Void
+    let onMoveLater: () -> Void
+    let onAssignGroup: (String?) -> Void
+    let onCreateNewGroupForSession: () -> Void
+    let onEnterManageMode: () -> Void
+    let onConnect: () -> Void
+    let onConnectVirtualDesktop: () -> Void
+    let onOpenAppLauncher: () -> Void
+    let onTapLatency: () -> Void
+    let onEdit: () -> Void
+    let onRefreshIdentity: () -> Void
+    let onDismissFeedback: () -> Void
+    let onCopyAddress: () -> Void
+    let onDuplicate: () -> Void
+    let onCopyURLScheme: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var brand: DeviceBrandProfile {
+        session.brandProfile
+    }
+
+    private var relativeLastConnectedText: String? {
+        guard let date = session.sessionModel.lastConnectedAt else { return nil }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(0..<3) { index in
+        VStack(alignment: .leading, spacing: 14) {
+            // Tappable upper/body info area opens the session directly without swallowing bottom control buttons
+            VStack(alignment: .leading, spacing: 14) {
+                // Top Row: Optional Multi-Select Checkbox + Brand Badge + Device Title & Identity Subtitle + Latency Pill
+                HStack(alignment: .top, spacing: 12) {
+                    if isManagingList {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundColor(isSelected ? .accentColor : .secondary.opacity(0.65))
+                            .padding(.top, 12)
+                    }
+
+                    deviceBrandBadge
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(session.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if isProbingIdentity {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Identifying device...")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(.accentColor)
+                            }
+                        } else if let subtitle = session.identitySubtitle {
+                            Text(subtitle)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } else {
+                            Text(brand.localizedDisplayName)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        if let originalName = session.originalDeviceNameIfDifferent {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tag")
+                                    .font(.system(size: 10))
+                                Text(originalName)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    latencyStatusBadge
+                }
+
+                // Middle Metadata Tags: Manufacturer / Model / Protocol / Tailscale
+                metadataPillsRow
+
+                // Address & Last Connected Info Row
+                HStack(spacing: 6) {
+                    Image(systemName: session.sessionModel.useTailscale ? "network" : "dot.radiowaves.left.and.right")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+
+                    Text(session.addressDisplay)
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 6)
+
+                    if let lastConnected = relativeLastConnectedText {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10))
+                            Text(lastConnected)
+                                .font(.caption2)
+                        }
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color(UIColor.tertiarySystemFill).opacity(colorScheme == .dark ? 0.55 : 0.7))
+                )
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isManagingList {
+                    onToggleSelect()
+                } else {
+                    onConnect()
+                }
+            }
+
+            if let feedback = identityFeedback {
+                HStack(spacing: 7) {
+                    Image(systemName: feedback.isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(feedback.isSuccess ? .green : .orange)
+                    Text(feedback.message)
+                        .font(.caption)
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(action: onDismissFeedback) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill((feedback.isSuccess ? Color.green : Color.orange).opacity(colorScheme == .dark ? 0.18 : 0.12))
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // Bottom Action Bar: Reorder Bar when Managing List, or Standard Connect Bar
+            if isManagingList {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.caption.weight(.semibold))
+                        Text("Drag to reorder")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Button(action: onMoveTop) {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(canMoveEarlier ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 32, height: 32)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canMoveEarlier)
+                        .accessibilityLabel(Text("Move to Top"))
+
+                        Button(action: onMoveEarlier) {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(canMoveEarlier ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 32, height: 32)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canMoveEarlier)
+                        .accessibilityLabel(Text("Move Up"))
+
+                        Button(action: onMoveLater) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(canMoveLater ? .primary : .secondary.opacity(0.35))
+                                .frame(width: 32, height: 32)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canMoveLater)
+                        .accessibilityLabel(Text("Move Down"))
+                    }
+                }
+            } else {
+            HStack(spacing: 10) {
+                AdaptiveGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button(action: onEdit) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 34, height: 34)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Edit Session"))
+
+                        Button(action: onRefreshIdentity) {
+                            Group {
+                                if isProbingIdentity {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                }
+                            }
+                            .frame(width: 34, height: 34)
+                            .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isProbingIdentity)
+                        .accessibilityLabel(Text("Identify Device"))
+
+                        if session.sessionModel.deviceType == .adb {
+                            Button(action: onOpenAppLauncher) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "square.grid.2x2.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("Apps")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 10)
+                                .frame(height: 34)
+                                .adaptiveGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Apps & Multi-Window"))
+                        }
+
+                        Menu {
+                            if session.sessionModel.deviceType == .adb {
+                                Button(action: onOpenAppLauncher) {
+                                    Label("Apps & Multi-Window", systemImage: "square.grid.2x2.fill")
+                                }
+                                Button(action: onConnectVirtualDesktop) {
+                                    Label("Open in Virtual Desktop (DeX)", systemImage: "macwindow.on.rectangle")
+                                }
+                                Divider()
+                            }
+                            if canMoveEarlier {
+                                Button(action: onMoveTop) {
+                                    Label("Move to Top", systemImage: "arrow.up.to.line")
+                                }
+                            }
+                            Menu {
+                                ForEach(availableCustomGroups, id: \.self) { group in
+                                    Button {
+                                        onAssignGroup(group)
+                                    } label: {
+                                        HStack {
+                                            Label(group, systemImage: "folder.fill")
+                                            if session.sessionModel.normalizedGroupName == group {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                                if !availableCustomGroups.isEmpty {
+                                    Divider()
+                                }
+                                Button(action: onCreateNewGroupForSession) {
+                                    Label("New Group...", systemImage: "folder.badge.plus")
+                                }
+                                if session.sessionModel.normalizedGroupName != nil {
+                                    Button(role: .destructive) {
+                                        onAssignGroup(nil)
+                                    } label: {
+                                        Label("Remove from Group", systemImage: "folder.badge.minus")
+                                    }
+                                }
+                            } label: {
+                                Label("Move to Group", systemImage: "folder")
+                            }
+                            Button(action: onEnterManageMode) {
+                                Label("Select / Reorder", systemImage: "checkmark.circle")
+                            }
+                            Divider()
+                            Button(action: onRefreshIdentity) {
+                                Label("Identify Device", systemImage: "sparkles")
+                            }
+                            .disabled(isProbingIdentity)
+                            Button(action: onEdit) {
+                                Label("Edit Session", systemImage: "pencil")
+                            }
+                            Button(action: onCopyAddress) {
+                                Label("Copy Address", systemImage: "doc.on.clipboard")
+                            }
+                            Button(action: onDuplicate) {
+                                Label("Duplicate Session", systemImage: "doc.on.doc.fill")
+                            }
+                            Button(action: onCopyURLScheme) {
+                                Label("Copy URL Scheme", systemImage: "link")
+                            }
+                            Divider()
+                            Button(role: .destructive, action: onDelete) {
+                                Label("Delete Session", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 34, height: 34)
+                                .adaptiveGlassCapsule(interactive: true)
+                        }
+                        .accessibilityLabel(Text("More Actions"))
+                    }
+                }
+
+                Spacer()
+
+                Button(action: onConnect) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("Connect")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                }
+                .adaptiveProminentCapsuleButton(tint: brand.accentColor)
+                .controlSize(.regular)
+            }
+            }
+        }
+        .padding(16)
+        .elevatedCardSurface(
+            cornerRadius: ScrcpyDesign.cardCornerRadius,
+            accentColor: isSelected ? .accentColor : brand.accentColor
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ScrcpyDesign.cardCornerRadius, style: .continuous)
+                .stroke(isManagingList && isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: ScrcpyDesign.cardCornerRadius, style: .continuous))
+        .adaptivePointerHover(.highlight)
+        .contextMenu {
+            Button(action: onConnect) {
+                Label("Connect Session", systemImage: "play.fill")
+            }
+            if session.sessionModel.deviceType == .adb {
+                Button(action: onOpenAppLauncher) {
+                    Label("Apps & Multi-Window", systemImage: "square.grid.2x2.fill")
+                }
+                Button(action: onConnectVirtualDesktop) {
+                    Label("Open in Virtual Desktop (DeX)", systemImage: "macwindow.on.rectangle")
+                }
+            }
+            if canMoveEarlier {
+                Button(action: onMoveTop) {
+                    Label("Move to Top", systemImage: "arrow.up.to.line")
+                }
+            }
+            Menu {
+                ForEach(availableCustomGroups, id: \.self) { group in
+                    Button {
+                        onAssignGroup(group)
+                    } label: {
+                        HStack {
+                            Label(group, systemImage: "folder.fill")
+                            if session.sessionModel.normalizedGroupName == group {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                if !availableCustomGroups.isEmpty {
+                    Divider()
+                }
+                Button(action: onCreateNewGroupForSession) {
+                    Label("New Group...", systemImage: "folder.badge.plus")
+                }
+                if session.sessionModel.normalizedGroupName != nil {
+                    Button(role: .destructive) {
+                        onAssignGroup(nil)
+                    } label: {
+                        Label("Remove from Group", systemImage: "folder.badge.minus")
+                    }
+                }
+            } label: {
+                Label("Move to Group", systemImage: "folder")
+            }
+            Button(action: onEnterManageMode) {
+                Label("Select / Reorder", systemImage: "checkmark.circle")
+            }
+            Divider()
+            Button(action: onRefreshIdentity) {
+                Label("Identify Device", systemImage: "sparkles")
+            }
+            Button(action: onEdit) {
+                Label("Edit Session", systemImage: "pencil")
+            }
+            Button(action: onCopyAddress) {
+                Label("Copy Address", systemImage: "doc.on.clipboard")
+            }
+            Button(action: onDuplicate) {
+                Label("Duplicate Session", systemImage: "doc.on.doc.fill")
+            }
+            Button(action: onCopyURLScheme) {
+                Label("Copy URL Scheme", systemImage: "link")
+            }
+            Divider()
+            Button(role: .destructive, action: onDelete) {
+                Label("Delete Session", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - Subcomponents
+
+    private var deviceBrandBadge: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ManufacturerLogoBadgeView(
+                brandProfile: brand,
+                size: 48,
+                cornerRadius: ScrcpyDesign.badgeCornerRadius
+            )
+
+            // Subtle protocol badge dot in bottom-right corner
+            Circle()
+                .fill(session.sessionModel.deviceType == .adb ? Color.green : Color.blue)
+                .frame(width: 11, height: 11)
+                .overlay(
+                    Circle()
+                        .stroke(Color(UIColor.secondarySystemGroupedBackground), lineWidth: 2)
+                )
+                .offset(x: 2, y: 2)
+        }
+    }
+
+    @ViewBuilder
+    private var metadataPillsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                // Protocol tag
+                MetadataCapsuleTag(
+                    session.protocolDisplayName,
+                    systemImage: session.sessionModel.deviceType == .adb ? "cable.connector.horizontal" : "display",
+                    tint: session.sessionModel.deviceType == .adb ? .green : .blue
+                )
+
+                // Custom group badge if assigned
+                if let group = session.sessionModel.normalizedGroupName {
+                    MetadataCapsuleTag(
+                        group,
+                        systemImage: "folder.fill",
+                        tint: .accentColor
+                    )
+                }
+
+                // Recognized manufacturer tag (clean text capsule, avoiding redundant/incongruous building icon)
+                if let mfr = session.deviceIdentity?.localizedManufacturerName {
+                    MetadataCapsuleTag(
+                        mfr,
+                        systemImage: nil,
+                        tint: brand.badgeTintColor
+                    )
+                }
+
+                // Recognized model / market name tag
+                if let modelText = session.deviceIdentity?.resolvedModelDisplay {
+                    MetadataCapsuleTag(
+                        modelText,
+                        systemImage: "cpu",
+                        tint: .secondary
+                    )
+                }
+
+                // Android OS version tag when available
+                if let osVer = session.deviceIdentity?.osVersion {
+                    MetadataCapsuleTag(
+                        "Android \(osVer)",
+                        systemImage: nil,
+                        tint: .secondary
+                    )
+                }
+
+                // Live LAN presence indicator (matched by canonical device identity across IP/port changes)
+                if session.sessionModel.deviceType == .adb,
+                   !session.sessionModel.useTailscale,
+                   ADBDiscoveryService.shared.activeDiscoveredEndpoint(for: session.sessionModel) != nil {
+                    MetadataCapsuleTag(
+                        NSLocalizedString("LAN Online", comment: "Saved device card online badge"),
+                        systemImage: "dot.radiowaves.left.and.right",
+                        tint: .green
+                    )
+                }
+
+                // Multi-endpoint unified indicator when one device has been seen at multiple IPs/ports
+                if session.sessionModel.normalizedKnownEndpoints.count > 1 {
+                    MetadataCapsuleTag(
+                        "\(session.sessionModel.normalizedKnownEndpoints.count) IPs",
+                        systemImage: "link",
+                        tint: .indigo
+                    )
+                }
+
+                // Wireless debugging auto-discovered tag
+                if session.sessionModel.isWirelessDebuggingAutoSession {
+                    MetadataCapsuleTag(
+                        NSLocalizedString("Wireless ADB", comment: "Discovery source badge: mDNS TLS wireless debugging"),
+                        systemImage: "wifi",
+                        tint: .teal
+                    )
+                }
+
+                // Virtual Desktop (DeX) tag
+                if session.sessionModel.deviceType == .adb && session.sessionModel.adbOptions.startNewDisplay {
+                    MetadataCapsuleTag(
+                        NSLocalizedString("Virtual Desktop", comment: "Session card badge: Virtual Desktop DeX mode"),
+                        systemImage: "macwindow.on.rectangle",
+                        tint: .purple
+                    )
+                }
+
+                // Tailscale tag
+                if session.sessionModel.useTailscale {
+                    MetadataCapsuleTag(
+                        "Tailscale",
+                        systemImage: "network",
+                        tint: .indigo
+                    )
+                }
+            }
+        }
+    }
+
+    private var latencyStatusBadge: some View {
+        Button(action: onTapLatency) {
+            HStack(spacing: 4) {
+                if isTestingLatency {
+                    DotLoadingView(color: .secondary)
+                        .frame(width: 22, height: 12)
+                } else if let latency = latencyMs {
+                    Circle()
+                        .fill(latencyColor(for: latency))
+                        .frame(width: 6, height: 6)
+                    Text("\(Int(latency))ms")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(latencyColor(for: latency))
+                } else if hasLatencyError {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.orange)
+                    Text("Offline")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.orange)
+                } else if session.sessionModel.useTailscale {
+                    Image(systemName: "network")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.indigo)
+                    Text("Tailscale")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.indigo)
+                } else {
+                    Image(systemName: "wifi")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .adaptiveGlassCapsule(interactive: true)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func latencyColor(for latency: Double) -> Color {
+        switch latency {
+        case ..<60: return .green
+        case 60..<150: return .orange
+        default: return .red
+        }
+    }
+}
+
+// MARK: - Dot Loading Animation View
+
+struct DotLoadingView: View {
+    var color: Color = .white
+    @State private var animationStep = 0
+
+    let timer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        HStack(spacing: 2.5) {
+            ForEach(0..<3, id: \.self) { index in
                 Circle()
-                    .fill(Color.white)
+                    .fill(color)
                     .frame(width: 4, height: 4)
-                    .opacity(self.animationStep == index ? 1 : 0.3)
+                    .opacity(self.animationStep == index ? 1 : 0.25)
             }
         }
         .onReceive(timer) { _ in
@@ -714,16 +2380,36 @@ struct DotLoadingView: View {
 }
 
 struct SessionsView_Previews: PreviewProvider {
-    @State static private var previewSessions = [
-        ScrcpySession(sessionModel: ScrcpySessionModel(host: "test.example.com", port: "5091", sessionName: "My Test Device")),
-        ScrcpySession(sessionModel: ScrcpySessionModel(host: "scrcpy.link", port: "5555")),
-        ScrcpySession(sessionModel: ScrcpySessionModel(host: "adb://myphone.link", port: "15680", sessionName: "My Phone"))
-    ]
-    
-    static var previews: some View {
-        SessionsView(
-            savedSessions: $previewSessions,
-            onDuplicateSession: { _ in }
+    static var previewModels: [ScrcpySession] {
+        let onePlus = ScrcpySessionModel(host: "192.168.1.50", port: "5555", sessionName: "")
+        onePlus.deviceIdentity = DeviceIdentity(
+            manufacturer: "OnePlus",
+            model: "PJZ110",
+            marketName: "OnePlus 13",
+            deviceName: "Ethan's OnePlus 13",
+            osVersion: "15"
         )
+        onePlus.lastConnectedAt = Date().addingTimeInterval(-320)
+
+        let mac = ScrcpySessionModel(host: "vnc://macbook-pro.local", port: "5900", sessionName: "Studio Desk")
+        mac.deviceIdentity = DeviceIdentity(
+            manufacturer: "Apple",
+            deviceName: "MacBook Pro"
+        )
+
+        return [ScrcpySession(sessionModel: onePlus), ScrcpySession(sessionModel: mac)]
+    }
+
+    @State static private var previewSessions = previewModels
+
+    static var previews: some View {
+        NavigationView {
+            SessionsView(
+                savedSessions: $previewSessions,
+                onDuplicateSession: { _ in },
+                onCreateSession: { }
+            )
+            .navigationTitle("Scrcpy Sessions")
+        }
     }
 }

@@ -11,7 +11,7 @@ set -e;
 set -x;
 
 SDL_TAG=release-3.4.8
-DEPLOYMENT_TARGET=13.0
+DEPLOYMENT_TARGET=15.0
 
 OUTPUT=$(cd "$OUTPUT" && pwd);
 TOOLCHAIN="$(cd "$(dirname "$0")/.." && pwd)/../ios-cmake/ios.toolchain.cmake"
@@ -82,6 +82,38 @@ assert src.count(old) == 1, "METAL_DestroyRenderer patch site not found"
 p.write_text(src.replace(old, new))
 PY
 
+# Replace unconditional AVAudioSessionCategoryOptionDuckOthers in SDL3 CoreAudio
+# with a configurable hint SCRCPY_IOS_AUDIO_MIX_MODE ("mix" default / "duck" / "solo")
+# so enabling remote audio does not lower iPhone background music volume by default.
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path("SDL-source/src/audio/coreaudio/SDL_coreaudio.m")
+src = p.read_text()
+old = """        if (category == AVAudioSessionCategoryPlayback ||
+            category == AVAudioSessionCategoryPlayAndRecord) {
+            options |= AVAudioSessionCategoryOptionDuckOthers;
+        }"""
+new = """        /* scrcpy-mobile: control iOS background audio coexistence via
+           SCRCPY_IOS_AUDIO_MIX_MODE ("mix" default / "duck" / "solo")
+           instead of unconditionally ducking other apps' audio. */
+        if (category == AVAudioSessionCategoryPlayback ||
+            category == AVAudioSessionCategoryPlayAndRecord) {
+            const char *mix_mode = SDL_GetHint("SCRCPY_IOS_AUDIO_MIX_MODE");
+            if (mix_mode && SDL_strcasecmp(mix_mode, "duck") == 0) {
+                options |= AVAudioSessionCategoryOptionMixWithOthers |
+                           AVAudioSessionCategoryOptionDuckOthers;
+            } else if (mix_mode && SDL_strcasecmp(mix_mode, "solo") == 0) {
+                options &= ~(AVAudioSessionCategoryOptionMixWithOthers |
+                             AVAudioSessionCategoryOptionDuckOthers);
+            } else {
+                options |= AVAudioSessionCategoryOptionMixWithOthers;
+                options &= ~AVAudioSessionCategoryOptionDuckOthers;
+            }
+        }"""
+assert src.count(old) == 1, "SDL_coreaudio UpdateAudioSession DuckOthers patch site not found"
+p.write_text(src.replace(old, new))
+PY
+
 # NOTE: dropped two SDL2-era patches that no longer apply:
 #  - SDL_UpdateCommandGeneration injection in SDL_render.c — SDL3 already
 #    bumps render_command_generation internally in FlushRenderCommands().
@@ -130,7 +162,7 @@ build_target() {
     #   — splitting every SDL class in two and breaking all of the above in
     #   VNC mode.
 
-    cmake --build . --config Release -j8
+    cmake --build . --config Release -j"${JOBS:-4}"
     cmake --install .
 
     # Place the static lib in the same per-ABI layout as the rest of porting/libs.

@@ -19,20 +19,35 @@ NS_ASSUME_NONNULL_BEGIN
 #define kMinZoomScale   1.0
 #define kMaxZoomScale   4.0
 
+@class HardwareKeyPanelView;
+
 @interface ScrcpyMenuView ()
 
 // UI Elements
 @property (nonatomic, strong) UIView *capsuleView;
 @property (nonatomic, strong) UIView *capsuleBackgroundView;
 @property (nonatomic, strong) UIImageView *capsuleHandleIcon;
+@property (nonatomic, strong) UIView *capsuleStatusDot;
+@property (nonatomic, strong) UILabel *capsuleTelemetryLabel;
+@property (nonatomic, strong) UIView *telemetryHeaderView;
+@property (nonatomic, strong) UILabel *telemetryHeaderLine1;
+@property (nonatomic, strong) UILabel *telemetryHeaderLine2;
+@property (nonatomic, strong, nullable) NSTimer *telemetryTimer;
 @property (nonatomic, strong) UIView *menuView;
 @property (nonatomic, strong) UIButton *backButton;
 @property (nonatomic, strong) UIButton *homeButton;
 @property (nonatomic, strong) UIButton *switchButton;
 @property (nonatomic, strong) UIButton *keyboardButton;
 @property (nonatomic, strong) UIButton *actionsButton;
+@property (nonatomic, strong) UIButton *hardwareKeysButton;
+@property (nonatomic, strong) UIButton *screenshotButton;
+@property (nonatomic, strong) UIButton *rotateButton;
+@property (nonatomic, strong) UIButton *appsButton;
+@property (nonatomic, strong) UIButton *cameraButton;
 @property (nonatomic, strong) UIButton *clipboardSyncButton;
 @property (nonatomic, strong) UIButton *disconnectButton;
+@property (nonatomic, strong, nullable) HardwareKeyPanelView *hardwareKeyPanelView;
+@property (nonatomic, assign) BOOL isCapturingScreenshot;
 
 // State
 @property (nonatomic, assign) BOOL isExpanded;
@@ -73,12 +88,22 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, nullable) UITapGestureRecognizer *dismissGestureRecognizer;
 @property (nonatomic, strong, nullable) UIView *actionConfirmationView;
 
+// File Transfer State Enum (language-independent status tracking)
+typedef NS_ENUM(NSInteger, ScrcpyFileTransferState) {
+    ScrcpyFileTransferStateWaiting = 0,
+    ScrcpyFileTransferStateTransferring = 1,
+    ScrcpyFileTransferStateCompleted = 2,
+    ScrcpyFileTransferStateFailed = 3,
+    ScrcpyFileTransferStateCancelled = 4
+};
+
 // File Transfer Properties
 @property (nonatomic, strong, nullable) UIView *fileTransferPopupView;
 @property (nonatomic, strong, nullable) UIScrollView *fileTransferScrollView;
 @property (nonatomic, strong, nullable) NSMutableArray<NSURL *> *pendingFileURLs;
 @property (nonatomic, strong, nullable) NSMutableDictionary<NSString *, UIProgressView *> *fileProgressViews;
 @property (nonatomic, strong, nullable) NSMutableDictionary<NSString *, UILabel *> *fileStatusLabels;
+@property (nonatomic, strong, nullable) NSMutableDictionary<NSString *, NSNumber *> *fileTransferStates;
 @property (nonatomic, assign) BOOL isFileTransferCancelled;
 @property (nonatomic, assign) NSInteger currentTransferIndex;
 @property (nonatomic, assign) BOOL hasFileTransferError;
@@ -90,6 +115,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)updateMenuPosition;
 - (void)updateButtonLayout;
 - (void)toggleMenuExpansion;
+- (void)hideHardwareKeyPanelAnimated:(BOOL)animated;
 
 // Fit Device Window Size
 - (void)showFitDeviceWindowConfirmation;

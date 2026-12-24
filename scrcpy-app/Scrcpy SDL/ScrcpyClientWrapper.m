@@ -75,7 +75,7 @@
     if (!deviceType || ![deviceClients.allKeys containsObject:deviceType]) {
         NSLog(@"Unsupported device type: %@", deviceType);
         if (completion) {
-            completion(ScrcpyStatusConnectingFailed, @"Unsupported device type");
+            completion(ScrcpyStatusConnectingFailed, NSLocalizedString(@"Unsupported device type", nil));
         }
         return;
     }
@@ -111,7 +111,7 @@
     if (![self.currentActiveClient isKindOfClass:[ScrcpyVNCClient class]]) {
         NSLog(@"❌ [ScrcpyClientWrapper] Current client is not VNC client, cannot execute VNC actions");
         if (completion) {
-            completion(0, @"Current client is not VNC client, cannot execute VNC actions");
+            completion(0, NSLocalizedString(@"Current client is not VNC client, cannot execute VNC actions", nil));
         }
         return;
     }
@@ -127,7 +127,7 @@
     if (![self.currentActiveClient isKindOfClass:[ScrcpyADBClient class]]) {
         NSLog(@"❌ [ScrcpyClientWrapper] Current client is not ADB client, cannot execute ADB actions");
         if (completion) {
-            completion(@"Current client is not ADB client", -1);
+            completion(NSLocalizedString(@"Current client is not ADB client", nil), -1);
         }
         return;
     }
@@ -144,7 +144,7 @@
     if (![self.currentActiveClient isKindOfClass:[ScrcpyADBClient class]]) {
         NSLog(@"❌ [ScrcpyClientWrapper] Current client is not ADB client, cannot execute ADB actions");
         if (completion) {
-            completion(@"Current client is not ADB client", -1);
+            completion(NSLocalizedString(@"Current client is not ADB client", nil), -1);
         }
         return;
     }
@@ -164,7 +164,7 @@
     if (![self.currentActiveClient isKindOfClass:[ScrcpyADBClient class]]) {
         NSLog(@"❌ [ScrcpyClientWrapper] Current client is not ADB client, cannot execute ADB actions");
         if (completion) {
-            completion(0, @"Current client is not ADB client");
+            completion(0, NSLocalizedString(@"Current client is not ADB client", nil));
         }
         return;
     }
@@ -184,7 +184,7 @@
     if (![self.currentActiveClient isKindOfClass:[ScrcpyADBClient class]]) {
         NSLog(@"❌ [ScrcpyClientWrapper] Current client is not ADB client, cannot execute ADB actions");
         if (completion) {
-            completion(0, @"Current client is not ADB client");
+            completion(0, NSLocalizedString(@"Current client is not ADB client", nil));
         }
         return;
     }

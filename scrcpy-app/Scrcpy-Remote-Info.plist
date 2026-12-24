@@ -2,21 +2,34 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDisplayName</key>
+	<string>Scrcpy Remote Cam</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Scrcpy Remote uses the camera to scan Android wireless debugging pairing QR codes and to stream live video as a remote virtual camera.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Scrcpy Remote saves screenshots captured from your remote device screen to your Photos library.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>DEBUG builds expose a local HTTP log server on port 4321 for live debugging from a host machine. Release builds do not.</string>
+	<string>Scrcpy Remote uses the local network to automatically discover and connect to Android ADB and VNC devices on the same Wi-Fi network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_adb-tls-pairing._tcp</string>
+		<string>_adb-tls-connect._tcp</string>
+		<string>_adb._tcp</string>
+	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>com.scrcpy.remote.background-refresh</string>
-		<string>com.scrcpy.remote.background-processing</string>
+		<string>com.mobile.scrcpy-ios.remotecam.background-refresh</string>
+		<string>com.mobile.scrcpy-ios.remotecam.background-processing</string>
 	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>Scrcpy Remote V2 URL Scheme</string>
+			<string>Scrcpy Remote Cam URL Scheme</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>scrcpy2</string>
+				<string>scrcpy2cam</string>
 			</array>
 		</dict>
 	</array>
@@ -30,6 +43,26 @@
 	<array>
 		<string>1</string>
 		<string>2</string>
+	</array>
+	<key>UIRequiresFullScreen</key>
+	<false/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.scrcpy.remote.virtual-app-window</string>
+	</array>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<true/>
+		<key>UISceneConfigurations</key>
+		<dict/>
+	</dict>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

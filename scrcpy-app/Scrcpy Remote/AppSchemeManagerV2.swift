@@ -96,10 +96,12 @@ class AppSchemeManagerV2: ObservableObject {
     }
     
     // MARK: - Public Methods
-    
+
+    private static let supportedSchemes: Set<String> = ["scrcpy2", "scrcpy2cam"]
+
     /// 处理 URL scheme
     func handleURL(_ url: URL) -> Bool {
-        guard url.scheme == "scrcpy2" else {
+        guard let scheme = url.scheme?.lowercased(), Self.supportedSchemes.contains(scheme) else {
             print("❌ [AppSchemeManagerV2] Invalid URL scheme: \(url.scheme ?? "nil")")
             return false
         }
@@ -126,7 +128,7 @@ class AppSchemeManagerV2: ObservableObject {
         
         print("📱 [AppSchemeManagerV2] Handling URL Scheme: \(openingURL)")
         
-        guard openingURL.scheme == "scrcpy2" else {
+        guard let scheme = openingURL.scheme?.lowercased(), Self.supportedSchemes.contains(scheme) else {
             print("❌ [AppSchemeManagerV2] Invalid URL Scheme: URL is not supported")
             return
         }
@@ -157,7 +159,7 @@ class AppSchemeManagerV2: ObservableObject {
         
         guard let hostOrSessionId = url.host, !hostOrSessionId.isEmpty else {
             print("❌ [AppSchemeManagerV2] No host or session ID found in scheme")
-            showConnectionError("No host or session ID found in URL scheme")
+            showConnectionError(NSLocalizedString("No host or session ID found in URL scheme", comment: "URL scheme missing host or session ID"))
             return
         }
         
@@ -173,7 +175,10 @@ class AppSchemeManagerV2: ObservableObject {
                 handleActionExecution(actionId: actionId)
             } else {
                 print("❌ [AppSchemeManagerV2] Invalid action ID format: \(hostOrSessionId)")
-                showConnectionError("Invalid action ID format. Action ID must be a valid UUID.\\n\\nReceived: \\(hostOrSessionId)\\n\\nExample: 550e8400-e29b-41d4-a716-446655440000")
+                showConnectionError(String(
+                    format: NSLocalizedString("Invalid action ID format. Action ID must be a valid UUID.\n\nReceived: %@\n\nExample: 550e8400-e29b-41d4-a716-446655440000", comment: "URL scheme invalid action UUID"),
+                    hostOrSessionId
+                ))
             }
             return
         }
@@ -186,7 +191,10 @@ class AppSchemeManagerV2: ObservableObject {
             // 检查是否看起来像 UUID 但格式不正确
             if isLikelyInvalidUUID(hostOrSessionId) {
                 print("❌ [AppSchemeManagerV2] Invalid UUID format: \(hostOrSessionId)")
-                showConnectionError("Invalid session ID format. Session ID must be a valid UUID.\n\nReceived: \(hostOrSessionId)\n\nExample: 550e8400-e29b-41d4-a716-446655440000")
+                showConnectionError(String(
+                    format: NSLocalizedString("Invalid session ID format. Session ID must be a valid UUID.\n\nReceived: %@\n\nExample: 550e8400-e29b-41d4-a716-446655440000", comment: "URL scheme invalid session UUID"),
+                    hostOrSessionId
+                ))
                 return
             }
             
@@ -211,20 +219,20 @@ class AppSchemeManagerV2: ObservableObject {
             // 获取所有可用的会话信息，用于更好的错误提示
             let availableSessions = SessionManager.shared.loadSessions()
             
-            var errorMessage = "Session not found for ID: \(sessionId.uuidString)"
+            var errorMessage = String(format: NSLocalizedString("Session not found for ID: %@", comment: "URL scheme session not found"), sessionId.uuidString)
             
             if availableSessions.isEmpty {
-                errorMessage += "\n\nNo sessions are currently saved. Please create a session first in the app."
+                errorMessage += NSLocalizedString("\n\nNo sessions are currently saved. Please create a session first in the app.", comment: "URL scheme no saved sessions")
             } else {
-                errorMessage += "\n\nAvailable sessions (\(availableSessions.count)):"
+                errorMessage += String(format: NSLocalizedString("\n\nAvailable sessions (%d):", comment: "URL scheme available sessions header"), availableSessions.count)
                 for session in availableSessions.prefix(3) {
                     let sessionName = session.sessionName.isEmpty ? "\(session.hostReal):\(session.port)" : session.sessionName
                     errorMessage += "\n• \(sessionName) (ID: \(session.id.uuidString))"
                 }
                 if availableSessions.count > 3 {
-                    errorMessage += "\n• ... and \(availableSessions.count - 3) more"
+                    errorMessage += String(format: NSLocalizedString("\n• ... and %d more", comment: "URL scheme more items"), availableSessions.count - 3)
                 }
-                errorMessage += "\n\nTip: You can copy the correct URL scheme from the session's context menu in the app."
+                errorMessage += NSLocalizedString("\n\nTip: You can copy the correct URL scheme from the session's context menu in the app.", comment: "URL scheme session tip")
             }
             
             showConnectionError(errorMessage)
@@ -262,14 +270,14 @@ class AppSchemeManagerV2: ObservableObject {
         // 检查 action 是否有关联的设备
         guard let deviceId = action.deviceId else {
             print("❌ [AppSchemeManagerV2] Action has no associated device: \(action.name)")
-            showConnectionError("Action '\(action.name)' has no associated device.")
+            showConnectionError(String(format: NSLocalizedString("Action '%@' has no associated device.", comment: "URL scheme action missing device"), action.name))
             return
         }
         
         // 获取关联的会话
         guard let session = SessionManager.shared.getSession(id: deviceId) else {
             print("❌ [AppSchemeManagerV2] Session not found for device ID: \(deviceId)")
-            showConnectionError("Session not found for action '\(action.name)'. The associated device may have been deleted.")
+            showConnectionError(String(format: NSLocalizedString("Session not found for action '%@'. The associated device may have been deleted.", comment: "URL scheme action device deleted"), action.name))
             return
         }
         
@@ -631,7 +639,7 @@ class AppSchemeManagerV2: ObservableObject {
     /// 显示连接错误
     private func showConnectionError(_ message: String) {
         DispatchQueue.main.async {
-            self.connectionMessage = "连接错误: \(message)"
+            self.connectionMessage = String(format: NSLocalizedString("Connection Error: %@", comment: "URL scheme connection error prefix"), message)
             self.shouldShowConnectionAlert = true
         }
     }
@@ -641,19 +649,19 @@ class AppSchemeManagerV2: ObservableObject {
         // 获取所有可用的 Actions 信息，用于更好的错误提示
         let availableActions = ActionManager.shared.actions
         
-        var errorMessage = "Action not found for ID: \(actionId.uuidString)"
+        var errorMessage = String(format: NSLocalizedString("Action not found for ID: %@", comment: "URL scheme action not found"), actionId.uuidString)
         
         if availableActions.isEmpty {
-            errorMessage += "\n\nNo actions are currently saved. Please create an action first in the app."
+            errorMessage += NSLocalizedString("\n\nNo actions are currently saved. Please create an action first in the app.", comment: "URL scheme no saved actions")
         } else {
-            errorMessage += "\n\nAvailable actions (\(availableActions.count)):"
+            errorMessage += String(format: NSLocalizedString("\n\nAvailable actions (%d):", comment: "URL scheme available actions header"), availableActions.count)
             for action in availableActions.prefix(3) {
                 errorMessage += "\n• \(action.name) (ID: \(action.id.uuidString))"
             }
             if availableActions.count > 3 {
-                errorMessage += "\n• ... and \(availableActions.count - 3) more"
+                errorMessage += String(format: NSLocalizedString("\n• ... and %d more", comment: "URL scheme more items"), availableActions.count - 3)
             }
-            errorMessage += "\n\nTip: You can copy the correct URL scheme from the action's context menu in the app."
+            errorMessage += NSLocalizedString("\n\nTip: You can copy the correct URL scheme from the action's context menu in the app.", comment: "URL scheme action tip")
         }
         
         DispatchQueue.main.async {

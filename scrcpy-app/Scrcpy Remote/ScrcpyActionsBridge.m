@@ -177,7 +177,7 @@ confirmationCallback:(ScrcpyActionConfirmationCallback _Nullable)confirmationCal
     NSUUID *actionId = [[NSUUID alloc] initWithUUIDString:actionData.actionId];
     
     if (!actionId) {
-        errorCallback(@"Invalid Action", @"Action ID is invalid");
+        errorCallback(NSLocalizedString(@"Invalid Action", nil), NSLocalizedString(@"Action ID is invalid", nil));
         return;
     }
     
@@ -185,7 +185,7 @@ confirmationCallback:(ScrcpyActionConfirmationCallback _Nullable)confirmationCal
     NSLog(@"[ScrcpyActionsBridge] Action retrieved from ActionManager: %@", action);
     if (!action) {
         NSLog(@"[ScrcpyActionsBridge] ERROR: Action not found for ID: %@", actionId.UUIDString);
-        errorCallback(@"Action Not Found", @"The specified action could not be found");
+        errorCallback(NSLocalizedString(@"Action Not Found", nil), NSLocalizedString(@"The specified action could not be found", nil));
         return;
     }
     
@@ -195,7 +195,7 @@ confirmationCallback:(ScrcpyActionConfirmationCallback _Nullable)confirmationCal
     NSLog(@"[ScrcpyActionsBridge] Current session: %@", currentSession);
     
     if (!currentSession) {
-        errorCallback(@"No Active Session", @"No active session found. Please connect to a device first.");
+        errorCallback(NSLocalizedString(@"No Active Session", nil), NSLocalizedString(@"No active session found. Please connect to a device first.", nil));
         return;
     }
     
@@ -260,7 +260,7 @@ confirmationCallback:(ScrcpyActionConfirmationCallback _Nullable)confirmationCal
     NSUUID *actionId = [[NSUUID alloc] initWithUUIDString:actionData.actionId];
     
     if (!actionId) {
-        errorCallback(@"Invalid Action", @"Action ID is invalid");
+        errorCallback(NSLocalizedString(@"Invalid Action", nil), NSLocalizedString(@"Action ID is invalid", nil));
         return;
     }
     
@@ -268,7 +268,7 @@ confirmationCallback:(ScrcpyActionConfirmationCallback _Nullable)confirmationCal
     NSLog(@"[ScrcpyActionsBridge] Action retrieved from ActionManager: %@", action);
     if (!action) {
         NSLog(@"[ScrcpyActionsBridge] ERROR: Action not found for ID: %@", actionId.UUIDString);
-        errorCallback(@"Action Not Found", @"The specified action could not be found");
+        errorCallback(NSLocalizedString(@"Action Not Found", nil), NSLocalizedString(@"The specified action could not be found", nil));
         return;
     }
     
@@ -278,7 +278,7 @@ confirmationCallback:(ScrcpyActionConfirmationCallback _Nullable)confirmationCal
     NSLog(@"[ScrcpyActionsBridge] Current session: %@", currentSession);
     
     if (!currentSession) {
-        errorCallback(@"No Active Session", @"No active session found. Please connect to a device first.");
+        errorCallback(NSLocalizedString(@"No Active Session", nil), NSLocalizedString(@"No active session found. Please connect to a device first.", nil));
         return;
     }
     

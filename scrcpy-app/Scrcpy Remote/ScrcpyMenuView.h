@@ -55,6 +55,13 @@ typedef NS_ENUM(NSInteger, ScrcpyDeviceType) {
 // 新增：从字符串创建设备类型的便利方法
 + (ScrcpyDeviceType)deviceTypeFromString:(NSString *)deviceTypeString;
 
+// 经典三大金刚键（CoreGraphics 2pt 模板图标）与样式/顺序辅助方法
++ (UIImage *)classicNavIconForButtonType:(NSString *)buttonType;
++ (UIImage *)navIconForButtonType:(NSString *)buttonType style:(nullable NSString *)style;
++ (NSArray<NSString *> *)orderedNavButtonTypesForOrder:(nullable NSString *)order;
+- (void)refreshNavBarAppearanceAndOrder;
+- (NSArray<UIButton *> *)visibleMenuButtons;
+
 // 新增：VNC缩放相关方法
 - (void)addPinchGesture;
 - (void)removePinchGesture;

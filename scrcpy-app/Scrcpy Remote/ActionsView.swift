@@ -1115,7 +1115,10 @@ enum KeyCategory: String, CaseIterable {
 // MARK: - ActionsView
 
 struct ActionsView: View {
+    var onCreateAction: (() -> Void)? = nil
+
     @StateObject private var actionManager = ActionManager.shared
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showingNewAction = false
     @State private var editingAction: ScrcpyAction? = nil
     @State private var showingDeleteAlert = false
@@ -1128,61 +1131,119 @@ struct ActionsView: View {
 
     // State for "any device" action device selection
     @State private var deviceSelectorData: DeviceSelectorData? = nil
-    
+
+    private func gridColumns(for width: CGFloat) -> [GridItem] {
+        let count = IPadLayoutMetrics.sessionGridColumnCount(
+            containerWidth: width,
+            isRegularWidth: horizontalSizeClass == .regular
+        )
+        let spacing: CGFloat = horizontalSizeClass == .regular ? 16 : ScrcpyDesign.gridSpacing
+        return Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: count)
+    }
+
     var body: some View {
-        Group {
+        ZStack {
+            Color(UIColor.systemGroupedBackground)
+                .ignoresSafeArea()
+
             if actionManager.actions.isEmpty {
-                VStack {
-                    Image(systemName: "inset.filled.rectangle.and.cursorarrow")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 60, height: 60)
-                        .foregroundColor(.gray)
-                    Text("No Scrcpy Actions")
-                        .font(.title2)
-                        .bold()
-                        .padding(2)
-                    Text("Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.init(top: 1, leading: 20, bottom: 1, trailing: 20))
-                        .multilineTextAlignment(.center)
+                VStack(spacing: 20) {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.orange.opacity(0.22), Color.accentColor.opacity(0.08)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 92, height: 92)
+                        Image(systemName: "bolt.square.fill")
+                            .font(.system(size: 38, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+
+                    VStack(spacing: 8) {
+                        Text("No Scrcpy Actions")
+                            .font(.title2.weight(.bold))
+                        Text("Start a new scrcpy action by tapping the + button.\nActions are used to start scrcpy sessions and execute custom actions automatically.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                    }
+                    .padding(.horizontal, 24)
+
+                    if let onCreateAction = onCreateAction {
+                        Button {
+                            ScrcpyHaptics.lightImpact()
+                            onCreateAction()
+                        } label: {
+                            Label("New Action", systemImage: "plus")
+                                .font(.headline)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                        }
+                        .adaptiveProminentCapsuleButton()
+                        .controlSize(.large)
+                        .padding(.top, 4)
+                    }
                 }
+                .padding(32)
+                .frame(maxWidth: 420)
             } else {
-                List(actionManager.actions) { action in
-                    ActionRowView(action: action, onExecute: { executeAction(action) })
-                        .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20))
-                        .id("\(action.id)-\(action.deviceId?.uuidString ?? "none")-\(action.name)")
-                        .contextMenu {
-                            Button(action: {
-                                executeAction(action)
-                            }) {
-                                Label("Execute Action", systemImage: "play")
-                            }
-                            Button(action: {
-                                editingAction = action
-                            }) {
-                                Label("Edit Action", systemImage: "pencil")
-                            }
-                            Button(action: {
-                                actionManager.duplicateAction(action)
-                            }) {
-                                Label("Duplicate Action", systemImage: "plus.square.on.square")
-                            }
-                            Button(action: {
-                                copyURLScheme(for: action)
-                            }) {
-                                Label("Copy URL Scheme", systemImage: "link")
-                            }
-                            Button(role: .destructive, action: {
-                                actionToDelete = action
-                                showingDeleteAlert = true
-                            }) {
-                                Label("Delete Action", systemImage: "trash")
+                GeometryReader { geometry in
+                    let isRegular = horizontalSizeClass == .regular
+                    let hPadding = IPadLayoutMetrics.pageHorizontalPadding(isRegularWidth: isRegular)
+                    let effectiveWidth = min(geometry.size.width, IPadLayoutMetrics.maxGridContainerWidth) - hPadding * 2
+                    let columns = gridColumns(for: max(320, effectiveWidth))
+
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: isRegular ? 16 : ScrcpyDesign.gridSpacing) {
+                            ForEach(actionManager.actions) { action in
+                                ActionRowView(action: action, onExecute: {
+                                    ScrcpyHaptics.mediumImpact()
+                                    executeAction(action)
+                                })
+                                .id("\(action.id)-\(action.deviceId?.uuidString ?? "none")-\(action.name)")
+                                .contextMenu {
+                                    Button(action: {
+                                        executeAction(action)
+                                    }) {
+                                        Label("Execute Action", systemImage: "play.fill")
+                                    }
+                                    Button(action: {
+                                        editingAction = action
+                                    }) {
+                                        Label("Edit Action", systemImage: "pencil")
+                                    }
+                                    Button(action: {
+                                        actionManager.duplicateAction(action)
+                                    }) {
+                                        Label("Duplicate Action", systemImage: "plus.square.on.square")
+                                    }
+                                    Button(action: {
+                                        copyURLScheme(for: action)
+                                    }) {
+                                        Label("Copy URL Scheme", systemImage: "link")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive, action: {
+                                        actionToDelete = action
+                                        showingDeleteAlert = true
+                                    }) {
+                                        Label("Delete Action", systemImage: "trash")
+                                    }
+                                }
                             }
                         }
+                        .padding(.horizontal, hPadding)
+                        .padding(.top, isRegular ? 12 : 8)
+                        .padding(.bottom, 28)
+                        .frame(maxWidth: IPadLayoutMetrics.maxGridContainerWidth)
+                        .frame(maxWidth: .infinity)
+                    }
                 }
-                .listStyle(PlainListStyle())
             }
         }
         .navigationTitle("Scrcpy Actions")
@@ -1190,11 +1251,13 @@ struct ActionsView: View {
             NewActionView { action in
                 actionManager.saveAction(action)
             }
+            .adaptiveIPadSheetSizing()
         }
         .sheet(item: $editingAction) { action in
             EditActionView(action: action) { updatedAction in
                 actionManager.saveAction(updatedAction)
             }
+            .adaptiveIPadSheetSizing()
         }
         .alert("Delete Action", isPresented: $showingDeleteAlert) {
             Button("Delete", role: .destructive) {
@@ -1208,7 +1271,7 @@ struct ActionsView: View {
             }
         } message: {
             if let action = actionToDelete {
-                Text("Are you sure you want to delete '\(action.name)'?")
+                Text(String(format: NSLocalizedString("Are you sure you want to delete '%@'?", comment: "Delete action confirmation"), action.name))
             }
         }
         .alert("Execute Action", isPresented: $showingExecutionAlert) {
@@ -1233,7 +1296,7 @@ struct ActionsView: View {
                 copiedURLScheme = ""
             }
         } message: {
-            Text("URL Scheme has been copied to clipboard:\n\n\(copiedURLScheme)")
+            Text(String(format: NSLocalizedString("URL scheme has been copied to clipboard:\n\n%@", comment: "URL scheme copied message"), copiedURLScheme))
         }
         .sheet(item: $deviceSelectorData) { data in
             DeviceSelectorSheet(
@@ -1247,6 +1310,7 @@ struct ActionsView: View {
                     deviceSelectorData = nil
                 }
             )
+            .adaptiveIPadSheetSizing()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ShowActionConfirmation"))) { notification in
             if let action = notification.object as? ScrcpyAction {
@@ -1367,30 +1431,30 @@ struct ActionsView: View {
     }
     
     private func getActionExecutionSummary(_ action: ScrcpyAction) -> String {
-        var summary = "About to execute '\(action.name)'\n\n"
+        var summary = String(format: NSLocalizedString("About to execute '%@'\n\n", comment: "Action execution summary header"), action.name)
         
         if action.deviceType == .vnc {
             if !action.vncQuickActions.isEmpty {
-                summary += "VNC Actions:\n"
+                summary += NSLocalizedString("VNC Actions:\n", comment: "VNC actions summary header")
                 for vncAction in action.vncQuickActions {
-                    summary += "• \(vncAction.rawValue)\n"
+                    summary += "• \(NSLocalizedString(vncAction.rawValue, comment: "VNC quick action title"))\n"
                 }
             }
         } else {
             // ADB Action details based on type
             switch action.adbActionType {
             case .homeKey:
-                summary += "ADB Action: Home Key\n"
-                summary += "• Execute 'adb shell input keyevent 3' (KEYCODE_HOME)"
+                summary += NSLocalizedString("ADB Action: Home Key\n", comment: "ADB home key summary")
+                summary += NSLocalizedString("• Execute 'adb shell input keyevent 3' (KEYCODE_HOME)", comment: "ADB home key detail")
                 
             case .switchKey:
-                summary += "ADB Action: Switch Key\n"
-                summary += "• Execute 'adb shell input keyevent 187' (KEYCODE_APP_SWITCH)"
+                summary += NSLocalizedString("ADB Action: Switch Key\n", comment: "ADB switch key summary")
+                summary += NSLocalizedString("• Execute 'adb shell input keyevent 187' (KEYCODE_APP_SWITCH)", comment: "ADB switch key detail")
                 
             case .inputKeys:
-                summary += "ADB Action: Input Keys\n"
+                summary += NSLocalizedString("ADB Action: Input Keys\n", comment: "ADB input keys summary")
                 if !action.adbInputKeysConfig.keys.isEmpty {
-                    summary += "Key sequence (\(action.adbInputKeysConfig.intervalMs)ms interval):\n"
+                    summary += String(format: NSLocalizedString("Key sequence (%dms interval):\n", comment: "Key sequence interval header"), action.adbInputKeysConfig.intervalMs)
                     
                     // Display 4 keys per line to save space
                     let keys = action.adbInputKeysConfig.keys
@@ -1416,17 +1480,17 @@ struct ActionsView: View {
                         summary += currentLine + "\n"
                     }
                 } else {
-                    summary += "• No keys configured"
+                    summary += NSLocalizedString("• No keys configured", comment: "No keys configured")
                 }
                 
             case .shellCommands:
-                summary += "ADB Action: Shell Commands\n"
+                summary += NSLocalizedString("ADB Action: Shell Commands\n", comment: "ADB shell commands summary")
                 if !action.adbShellConfig.commands.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let commandLines = action.adbShellConfig.commands.components(separatedBy: .newlines)
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
                     
-                    summary += "Commands (\(action.adbShellConfig.intervalMs)ms interval):\n"
+                    summary += String(format: NSLocalizedString("Commands (%dms interval):\n", comment: "Shell commands interval header"), action.adbShellConfig.intervalMs)
                     
                     // Show first 5 commands
                     let displayCount = min(commandLines.count, 5)
@@ -1436,16 +1500,16 @@ struct ActionsView: View {
                     
                     // Show "and X more..." if there are more than 5 commands
                     if commandLines.count > 5 {
-                        summary += "... and \(commandLines.count - 5) more commands"
+                        summary += String(format: NSLocalizedString("... and %d more commands", comment: "More commands ellipsis"), commandLines.count - 5)
                     }
                 } else {
-                    summary += "• No commands configured"
+                    summary += NSLocalizedString("• No commands configured", comment: "No commands configured")
                 }
             }
             
             // Show legacy commands if present (for backward compatibility)
             if !action.adbCommands.isEmpty {
-                summary += "\n\nLegacy ADB Commands:\n\(action.adbCommands)"
+                summary += String(format: NSLocalizedString("\n\nLegacy ADB Commands:\n%@", comment: "Legacy ADB commands"), action.adbCommands)
             }
         }
         
@@ -1477,61 +1541,73 @@ struct ActionRowView: View {
     let action: ScrcpyAction
     let onExecute: () -> Void
 
-    @State private var deviceName: String = "Unknown Device"
+    @State private var deviceName: String = NSLocalizedString("Unknown Device", comment: "Fallback device name")
+    @State private var accentColor: Color = .accentColor
+    @State private var deviceBrandLogo: ManufacturerLogo? = nil
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 6) {
-                // Action name
+        HStack(spacing: 12) {
+            if !action.isAnyDeviceAction, let logo = deviceBrandLogo, logo.isBrandSpecific {
+                ManufacturerLogoBadgeView(
+                    logo: logo,
+                    size: 44,
+                    cornerRadius: 13
+                )
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(accentColor.opacity(0.15))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: action.isAnyDeviceAction ? "rectangle.stack.fill" : (action.deviceType == .vnc ? "desktopcomputer" : "smartphone"))
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
                 Text(action.name)
-                    .font(.headline)
+                    .font(.headline.weight(.semibold))
                     .foregroundColor(.primary)
-                    .lineLimit(2)
+                    .lineLimit(1)
 
-                // Device info
                 HStack(spacing: 6) {
-                    // Device type icon - use different icon for "any device" actions
-                    if action.isAnyDeviceAction {
-                        Image(systemName: "rectangle.stack.fill")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                    } else {
-                        Image(systemName: action.deviceType == .vnc ? "desktopcomputer" : "iphone")
-                            .font(.caption)
-                            .foregroundColor(action.deviceType == .vnc ? .blue : .green)
-                    }
-
-                    // Device name
                     Text(deviceName)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
-            }
 
-            Spacer()
-
-            VStack(alignment: .trailing, spacing: 6) {
-                // Execute button
-                Button(action: onExecute) {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title2)
-                        .foregroundColor(.blue)
-                }
-
-                // Execution timing
-                HStack(spacing: 4) {
-                    Image(systemName: action.executionTiming.icon)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-
-                    Text(executionTimingText)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    MetadataCapsuleTag(
+                        action.deviceType == .vnc ? "VNC" : "ADB",
+                        tint: action.deviceType == .vnc ? .blue : .green
+                    )
+                    MetadataCapsuleTag(
+                        executionTimingText,
+                        systemImage: action.executionTiming.icon,
+                        tint: .secondary
+                    )
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button(action: onExecute) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+            }
+            .adaptiveProminentCapsuleButton(tint: accentColor)
+            .controlSize(.small)
+            .accessibilityLabel(Text("Execute Action"))
         }
-        .padding(.vertical, 9)
+        .padding(14)
+        .elevatedCardSurface(cornerRadius: 20, accentColor: accentColor)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .adaptivePointerHover(.highlight)
+        .onTapGesture {
+            onExecute()
+        }
         .onAppear {
             loadDeviceName()
         }
@@ -1546,32 +1622,39 @@ struct ActionRowView: View {
     private var executionTimingText: String {
         switch action.executionTiming {
         case .confirmation:
-            return "Confirm"
+            return NSLocalizedString("Confirm", comment: "Action execution timing badge")
         case .immediate:
-            return "Immediate"
+            return NSLocalizedString("Immediate", comment: "Action execution timing badge")
         case .delayed:
-            return "\(action.delaySeconds)s"
+            return String(format: NSLocalizedString("%ds", comment: "Delayed seconds badge"), action.delaySeconds)
         }
     }
 
     private func loadDeviceName() {
-        // Check if this is an "any device" action
         if action.isAnyDeviceAction {
             let deviceTypeName = action.deviceType == .vnc ? "VNC" : "ADB"
-            deviceName = "Any \(deviceTypeName) Device"
+            deviceName = String(format: NSLocalizedString("Any %@ Device", comment: "Any device label"), deviceTypeName)
+            accentColor = .orange
+            deviceBrandLogo = nil
             return
         }
 
         guard let deviceId = action.deviceId else {
-            deviceName = "No Device"
+            deviceName = NSLocalizedString("No Device", comment: "No device label")
+            accentColor = .secondary
+            deviceBrandLogo = nil
             return
         }
 
         let sessions = SessionManager.shared.loadSessions()
         if let session = sessions.first(where: { $0.deviceId == deviceId }) {
-            deviceName = session.sessionName.isEmpty ? "\(session.hostReal):\(session.port)" : session.sessionName
+            deviceName = session.displayTitle
+            accentColor = session.brandProfile.accentColor
+            deviceBrandLogo = session.brandProfile.logo
         } else {
-            deviceName = "Device Not Found"
+            deviceName = NSLocalizedString("Device Not Found", comment: "Device not found label")
+            accentColor = .secondary
+            deviceBrandLogo = nil
         }
     }
 }
@@ -1608,7 +1691,10 @@ struct DeviceSelectorSheet: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
 
-                    Text("Choose which \(action.deviceType == .vnc ? "VNC" : "ADB") device to execute this action on")
+                    Text(String(
+                        format: NSLocalizedString("Choose which %@ device to execute this action on", comment: "Choose device prompt"),
+                        action.deviceType == .vnc ? "VNC" : "ADB"
+                    ))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -1631,7 +1717,7 @@ struct DeviceSelectorSheet: View {
                                 .frame(width: 40)
 
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(session.sessionName.isEmpty ? "\(session.hostReal):\(session.port)" : session.sessionName)
+                                Text(session.displayTitle)
                                     .font(.headline)
                                     .foregroundColor(.primary)
 
@@ -1661,6 +1747,7 @@ struct DeviceSelectorSheet: View {
                 }
             )
         }
+        .navigationViewStyle(StackNavigationViewStyle())
     }
 }
 

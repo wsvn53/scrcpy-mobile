@@ -18,6 +18,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import "ScrcpyCommon.h"
 #import "ScrcpyRuntime.h"
+#import "ScrcpyCoreBridge.h"
 
 // C function implementation
 // SDL3: SDL_KeyboardEvent.keysym was flattened into the event (key /
@@ -233,6 +234,10 @@ void ScrcpyTryResetVideo(void) {
 }
 
 - (UIWindowScene *)currentScene {
+    UIWindowScene *preferred = ScrcpyGetPreferredWindowScene();
+    if (preferred != nil && preferred.activationState != UISceneActivationStateUnattached) {
+        return preferred;
+    }
     return GetCurrentWindowScene();
 }
 
@@ -258,6 +263,13 @@ void ScrcpyTryResetVideo(void) {
     // Update session completion and arguments
     self.sessionCompletion = completion;
     self.sessionArguments = arguments;
+
+    // Report initial ADB connect progress immediately so UI shows localized target address
+    if (host.length > 0 && port.length > 0) {
+        self.scrcpyStatus = ScrcpyStatusConnecting;
+        NSString *connectingMessage = [NSString stringWithFormat:NSLocalizedString(@"Connecting to %@:%@", nil), host, port];
+        ScrcpyUpdateStatus(ScrcpyStatusConnecting, connectingMessage.UTF8String);
+    }
     
     // First kill the ADB server before connecting
     __weak typeof(self) weakSelf = self;
@@ -268,10 +280,11 @@ void ScrcpyTryResetVideo(void) {
         NSArray *connectedDevices = [ADBClient.shared adbDevices];
         NSLog(@"ADB Devices: %@", connectedDevices);
         
-        NSString *authTips = @"\n\nPlease check and accpet the adb authorization request on your device.";
+        NSString *authTips = NSLocalizedString(@"\n\nPlease check and accept the ADB authorization request on your device.", nil);
 
         if (returnCode != 0 || [connectResult containsString:@"failed"]) {
             NSLog(@"❌ ADB connect failed: %@", connectResult);
+            NSString *rawResult = connectResult.length > 0 ? connectResult : NSLocalizedString(@"ADB connection failed", nil);
 
             // A "failed to connect" here means adb could not even reach the
             // target socket — this is a reachability problem, not a pending
@@ -281,31 +294,32 @@ void ScrcpyTryResetVideo(void) {
             // Tailscale forward's upstream address is not reachable inside the
             // tailnet (e.g. a LAN IP after leaving WiFi). Give network-aware
             // guidance instead.
-            BOOL unreachable = [connectResult containsString:@"failed to connect"]
-                            || [connectResult containsString:@"Connection refused"]
-                            || [connectResult containsString:@"cannot connect"];
+            BOOL unreachable = [rawResult containsString:@"failed to connect"]
+                            || [rawResult containsString:@"Connection refused"]
+                            || [rawResult containsString:@"cannot connect"]
+                            || [rawResult containsString:@"unable to connect"];
             NSString *tips = authTips;
             if (unreachable) {
                 BOOL usingTailscale = [arguments[@"isUsingTailscale"] boolValue];
                 if (usingTailscale) {
-                    NSString *remoteHost = arguments[@"tailscaleRemoteHost"] ?: @"the target address";
+                    NSString *remoteHost = arguments[@"tailscaleRemoteHost"] ?: NSLocalizedString(@"the target address", nil);
                     NSString *remotePort = arguments[@"tailscaleRemotePort"] ?: @"";
                     NSString *remote = remotePort.length ? [NSString stringWithFormat:@"%@:%@", remoteHost, remotePort] : remoteHost;
                     tips = [NSString stringWithFormat:
-                            @"\n\nTailscale could not reach %@ inside the tailnet. Make sure the Android device is joined to the same Tailscale network (or reachable via a subnet router), and that you use its Tailscale IP / MagicDNS name rather than a LAN address such as 192.168.x.x.", remote];
+                            NSLocalizedString(@"\n\nTailscale could not reach %@ inside the tailnet. Make sure the Android device is joined to the same Tailscale network (or reachable via a subnet router), and that you use its Tailscale IP / MagicDNS name rather than a LAN address such as 192.168.x.x.", nil), remote];
                 } else {
-                    tips = @"\n\nCould not reach the device. Check that the IP/port is correct, the device is powered on and on the same network, and that wireless debugging (adb over TCP) is enabled.";
+                    tips = NSLocalizedString(@"\n\nCould not reach the device. Check that the IP/port is correct, the device is powered on and on the same network, and that wireless debugging (ADB over TCP) is enabled.", nil);
                 }
             }
 
-            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, [connectResult stringByAppendingString:tips].UTF8String);
+            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, [rawResult stringByAppendingString:tips].UTF8String);
             return;
         }
         
         // Check if the device is connected
         if (connectedDevices.count == 0) {
             NSLog(@"❌ No ADB devices connected");
-            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, "No ADB devices connected");
+            ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, NSLocalizedString(@"No ADB devices connected", nil).UTF8String);
             return;
         }
         
@@ -313,21 +327,55 @@ void ScrcpyTryResetVideo(void) {
         for (ADBDevice *device in connectedDevices) {
             if ([device.serial isEqualToString:serial] && device.status != ADBDeviceStatusDevice) {
                 NSLog(@"🦺 ADB device connected status: %@", device);
-                NSString *errorMessage = [NSString stringWithFormat:@"Device connect status:\n%@ -> %@%@", device.serial, device.statusText, authTips];
+                NSString *localizedStatus = [self.class localizedADBDeviceStatusText:device.statusText];
+                NSString *errorMessage = [NSString stringWithFormat:NSLocalizedString(@"Device connect status:\n%@ -> %@%@", nil), device.serial, localizedStatus, authTips];
                 ScrcpyUpdateStatus(ScrcpyStatusConnectingFailed, errorMessage.UTF8String);
                 return;
             }
         }
         
         // Notify completion when ADB connected
-        strongSelf.sessionCompletion(ScrcpyStatusADBConnected, connectResult);
+        if (strongSelf.sessionCompletion) {
+            strongSelf.sessionCompletion(ScrcpyStatusADBConnected, connectResult ?: @"");
+        }
         
         // Perform selector to prevent runloop hang, this will cause view not rendering
         [self performSelectorOnMainThread:@selector(startScrcpy:) withObject:serial waitUntilDone:NO];
     }];
 }
 
-- (NSString *)optionArgumentKeyMapping:(NSString *)key {
++ (NSString *)localizedADBDeviceStatusText:(nullable NSString *)statusText {
+    NSString *lower = [statusText lowercaseString];
+    if ([lower isEqualToString:@"unauthorized"]) {
+        return NSLocalizedString(@"unauthorized", nil);
+    }
+    if ([lower isEqualToString:@"offline"]) {
+        return NSLocalizedString(@"offline", nil);
+    }
+    if ([lower isEqualToString:@"recovery"]) {
+        return NSLocalizedString(@"recovery", nil);
+    }
+    if ([lower isEqualToString:@"bootloader"]) {
+        return NSLocalizedString(@"bootloader", nil);
+    }
+    if ([lower isEqualToString:@"device"]) {
+        return NSLocalizedString(@"device", nil);
+    }
+    return statusText.length > 0 ? statusText : NSLocalizedString(@"unknown", nil);
+}
+
++ (NSString *)resolvedAudioMixModeForRawValue:(nullable NSString *)rawValue {
+    NSString *normalized = [rawValue lowercaseString];
+    if ([normalized isEqualToString:@"duck"]) {
+        return @"duck";
+    }
+    if ([normalized isEqualToString:@"solo"]) {
+        return @"solo";
+    }
+    return @"mix";
+}
+
++ (NSString *)optionArgumentKeyMapping:(NSString *)key {
     NSDictionary *supportedOptions = @{
         @"maxScreenSize": @"--max-size",
         @"bitRate": @"--video-bit-rate",
@@ -337,6 +385,8 @@ void ScrcpyTryResetVideo(void) {
         @"videoEncoder": @"--video-encoder",
         @"audioCodec": @"--audio-codec",
         @"audioEncoder": @"--audio-encoder",
+        @"audioBitRate": @"--audio-bit-rate",
+        @"audioBuffer": @"--audio-buffer",
         @"videoBuffer": @"--video-buffer",
         @"turnScreenOff": @"--turn-screen-off",
         @"stayAwake": @"--stay-awake",
@@ -344,7 +394,7 @@ void ScrcpyTryResetVideo(void) {
         @"noCleanup": @"--no-cleanup",
         @"forceAdbForward": @"--force-adb-forward",
         @"displayId": @"--display-id",
-        // v4.0 new flags
+        // v4.0 new flags & virtual desktop options
         @"keepActive": @"--keep-active",
         @"backgroundColor": @"--background-color",
         @"flexDisplay": @"--flex-display",
@@ -353,11 +403,14 @@ void ScrcpyTryResetVideo(void) {
         @"minSizeAlignment": @"--min-size-alignment",
         @"cameraTorch": @"--camera-torch",
         @"cameraZoom": @"--camera-zoom",
+        @"displayImePolicy": @"--display-ime-policy",
+        @"startApp": @"--start-app",
+        @"noVdDestroyContent": @"--no-vd-destroy-content",
     };
     return supportedOptions[key] ?: nil;
 }
 
-- (NSString *)reverseOptionArgumentKeyMapping:(NSString *)key {
++ (NSString *)reverseOptionArgumentKeyMapping:(NSString *)key {
     NSDictionary *supportedOptions = @{
         @"enableAudio": @"--no-audio",
         @"enableClipboardSync": @"--no-clipboard-autosync",
@@ -365,7 +418,7 @@ void ScrcpyTryResetVideo(void) {
     return supportedOptions[key] ?: nil;
 }
 
-- (NSArray *)buildScrcpyArgs:(NSString *)serial {
++ (NSArray<NSString *> *)buildScrcpyArgsForSerial:(NSString *)serial sessionArguments:(NSDictionary *)sessionArguments {
     // Default arguments init
     NSMutableDictionary *args = [NSMutableDictionary dictionaryWithDictionary:@{
 #ifdef DEBUG
@@ -381,69 +434,139 @@ void ScrcpyTryResetVideo(void) {
         @"--audio-output-buffer": @"10",
         @"--shortcut-mod": @"lctrl,rctrl,lalt,ralt",
     }];
-    
-    // Check if new display is enabled and add --new-display argument
-    if (self.sessionArguments[@"adbOptions"][@"startNewDisplay"] && 
-        [self.sessionArguments[@"adbOptions"][@"startNewDisplay"] boolValue]) {
-        
+
+    NSDictionary *adbOptions = sessionArguments[@"adbOptions"];
+    if (![adbOptions isKindOfClass:[NSDictionary class]]) {
+        adbOptions = @{};
+    }
+
+    BOOL isNewDisplayEnabled = (adbOptions[@"startNewDisplay"] && [adbOptions[@"startNewDisplay"] boolValue]);
+
+    // Check if new display (Virtual Desktop / DeX mode) is enabled and add --new-display argument
+    if (isNewDisplayEnabled) {
         // Build new display string based on user configuration
-        NSString *displayWidth = self.sessionArguments[@"adbOptions"][@"displayWidth"];
-        NSString *displayHeight = self.sessionArguments[@"adbOptions"][@"displayHeight"];
-        NSString *displayDPI = self.sessionArguments[@"adbOptions"][@"displayDPI"];
-        
+        NSString *displayWidth = [adbOptions[@"displayWidth"] isKindOfClass:[NSString class]] ? adbOptions[@"displayWidth"] : @"";
+        NSString *displayHeight = [adbOptions[@"displayHeight"] isKindOfClass:[NSString class]] ? adbOptions[@"displayHeight"] : @"";
+        NSString *displayDPI = [adbOptions[@"displayDPI"] isKindOfClass:[NSString class]] ? adbOptions[@"displayDPI"] : @"";
+
         NSMutableString *newDisplayValue = [NSMutableString string];
-        
+
         // Add width and height if provided
-        if (displayWidth && displayWidth.length > 0 && displayHeight && displayHeight.length > 0) {
+        if (displayWidth.length > 0 && displayHeight.length > 0) {
             [newDisplayValue appendFormat:@"%@x%@", displayWidth, displayHeight];
         }
-        
-        // Add DPI if provided  
-        if (displayDPI && displayDPI.length > 0) {
-            if (newDisplayValue.length > 0) {
-                [newDisplayValue appendFormat:@"/%@", displayDPI];
-            } else {
-                [newDisplayValue appendFormat:@"/%@", displayDPI];
-            }
+
+        // Add DPI if provided
+        if (displayDPI.length > 0) {
+            [newDisplayValue appendFormat:@"/%@", displayDPI];
         }
-        
+
         // Use the new display value or default if empty
         if (newDisplayValue.length > 0) {
             [args setObject:newDisplayValue forKey:@"--new-display"];
         } else {
             [args setObject:@(YES) forKey:@"--new-display"];
         }
+
+        // Keep virtual display app content alive across resizes/disconnects unless explicitly disabled
+        BOOL keepContent = ([adbOptions[@"virtualDisplayKeepContent"] isKindOfClass:[NSNumber class]])
+            ? [adbOptions[@"virtualDisplayKeepContent"] boolValue]
+            : YES;
+        if (keepContent) {
+            [args setObject:@(YES) forKey:@"--no-vd-destroy-content"];
+        }
+
+        // Show Android soft keyboard inside the virtual display by default
+        BOOL localIME = ([adbOptions[@"virtualDisplayLocalIME"] isKindOfClass:[NSNumber class]])
+            ? [adbOptions[@"virtualDisplayLocalIME"] boolValue]
+            : YES;
+        if (localIME) {
+            [args setObject:@"local" forKey:@"--display-ime-policy"];
+        }
+
+        // Enable server-side dynamic virtual display resizing (scrcpy v4.0 --flex-display)
+        // while keeping letterbox aspect-fit rendering on iOS/iPadOS.
+        NSDictionary *customFlagsCheck = [adbOptions[@"customFlags"] isKindOfClass:[NSDictionary class]] ? adbOptions[@"customFlags"] : nil;
+        BOOL hasCropFlag = (customFlagsCheck[@"crop"] != nil || customFlagsCheck[@"--crop"] != nil);
+        BOOL flexDisabledExplicitly = ([customFlagsCheck[@"flex-display"] isEqualToString:@"false"] ||
+                                       [customFlagsCheck[@"--flex-display"] isEqualToString:@"false"]);
+        if (!hasCropFlag && !flexDisabledExplicitly) {
+            [args setObject:@(YES) forKey:@"--flex-display"];
+            [args setObject:@"letterbox" forKey:@"--render-fit"];
+        }
+
+        // Optional initial app to launch directly inside the virtual display
+        NSString *startApp = [adbOptions[@"virtualDisplayStartApp"] isKindOfClass:[NSString class]]
+            ? [(NSString *)adbOptions[@"virtualDisplayStartApp"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            : @"";
+        if (startApp.length > 0) {
+            [args setObject:startApp forKey:@"--start-app"];
+        }
     }
-    
+
+    BOOL audioEnabled = [adbOptions[@"enableAudio"] isKindOfClass:[NSNumber class]]
+        ? [adbOptions[@"enableAudio"] boolValue]
+        : YES;
+    NSString *audioCodec = [adbOptions[@"audioCodec"] isKindOfClass:[NSString class]]
+        ? [(NSString *)adbOptions[@"audioCodec"] lowercaseString]
+        : @"opus";
+    BOOL audioCodecSupportsBitRate = (audioCodec.length == 0 ||
+                                      [audioCodec isEqualToString:@"opus"] ||
+                                      [audioCodec isEqualToString:@"aac"]);
+
     // Merge with session arguments
-    for (NSString *key in self.sessionArguments[@"adbOptions"]) {
-        if ([@[@"id", @"startNewDisplay", @"volumeScale"] containsObject:key]) {
+    for (NSString *key in adbOptions) {
+        if ([@[
+            @"id",
+            @"startNewDisplay",
+            @"volumeScale",
+            @"enableHardwareDecoding",
+            @"followRemoteOrientation",
+            @"customFlags",
+            @"virtualDisplayAutoFitWindow",
+            @"virtualDisplayDPIPreset",
+            @"virtualDisplayKeepContent",
+            @"virtualDisplayLocalIME",
+            @"virtualDisplayStartApp"
+        ] containsObject:key]) {
             continue;
         }
-        
+
         // Skip display parameters as they are handled by --new-display
         if ([@[@"displayWidth", @"displayHeight", @"displayDPI"] containsObject:key]) {
             continue;
         }
-        
+
+        // scrcpy forbids specifying both --display-id and --new-display
+        if (isNewDisplayEnabled && [key isEqualToString:@"displayId"]) {
+            continue;
+        }
+
+        // --audio-bit-rate only applies to lossy codecs (opus / aac) when audio is enabled
+        if ([key isEqualToString:@"audioBitRate"]) {
+            if (!audioEnabled || !audioCodecSupportsBitRate) {
+                continue;
+            }
+        }
+
         // Check reverse option which should be removed
         NSString *reverseKey = [self reverseOptionArgumentKeyMapping:key];
         if (reverseKey) {
-            id reverseValue = self.sessionArguments[@"adbOptions"][key];
+            id reverseValue = adbOptions[key];
             if ([reverseValue isKindOfClass:[NSNumber class]] && [reverseValue boolValue] == NO) {
                 [args setObject:@(YES) forKey:reverseKey];
             }
             continue;
         }
-        
+
         NSString *argKey = [self optionArgumentKeyMapping:key];
         if (!argKey) {
             NSLog(@"⚠️ Unsupported option key: %@", key);
             continue;
         }
-        
-        id argValue = self.sessionArguments[@"adbOptions"][key];
-        
+
+        id argValue = adbOptions[key];
+
         // Handle boolean values
         if ([argValue isKindOfClass:[NSNumber class]]) {
             if ([argValue boolValue] == YES) {
@@ -451,27 +574,27 @@ void ScrcpyTryResetVideo(void) {
             }
             continue;
         }
-        
+
         // Handle string values
         if ([argValue isKindOfClass:[NSString class]] && [(NSString *)argValue length] > 0) {
             args[argKey] = argValue;
             continue;
         }
-        
+
         // Not supported options
         NSLog(@"⚠️ Unsupported option value: %@, %@", key, argValue);
     }
-    
+
     // Handle customFlags - add custom parameters with "--" prefix
-    NSDictionary *customFlags = self.sessionArguments[@"adbOptions"][@"customFlags"];
+    NSDictionary *customFlags = adbOptions[@"customFlags"];
     if ([customFlags isKindOfClass:[NSDictionary class]]) {
         NSLog(@"🔧 Processing customFlags: %@", customFlags);
         for (NSString *flagName in customFlags) {
             NSString *flagValue = customFlags[flagName];
-            
+
             // Add "--" prefix if not present
             NSString *scrcpyFlagName = [flagName hasPrefix:@"--"] ? flagName : [NSString stringWithFormat:@"--%@", flagName];
-            
+
             if ([flagValue isEqualToString:@"true"] || [flagValue isEqualToString:@""]) {
                 // Boolean flag
                 [args setObject:@(YES) forKey:scrcpyFlagName];
@@ -487,7 +610,7 @@ void ScrcpyTryResetVideo(void) {
             }
         }
     }
-    
+
     NSMutableArray *argv = [NSMutableArray arrayWithArray:@[@"scrcpy"]];
     for (NSString *key in args) {
         id value = args[key];
@@ -497,13 +620,23 @@ void ScrcpyTryResetVideo(void) {
             [argv addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
         }
     }
-    
+
     return [argv copy];
+}
+
+- (NSArray *)buildScrcpyArgs:(NSString *)serial {
+    return [self.class buildScrcpyArgsForSerial:serial sessionArguments:self.sessionArguments ?: @{}];
 }
 
 - (void)startScrcpy:(NSString *)serial {
     self.scrcpyStatus = ScrcpyStatusConnecting;
-    ScrcpyUpdateStatus(ScrcpyStatusConnecting, "Connecting to ADB device");
+    ScrcpyUpdateStatus(ScrcpyStatusConnecting, NSLocalizedString(@"Connecting to ADB device", nil).UTF8String);
+
+    // Apply user's audio coexistence preference BEFORE SDL initializes CoreAudio
+    NSString *storedMixMode = [[NSUserDefaults standardUserDefaults] stringForKey:@"settings.audio.mix_mode"];
+    NSString *mixMode = [self.class resolvedAudioMixModeForRawValue:storedMixMode];
+    SDL_SetHint("SCRCPY_IOS_AUDIO_MIX_MODE", mixMode.UTF8String);
+    NSLog(@"🔊 [ScrcpyADBClient] Set SCRCPY_IOS_AUDIO_MIX_MODE=%@", mixMode);
     
     // Init SDL Delegate
     [self.sdlDelegate application:[UIApplication sharedApplication] didFinishLaunchingWithOptions:nil];
@@ -577,7 +710,7 @@ void ScrcpyTryResetVideo(void) {
     SDL_PushEvent(&event);
     
     // 使用新的 ScrcpyUpdateStatus 函数发送断开连接状态通知
-    ScrcpyUpdateStatus(ScrcpyStatusDisconnected, "User disconnected from ADB client");
+    ScrcpyUpdateStatus(ScrcpyStatusDisconnected, NSLocalizedString(@"User disconnected from ADB client", nil).UTF8String);
     
     NSLog(@"🔌 [ScrcpyADBClient] Disconnection initiated - status notification sent");
 }
@@ -654,12 +787,49 @@ void ScrcpyTryResetVideo(void) {
     if (status != ScrcpyStatusSDLWindowCreated) {
         return;
     }
-    
-    // Set SDL Window to current scene on main thread
-    NSLog(@"SDL Window: %@", self.sdlDelegate.window);
-    self.sdlDelegate.window.windowScene = self.currentScene;
-    NSLog(@"SDL Window Scene: %@", self.sdlDelegate.window.windowScene);
-    [self.sdlDelegate.window makeKeyWindow];
+
+    // Keep server-side flex_display active for dynamic virtual display resizing,
+    // while preventing screen.c from pushing unscaled logical iOS points on resize.
+    ScrcpyCoreSetClientAutoFlexResizeEnabled(false);
+
+    // Resolve the actual SDL-owned UIWindow (never fall back to SwiftUI's window),
+    // bind it to the target scene, and force full-scene opaque black bounds for iPadOS windowing.
+    UIWindowScene *targetScene = self.currentScene;
+    UIWindow *sdlWindow = ScrcpyResolveSDLUIWindow() ?: self.sdlDelegate.window;
+    NSLog(@"SDL Window: %@ (targetScene: %@)", sdlWindow, targetScene);
+    if (sdlWindow) {
+        if (targetScene && sdlWindow.windowScene != targetScene) {
+            sdlWindow.windowScene = targetScene;
+        }
+        sdlWindow.backgroundColor = [UIColor blackColor];
+        sdlWindow.opaque = YES;
+        sdlWindow.clipsToBounds = YES;
+        CGRect sceneBounds = targetScene ? targetScene.coordinateSpace.bounds : sdlWindow.bounds;
+        if (sceneBounds.size.width > 0 && sceneBounds.size.height > 0) {
+            sdlWindow.frame = sceneBounds;
+            if (sdlWindow.rootViewController.view) {
+                sdlWindow.rootViewController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                sdlWindow.rootViewController.view.backgroundColor = [UIColor blackColor];
+                sdlWindow.rootViewController.view.opaque = YES;
+                sdlWindow.rootViewController.view.frame = sdlWindow.bounds;
+            }
+        }
+        [sdlWindow makeKeyAndVisible];
+
+        // Suppress automatic iOS/iPadOS software keyboard triggered by upstream screen.c SDL_StartTextInput()
+        SDL_Window *kbWin = SDL_GetKeyboardFocus();
+        if (kbWin) {
+            SDL_StopTextInput(kbWin);
+        }
+        [sdlWindow endEditing:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SDL_Window *deferredKbWin = SDL_GetKeyboardFocus();
+            if (deferredKbWin) {
+                SDL_StopTextInput(deferredKbWin);
+            }
+            [sdlWindow endEditing:YES];
+        });
+    }
 }
 
 // Resolve the user's configured background-active duration.

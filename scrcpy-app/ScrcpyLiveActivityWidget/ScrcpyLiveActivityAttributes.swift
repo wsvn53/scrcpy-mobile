@@ -58,15 +58,29 @@ public struct ScrcpyLiveActivityAttributes: ActivityAttributes {
             }
         }
         
+        /// Status code classification:
+        /// 0 = disconnected, 1 = adbConnected, 2 = sdlInited, 3 = sdlWindowCreated,
+        /// 4 = connecting, 5 = connectingFailed, 6 = connected, 7 = sdlWindowAppeared
+        public var isConnectedState: Bool {
+            return connectionStatusCode == 3 || connectionStatusCode == 6 || connectionStatusCode == 7
+        }
+
+        public var isConnectingState: Bool {
+            return connectionStatusCode == 1 || connectionStatusCode == 2 || connectionStatusCode == 4
+        }
+
+        public var isFailedState: Bool {
+            return connectionStatusCode == 5
+        }
+
         // 获取状态颜色
         public var statusColor: Color {
-            // 当状态码大于等于 Window Created 状态时，都显示绿色
-            if connectionStatusCode >= 3 { // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+            if isConnectedState {
                 return .green
-            } else if connectionStatus == "Connecting" || connectionStatus.contains("Connecting") {
-                return .orange
-            } else if connectionStatus.contains("Failed") || connectionStatus.contains("Error") {
+            } else if isFailedState || connectionStatus.localizedCaseInsensitiveContains("failed") || connectionStatus.localizedCaseInsensitiveContains("error") {
                 return .red
+            } else if isConnectingState || connectionStatus.localizedCaseInsensitiveContains("connecting") {
+                return .orange
             } else {
                 return .gray
             }
@@ -74,25 +88,33 @@ public struct ScrcpyLiveActivityAttributes: ActivityAttributes {
         
         // 获取状态图标
         public var statusIcon: String {
-            // 当状态码大于等于 Window Created 状态时，都显示成功图标
-            if connectionStatusCode >= 3 { // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+            if isConnectedState {
                 return "checkmark.circle.fill"
-            } else if connectionStatus == "Connecting" || connectionStatus.contains("Connecting") {
-                return "arrow.clockwise.circle.fill"
-            } else if connectionStatus.contains("Failed") || connectionStatus.contains("Error") {
+            } else if isFailedState || connectionStatus.localizedCaseInsensitiveContains("failed") || connectionStatus.localizedCaseInsensitiveContains("error") {
                 return "xmark.circle.fill"
+            } else if isConnectingState || connectionStatus.localizedCaseInsensitiveContains("connecting") {
+                return "arrow.clockwise.circle.fill"
             } else {
                 return "circle"
             }
         }
         
-        // 获取显示状态文案
+        // 获取显示状态文案（始终本地化，不透传英文状态）
         public var displayStatus: String {
-            // 当状态码大于等于 Window Created 状态时，都显示"已连接"
-            if connectionStatusCode >= 3 { // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
-                return "已连接"
+            if isConnectedState {
+                return NSLocalizedString("Connected", comment: "Live Activity status: connected")
+            } else if isFailedState {
+                return NSLocalizedString("Connection Failed", comment: "Live Activity status: failed")
+            } else if connectionStatusCode == 1 {
+                return NSLocalizedString("ADB Connected", comment: "Live Activity status: ADB connected")
+            } else if connectionStatusCode == 2 {
+                return NSLocalizedString("Initializing", comment: "Live Activity status: initializing")
+            } else if connectionStatusCode == 4 {
+                return NSLocalizedString("Connecting", comment: "Live Activity status: connecting")
+            } else if connectionStatusCode == 0 {
+                return NSLocalizedString("Disconnected", comment: "Live Activity status: disconnected")
             } else {
-                return connectionStatus
+                return NSLocalizedString(connectionStatus, comment: "Live Activity fallback status")
             }
         }
     }

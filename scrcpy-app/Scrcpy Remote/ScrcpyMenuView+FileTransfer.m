@@ -24,12 +24,12 @@
         return;
     }
 
-    UIAlertController *actionSheet = [UIAlertController alertControllerWithTitle:@"Send Files or Photos"
-                                                                         message:@"Choose the source of files to send to the device"
+    UIAlertController *actionSheet = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Send Files or Photos", nil)
+                                                                         message:NSLocalizedString(@"Choose the source of files to send to the device", nil)
                                                                   preferredStyle:UIAlertControllerStyleActionSheet];
 
     // Browse Files action
-    UIAlertAction *browseFilesAction = [UIAlertAction actionWithTitle:@"Browse Files"
+    UIAlertAction *browseFilesAction = [UIAlertAction actionWithTitle:NSLocalizedString(@"Browse Files", nil)
                                                                 style:UIAlertActionStyleDefault
                                                               handler:^(UIAlertAction * _Nonnull action) {
         NSLog(@"📂 [ScrcpyMenuView] User selected Browse Files");
@@ -38,7 +38,7 @@
     [actionSheet addAction:browseFilesAction];
 
     // Browse Photo Library action
-    UIAlertAction *browsePhotosAction = [UIAlertAction actionWithTitle:@"Browse Photo Library"
+    UIAlertAction *browsePhotosAction = [UIAlertAction actionWithTitle:NSLocalizedString(@"Browse Photo Library", nil)
                                                                  style:UIAlertActionStyleDefault
                                                                handler:^(UIAlertAction * _Nonnull action) {
         NSLog(@"🖼️ [ScrcpyMenuView] User selected Browse Photo Library");
@@ -51,18 +51,18 @@
     [actionSheet addAction:browsePhotosAction];
 
     // Cancel action
-    UIAlertAction *cancelAction = [UIAlertAction actionWithTitle:@"Cancel"
+    UIAlertAction *cancelAction = [UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", nil)
                                                            style:UIAlertActionStyleCancel
                                                          handler:^(UIAlertAction * _Nonnull action) {
         NSLog(@"❌ [ScrcpyMenuView] User cancelled Send Files or Photos");
     }];
     [actionSheet addAction:cancelAction];
 
-    // For iPad: configure popover presentation
+    // For iPad: configure popover presentation safely
     if (actionSheet.popoverPresentationController) {
-        UIWindow *window = [self activeWindow];
-        actionSheet.popoverPresentationController.sourceView = window;
-        actionSheet.popoverPresentationController.sourceRect = CGRectMake(window.bounds.size.width / 2, window.bounds.size.height / 2, 0, 0);
+        UIView *anchorView = [self activeWindow] ?: topVC.view;
+        actionSheet.popoverPresentationController.sourceView = anchorView;
+        actionSheet.popoverPresentationController.sourceRect = CGRectMake(anchorView.bounds.size.width / 2, anchorView.bounds.size.height / 2, 1, 1);
         actionSheet.popoverPresentationController.permittedArrowDirections = 0;
     }
 
@@ -270,6 +270,7 @@
     // Initialize dictionaries
     self.fileProgressViews = [NSMutableDictionary dictionary];
     self.fileStatusLabels = [NSMutableDictionary dictionary];
+    self.fileTransferStates = [NSMutableDictionary dictionary];
 
     // Calculate popup size
     CGFloat popupWidth = 320.0;
@@ -296,7 +297,7 @@
 
     // Header label
     self.fileTransferHeaderLabel = [[UILabel alloc] initWithFrame:CGRectMake(padding, padding, popupWidth - padding * 2, 30)];
-    self.fileTransferHeaderLabel.text = [NSString stringWithFormat:@"📤 Sending %lu file(s)...", (unsigned long)self.pendingFileURLs.count];
+    self.fileTransferHeaderLabel.text = [NSString stringWithFormat:NSLocalizedString(@"📤 Sending %lu file(s)...", nil), (unsigned long)self.pendingFileURLs.count];
     self.fileTransferHeaderLabel.textColor = [UIColor whiteColor];
     self.fileTransferHeaderLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
     self.fileTransferHeaderLabel.textAlignment = NSTextAlignmentCenter;
@@ -336,11 +337,12 @@
 
         // Status label
         UILabel *statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 38, rowView.bounds.size.width, 18)];
-        statusLabel.text = @"Waiting...";
+        statusLabel.text = NSLocalizedString(@"Waiting...", nil);
         statusLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.7];
         statusLabel.font = [UIFont systemFontOfSize:12.0];
         [rowView addSubview:statusLabel];
         self.fileStatusLabels[fileKey] = statusLabel;
+        self.fileTransferStates[fileKey] = @(ScrcpyFileTransferStateWaiting);
 
         [self.fileTransferScrollView addSubview:rowView];
         yOffset += rowHeight;
@@ -353,7 +355,7 @@
     self.fileTransferCloseButton.frame = CGRectMake((popupWidth - cancelButtonWidth) / 2, popupHeight - cancelButtonHeight - padding + 8, cancelButtonWidth, 36);
     self.fileTransferCloseButton.backgroundColor = [UIColor systemRedColor];
     self.fileTransferCloseButton.layer.cornerRadius = 18.0;
-    [self.fileTransferCloseButton setTitle:@"Cancel" forState:UIControlStateNormal];
+    [self.fileTransferCloseButton setTitle:NSLocalizedString(@"Cancel", nil) forState:UIControlStateNormal];
     [self.fileTransferCloseButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.fileTransferCloseButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightMedium];
     [self.fileTransferCloseButton addTarget:self action:@selector(cancelFileTransfer) forControlEvents:UIControlEventTouchUpInside];
@@ -384,6 +386,7 @@
         self.fileTransferScrollView = nil;
         self.fileProgressViews = nil;
         self.fileStatusLabels = nil;
+        self.fileTransferStates = nil;
         self.pendingFileURLs = nil;
         self.fileTransferCloseButton = nil;
         self.fileTransferHeaderLabel = nil;
@@ -396,21 +399,31 @@
     [self hideFileTransferProgress];
 }
 
-- (void)updateFileProgress:(NSInteger)fileIndex progress:(float)progress status:(NSString *)status {
+- (void)updateFileProgress:(NSInteger)fileIndex progress:(float)progress status:(NSString *)status state:(ScrcpyFileTransferState)state {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *fileKey = [NSString stringWithFormat:@"%ld", (long)fileIndex];
         UIProgressView *progressView = self.fileProgressViews[fileKey];
         UILabel *statusLabel = self.fileStatusLabels[fileKey];
+        self.fileTransferStates[fileKey] = @(state);
 
         if (progressView) {
             [progressView setProgress:progress animated:YES];
         }
         if (statusLabel) {
             statusLabel.text = status;
-            if ([status containsString:@"Complete"]) {
-                statusLabel.textColor = [UIColor systemGreenColor];
-            } else if ([status containsString:@"Failed"] || [status containsString:@"Cancelled"]) {
-                statusLabel.textColor = [UIColor systemRedColor];
+            switch (state) {
+                case ScrcpyFileTransferStateCompleted:
+                    statusLabel.textColor = [UIColor systemGreenColor];
+                    break;
+                case ScrcpyFileTransferStateFailed:
+                case ScrcpyFileTransferStateCancelled:
+                    statusLabel.textColor = [UIColor systemRedColor];
+                    break;
+                case ScrcpyFileTransferStateWaiting:
+                case ScrcpyFileTransferStateTransferring:
+                default:
+                    statusLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.7];
+                    break;
             }
         }
     });
@@ -437,16 +450,16 @@
     dispatch_async(dispatch_get_main_queue(), ^{
         // Update header
         if (self.hasFileTransferError) {
-            self.fileTransferHeaderLabel.text = @"⚠️ Transfer Complete (with errors)";
+            self.fileTransferHeaderLabel.text = NSLocalizedString(@"⚠️ Transfer Complete (with errors)", nil);
             self.fileTransferHeaderLabel.textColor = [UIColor systemOrangeColor];
         } else {
-            self.fileTransferHeaderLabel.text = @"✅ Transfer Complete";
+            self.fileTransferHeaderLabel.text = NSLocalizedString(@"✅ Transfer Complete", nil);
             self.fileTransferHeaderLabel.textColor = [UIColor systemGreenColor];
         }
 
         // Update button to "Close" with appropriate color
         [UIView animateWithDuration:0.2 animations:^{
-            [self.fileTransferCloseButton setTitle:@"Close" forState:UIControlStateNormal];
+            [self.fileTransferCloseButton setTitle:NSLocalizedString(@"Close", nil) forState:UIControlStateNormal];
             self.fileTransferCloseButton.backgroundColor = self.hasFileTransferError ?
                 [UIColor systemOrangeColor] : [UIColor systemGreenColor];
         }];
@@ -457,7 +470,7 @@
     NSLog(@"📤 [ScrcpyMenuView] Transferring file %ld: %@", (long)index, fileURL.lastPathComponent);
 
     // Update status to "Transferring..."
-    [self updateFileProgress:index progress:0.1 status:@"Transferring..."];
+    [self updateFileProgress:index progress:0.1 status:NSLocalizedString(@"Transferring...", nil) state:ScrcpyFileTransferStateTransferring];
 
     // Start security-scoped access
     BOOL accessGranted = [fileURL startAccessingSecurityScopedResource];
@@ -493,22 +506,22 @@
         }
 
         if (strongSelf.isFileTransferCancelled) {
-            [strongSelf updateFileProgress:index progress:0.0 status:@"Cancelled"];
+            [strongSelf updateFileProgress:index progress:0.0 status:NSLocalizedString(@"Cancelled", nil) state:ScrcpyFileTransferStateCancelled];
             return;
         }
 
         if (returnCode == 0) {
             NSLog(@"✅ [ScrcpyMenuView] File transferred successfully: %@", fileName);
             NSString *successStatus = [NSString stringWithFormat:@"✓ %@", remotePath];
-            [strongSelf updateFileProgress:index progress:1.0 status:successStatus];
+            [strongSelf updateFileProgress:index progress:1.0 status:successStatus state:ScrcpyFileTransferStateCompleted];
         } else {
             NSLog(@"❌ [ScrcpyMenuView] File transfer failed: %@ - %@", fileName, output);
             strongSelf.hasFileTransferError = YES;
-            NSString *errorStatus = [NSString stringWithFormat:@"✗ %@", output ?: @"Unknown error"];
+            NSString *errorStatus = [NSString stringWithFormat:@"✗ %@", output ?: NSLocalizedString(@"Unknown error", nil)];
             if (errorStatus.length > 50) {
                 errorStatus = [[errorStatus substringToIndex:47] stringByAppendingString:@"..."];
             }
-            [strongSelf updateFileProgress:index progress:0.0 status:errorStatus];
+            [strongSelf updateFileProgress:index progress:0.0 status:errorStatus state:ScrcpyFileTransferStateFailed];
         }
 
         // Transfer next file
@@ -540,8 +553,8 @@
 
                 NSString *fileKey = [NSString stringWithFormat:@"%ld", (long)index];
                 UIProgressView *progressView = strongSelf.fileProgressViews[fileKey];
-                UILabel *statusLabel = strongSelf.fileStatusLabels[fileKey];
-                if (progressView && statusLabel && [statusLabel.text isEqualToString:@"Transferring..."]) {
+                NSNumber *stateNum = strongSelf.fileTransferStates[fileKey];
+                if (progressView && stateNum && stateNum.integerValue == ScrcpyFileTransferStateTransferring) {
                     [progressView setProgress:progress animated:YES];
                 }
             });

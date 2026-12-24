@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <stdint.h>
 #import "ScrcpyClientWrapper.h"
 
 // Notification posted when remote device orientation changes
@@ -42,3 +43,28 @@ NSTimeInterval ScrcpyResetVideoBlockedFor(const char **reason);
 // tearing the whole connection down.
 void SetApplicationBackgroundState(BOOL inBackground);
 bool GetUpdateApplicationBackgroundState(bool update);
+
+// Remote screen frame capture (ADB / scrcpy mode, remote display only — never includes iOS overlays).
+UIImage * _Nullable ScrcpyCaptureLatestADBFrameImage(void);
+void ScrcpyClearLatestVideoFrame(void);
+
+// Multi-window scene & SDL UIWindow resolution helpers
+void ScrcpySetPreferredWindowScene(UIWindowScene * _Nullable scene);
+UIWindowScene * _Nullable ScrcpyGetPreferredWindowScene(void);
+UIWindow * _Nullable ScrcpyResolveSDLUIWindow(void);
+void ScrcpyResetDisplayLayer(void);
+void ScrcpySyncDisplayLayerFrame(CGRect targetBounds);
+
+// Live stream telemetry for the default (SDL3) mirroring session.
+void ScrcpyResetStreamTelemetry(void);
+BOOL ScrcpyGetLiveStreamTelemetry(int * _Nullable outWidth,
+                                  int * _Nullable outHeight,
+                                  double * _Nullable outFPS,
+                                  double * _Nullable outBitrateKbps,
+                                  double * _Nullable outFrameIntervalMs,
+                                  double * _Nullable outDecodeLatencyMs,
+                                  int * _Nullable outDroppedFrames,
+                                  uint64_t * _Nullable outFrameCount);
+
+// Remote screen frame capture (VNC mode, remote framebuffer only — never includes iOS overlays).
+UIImage * _Nullable VNCRuntimeCaptureLatestFrameImage(void);

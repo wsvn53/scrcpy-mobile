@@ -1,0 +1,211 @@
+name: Build iOS SideStore IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'scrcpy-app/**'
+      - 'porting/**'
+      - 'scripts/ci-build-porting-libs.sh'
+      - '.github/workflows/build-ios-ipa.yml'
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build Unsigned SideStore IPA & Unit Tests
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Show Xcode & Runner environment
+        run: |
+          uname -a
+          xcodebuild -version
+          xcrun --show-sdk-path --sdk iphoneos
+          xcrun --show-sdk-path --sdk iphonesimulator
+
+      - name: Install build tools & gas-preprocessor
+        run: |
+          brew install cmake meson ninja pkg-config nasm autoconf automake libtool go fmt googletest lz4 brotli zstd
+          curl -fsSL https://raw.githubusercontent.com/libav/gas-preprocessor/master/gas-preprocessor.pl \
+            -o /tmp/gas-preprocessor.pl
+          chmod +x /tmp/gas-preprocessor.pl
+          sudo mv /tmp/gas-preprocessor.pl /usr/local/bin/gas-preprocessor.pl
+
+      - name: Compute porting cache prefix
+        id: cache-key
+        run: |
+          SUBMODULE_HASH=$(git submodule status | shasum -a 256 | awk '{print $1}')
+          echo "prefix=porting-libs-v2-${SUBMODULE_HASH:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached porting static libraries
+        uses: actions/cache/restore@v4
+        id: cache-restore
+        with:
+          path: |
+            porting/libs/iphoneos/arm64
+            porting/libs/iphonesimulator/arm64
+            porting/libs/include
+            porting/libs/lib
+            porting/build/host-protobuf-28.3
+            scrcpy/x
+          key: ${{ steps.cache-key.outputs.prefix }}-adbfix4-telemetry-complete
+          restore-keys: |
+            ${{ steps.cache-key.outputs.prefix }}-adbfix3-sdl3audio-complete
+            ${{ steps.cache-key.outputs.prefix }}-adbfix3-complete
+            ${{ steps.cache-key.outputs.prefix }}-adbfix2-complete
+            ${{ steps.cache-key.outputs.prefix }}-adbfix-complete
+            ${{ steps.cache-key.outputs.prefix }}-vncfix-complete
+            ${{ steps.cache-key.outputs.prefix }}-
+
+      - name: Build native porting libraries
+        id: build-libs
+        run: |
+          chmod +x scripts/ci-build-porting-libs.sh
+          bash scripts/ci-build-porting-libs.sh
+
+      - name: Save porting static libraries cache (incremental or complete)
+        if: always() && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            porting/libs/iphoneos/arm64
+            porting/libs/iphonesimulator/arm64
+            porting/libs/include
+            porting/libs/lib
+            porting/build/host-protobuf-28.3
+            scrcpy/x
+          key: ${{ steps.cache-key.outputs.prefix }}-${{ steps.build-libs.outcome == 'success' && 'adbfix4-telemetry-complete' || github.run_id }}
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "scrcpy-app/Scrcpy Remote.xcodeproj" \
+            -scheme "Scrcpy Remote" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"
+
+      - name: Run RemoteCameraProtocolTests on iOS Simulator
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in sorted(data["devices"].items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Using iOS Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project "scrcpy-app/Scrcpy Remote.xcodeproj" \
+            -scheme "Scrcpy Remote" \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$PWD/build/DerivedData-Sim" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            -only-testing:"Scrcpy Remote Tests/RemoteCameraProtocolTests" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Build Scrcpy Remote.app for iOS device (unsigned)
+        run: |
+          xcodebuild build \
+            -project "scrcpy-app/Scrcpy Remote.xcodeproj" \
+            -scheme "Scrcpy Remote" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$PWD/build/DerivedData-Device" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package SideStore-friendly unsigned IPA (strip PlugIns)
+        run: |
+          APP_PATH="$PWD/build/DerivedData-Device/Build/Products/Release-iphoneos/Scrcpy Remote.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "ERROR: Built .app not found at $APP_PATH"
+            exit 1
+          fi
+
+          STAGE_DIR="$PWD/build/ipa-stage"
+          OUT_DIR="$PWD/build/artifacts"
+          rm -rf "$STAGE_DIR" "$OUT_DIR"
+          mkdir -p "$STAGE_DIR/Payload" "$OUT_DIR"
+
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/Scrcpy Remote.app"
+
+          # Strip PlugIns (ScrcpyLiveActivityWidgetExtension.appex) so SideStore/AltStore
+          # free Apple IDs do not hit the 3 App ID limit or extension signing errors.
+          rm -rf "$STAGE_DIR/Payload/Scrcpy Remote.app/PlugIns"
+          rm -rf "$STAGE_DIR/Payload/Scrcpy Remote.app/_CodeSignature"
+          rm -f "$STAGE_DIR/Payload/Scrcpy Remote.app/embedded.mobileprovision"
+
+          # Verify Info.plist metadata for side-by-side SideStore installation
+          INFO_PLIST="$STAGE_DIR/Payload/Scrcpy Remote.app/Info.plist"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INFO_PLIST")
+          DISPLAY_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$INFO_PLIST")
+          echo "=== Info.plist Verification ==="
+          echo "CFBundleIdentifier  = $BUNDLE_ID"
+          echo "CFBundleDisplayName = $DISPLAY_NAME"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$INFO_PLIST" || true
+
+          if [[ "$BUNDLE_ID" != "com.mobile.scrcpy-ios.remotecam" ]]; then
+            echo "ERROR: Expected CFBundleIdentifier 'com.mobile.scrcpy-ios.remotecam', got '$BUNDLE_ID'"
+            exit 1
+          fi
+          if [[ "$DISPLAY_NAME" != "Scrcpy Remote Cam" ]]; then
+            echo "ERROR: Expected CFBundleDisplayName 'Scrcpy Remote Cam', got '$DISPLAY_NAME'"
+            exit 1
+          fi
+
+          pushd "$STAGE_DIR" >/dev/null
+          zip -r -q "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa" Payload
+          popd >/dev/null
+
+          echo "=== IPA Verification ==="
+          ls -lh "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa"
+          unzip -l "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa" | grep -E "Payload/Scrcpy Remote.app/(Scrcpy Remote|Info.plist|PlugIns)" || true
+          if unzip -l "$OUT_DIR/Scrcpy-Remote-Cam-SideStore.ipa" | grep -q "PlugIns/"; then
+            echo "ERROR: PlugIns was not stripped!"
+            exit 1
+          fi
+          echo "SideStore IPA verified successfully."
+
+      - name: Upload Scrcpy-Remote-Cam-SideStore.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scrcpy-Remote-Cam-SideStore-ipa
+          path: build/artifacts/Scrcpy-Remote-Cam-SideStore.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Sync IPA asset to v4.6.0-remotecam-preview release
+        if: github.ref == 'refs/heads/feat/ios-remote-camera'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v4.6.0-remotecam-preview >/dev/null 2>&1; then
+            gh release upload v4.6.0-remotecam-preview build/artifacts/Scrcpy-Remote-Cam-SideStore.ipa --clobber
+            echo "Synced Scrcpy-Remote-Cam-SideStore.ipa to v4.6.0-remotecam-preview"
+          else
+            echo "Release v4.6.0-remotecam-preview not found; skipping release sync"
+          fi

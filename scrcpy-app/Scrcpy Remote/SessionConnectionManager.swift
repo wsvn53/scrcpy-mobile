@@ -180,6 +180,49 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
+
+        // 监听 VNC 服务器桌面名回调，自动更新设备身份元数据
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleVNCDesktopNameReceived(_:)),
+            name: Notification.Name("ScrcpyVNCDesktopNameReceived"),
+            object: nil
+        )
+    }
+
+    @objc private func handleVNCDesktopNameReceived(_ notification: Notification) {
+        guard let desktopName = notification.userInfo?["desktopName"] as? String,
+              !desktopName.isEmpty,
+              let session = currentSession,
+              session.deviceType == .vnc else {
+            return
+        }
+        DeviceIdentityProbeService.shared.recordVNCDesktopName(
+            desktopName,
+            forSessionId: session.id,
+            host: session.hostReal
+        )
+    }
+
+    private func triggerDeviceIdentityProbeIfNeeded(delay: TimeInterval = 0) {
+        guard let session = currentSession else { return }
+        SessionManager.shared.recordConnectionTimestamp(for: session.id)
+
+        guard session.deviceType == .adb else { return }
+        let targetHost = actualHost ?? session.hostReal
+        let targetPort = actualPort ?? session.port
+        guard !targetHost.isEmpty, !targetPort.isEmpty else { return }
+        let serial = "\(targetHost):\(targetPort)"
+        let sessionId = session.id
+
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, self.currentSession?.id == sessionId else { return }
+                DeviceIdentityProbeService.shared.probeConnectedADBDevice(sessionId: sessionId, serial: serial)
+            }
+        } else {
+            DeviceIdentityProbeService.shared.probeConnectedADBDevice(sessionId: sessionId, serial: serial)
+        }
     }
 
     @objc private func handleApplicationWillEnterForeground() {
@@ -205,6 +248,16 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             case ScrcpyStatusConnecting:
                 print("🔄 [SessionConnectionManager] Status: Connecting")
                 self.isConnecting = true
+
+            case ScrcpyStatusADBConnected:
+                print("✅ [SessionConnectionManager] Status: ADB Connected")
+                // 延迟到投屏窗口建立后再异步读取设备信息，避免与 startScrcpy 的 ADB 命令并发抢占
+
+            case ScrcpyStatusConnected:
+                print("✅ [SessionConnectionManager] Status: Connected")
+                if self.currentSession?.deviceType == .vnc {
+                    self.triggerDeviceIdentityProbeIfNeeded()
+                }
                 
             case ScrcpyStatusSDLWindowAppeared:
                 print("✅ [SessionConnectionManager] Status: SDL Window Appeared")
@@ -219,6 +272,14 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 // 启用后台保活的静音音频（在 SDL audio session 起来之后,
                 // 我们用 .playback + .mixWithOthers 覆盖,与 scrcpy/VNC 音频共存）。
                 BackgroundKeepAliveManager.shared.sessionConnected()
+
+                // Android 会话连通后，若开启了「自动跟随 Android 摄像头」或「同步安卓震动反馈」，启动轻量 SCMC 控制连接。
+                if self.currentSession?.deviceType == .adb {
+                    RemoteCameraOverlayController.shared.handleScrcpySessionConnected(host: self.defaultRemoteCameraHost())
+                }
+
+                // 记录连接时间并在投屏稳定后异步探测设备厂商/型号/设备名称（不阻塞画面渲染）
+                self.triggerDeviceIdentityProbeIfNeeded(delay: 1.2)
 
                 // 连接成功后,如果启用了自动重连,保存当前会话
                 self.saveCurrentSessionIfAutoReconnectEnabled()
@@ -242,6 +303,13 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 }
 
                 BackgroundKeepAliveManager.shared.sessionConnected()
+
+                if self.currentSession?.deviceType == .adb {
+                    RemoteCameraOverlayController.shared.handleScrcpySessionConnected(host: self.defaultRemoteCameraHost())
+                }
+
+                // 记录连接时间并在投屏稳定后异步探测设备厂商/型号/设备名称（去重防抖，不阻塞画面渲染）
+                self.triggerDeviceIdentityProbeIfNeeded(delay: 1.2)
 
                 // 连接成功后,如果启用了自动重连,保存当前会话
                 self.saveCurrentSessionIfAutoReconnectEnabled()
@@ -291,13 +359,14 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 print("🔄 [SessionConnectionManager] Status update: \(statusValue)")
             }
             
-            // 调用状态回调
+            // 调用状态回调（统一本地化底层回调的进度/错误消息）
+            let localizedStatusMessage = statusMessage.map { ScrcpyErrorLocalizer.localizedMessage(for: $0) }
             if let callback = self.currentConnectionCallback {
-                callback(newStatus, statusMessage, self.isConnecting)
+                callback(newStatus, localizedStatusMessage, self.isConnecting)
             }
             
             // 更新 Live Activity
-            self.updateLiveActivityIfNeeded(status: newStatus, message: statusMessage)
+            self.updateLiveActivityIfNeeded(status: newStatus, message: localizedStatusMessage)
         }
     }
     
@@ -432,20 +501,59 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     /// 是否已经执行过 pendingAction（防止重复执行）
     private var hasExecutedPendingAction: Bool = false
     
+    /// 当前关联的 UIWindowScene 标识（用于 iPadOS 多窗口隔离与绑定）
+    var activeSceneID: String?
+
     /// 连接到指定会话
     /// - Parameters:
     ///   - session: 要连接的会话模型
+    ///   - sceneID: 发起连接的 UIWindowScene 持久标识（iPadOS 多窗口）
+    ///   - virtualDesktopOverride: 若为 true，本次临时以虚拟桌面（DeX / 独立副屏）模式启动，不改动保存的会话配置
     ///   - statusCallback: 连接状态回调
     ///   - errorCallback: 错误回调
     func connectToSession(
         _ session: ScrcpySessionModel,
+        sceneID: String? = nil,
+        virtualDesktopOverride: Bool = false,
         statusCallback: @escaping ConnectionStatusCallback,
         errorCallback: @escaping ConnectionErrorCallback
     ) {
-        print("🚀 [SessionConnectionManager] Starting connection to session: \(session.sessionName)")
-        
+        let effectiveSession: ScrcpySessionModel
+        if virtualDesktopOverride && session.deviceType == .adb {
+            let cloned = ScrcpySessionModel(host: session.host, port: session.port, sessionName: session.sessionName)
+            cloned.id = session.id
+            cloned.deviceId = session.deviceId
+            cloned.useTailscale = session.useTailscale
+            cloned.deviceIdentity = session.deviceIdentity
+            cloned.lastConnectedAt = session.lastConnectedAt
+            cloned.hasCustomSessionName = session.hasCustomSessionName
+            cloned.discoverySource = session.discoverySource
+            cloned.discoveryServiceName = session.discoveryServiceName
+            cloned.vncOptions = session.vncOptions
+            cloned.adbOptions = session.adbOptions
+            cloned.adbOptions.startNewDisplay = true
+            cloned.adbOptions.virtualDisplayAutoFitWindow = true
+            cloned.adbOptions.virtualDisplayKeepContent = true
+            cloned.adbOptions.virtualDisplayLocalIME = true
+            effectiveSession = cloned
+        } else {
+            effectiveSession = session
+        }
+
+        print("🚀 [SessionConnectionManager] Starting connection to session: \(effectiveSession.displayTitle) (virtualDesktop=\(effectiveSession.adbOptions.startNewDisplay))")
+
+        if let sceneID = sceneID {
+            activeSceneID = sceneID
+            Task { @MainActor in
+                MultiWindowSceneCoordinator.shared.markStreamingStarted(
+                    inSceneID: sceneID,
+                    sessionTitle: effectiveSession.displayTitle
+                )
+            }
+        }
+
         // 保存将要连接的会话信息
-        connectingSession = session
+        connectingSession = effectiveSession
         
         // 保存回调闭包
         currentConnectionCallback = statusCallback
@@ -458,11 +566,11 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             
             // 等待断开完成后再开始新连接
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                self.performConnection(to: session, statusCallback: statusCallback, errorCallback: errorCallback)
+                self.performConnection(to: effectiveSession, sceneID: sceneID, statusCallback: statusCallback, errorCallback: errorCallback)
             }
         } else {
             // 直接开始连接
-            performConnection(to: session, statusCallback: statusCallback, errorCallback: errorCallback)
+            performConnection(to: effectiveSession, sceneID: sceneID, statusCallback: statusCallback, errorCallback: errorCallback)
         }
     }
     
@@ -510,31 +618,41 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         
         guard let currentSession = currentSession else {
             print("❌ [SessionConnectionManager] Cannot execute action: no current session")
-            errorCallback("No Active Session", "No active session found. Please connect to a device first.")
+            errorCallback(
+                NSLocalizedString("No Active Session", comment: "Action execution error title"),
+                NSLocalizedString("No active session found. Please connect to a device first.", comment: "Action execution error message")
+            )
             return
         }
         
         guard connectionStatus.isActive else {
             print("❌ [SessionConnectionManager] Cannot execute action: session not active (status: \(connectionStatus))")
-            errorCallback("Session Not Active", "Current session is not active. Please ensure the connection is established.")
+            errorCallback(
+                NSLocalizedString("Session Not Active", comment: "Action execution error title"),
+                NSLocalizedString("Current session is not active. Please ensure the connection is established.", comment: "Action execution error message")
+            )
             return
         }
         
         print("✅ [SessionConnectionManager] Current session is connected, executing action immediately")
-        statusCallback(ScrcpyStatusConnected, "Executing action on current session", false)
+        statusCallback(ScrcpyStatusConnected, NSLocalizedString("Executing action on current session", comment: "Action execution status"), false)
         
         // 根据动作的执行时机决定如何执行
         switch action.executionTiming {
         case .immediate:
             print("⚡ [SessionConnectionManager] Executing action immediately on current session")
             executeAction(action)
-            statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+            statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
         case .delayed:
             print("⏰ [SessionConnectionManager] Executing action after \(action.delaySeconds) seconds delay on current session")
-            statusCallback(ScrcpyStatusConnected, "Action will execute in \(action.delaySeconds) seconds", false)
+            statusCallback(
+                ScrcpyStatusConnected,
+                String(format: NSLocalizedString("Action will execute in %d seconds", comment: "Action delayed status"), action.delaySeconds),
+                false
+            )
             DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(action.delaySeconds)) {
                 self.executeAction(action)
-                statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+                statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
             }
         case .confirmation:
             print("❓ [SessionConnectionManager] Action requires confirmation on current session")
@@ -542,12 +660,12 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 confirmationCallback(action) { [weak self] in
                     print("✅ [SessionConnectionManager] User confirmed action, executing on current session")
                     self?.executeAction(action)
-                    statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+                    statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
                 }
             } else {
                 print("⚠️ [SessionConnectionManager] No confirmation callback, executing directly on current session")
                 executeAction(action)
-                statusCallback(ScrcpyStatusConnected, "Action executed successfully", false)
+                statusCallback(ScrcpyStatusConnected, NSLocalizedString("Action executed successfully", comment: "Action execution status"), false)
             }
         }
     }
@@ -559,19 +677,21 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     ///   - errorCallback: 错误回调
     private func performConnection(
         to session: ScrcpySessionModel,
+        sceneID: String? = nil,
         statusCallback: @escaping ConnectionStatusCallback,
         errorCallback: @escaping ConnectionErrorCallback
     ) {
         print("🔗 [SessionConnectionManager] Performing connection to session: \(session.sessionName)")
 
         isConnecting = true
-        statusCallback(ScrcpyStatusConnecting, "Preparing connection...", true)
+        statusCallback(ScrcpyStatusConnecting, NSLocalizedString("Preparing connection...", comment: "Connection status message"), true)
 
         // Hook up SessionNetworking status callback for Tailscale/OAuth status updates
         SessionNetworking.shared.statusUpdateCallback = { [weak self] message in
             DispatchQueue.main.async {
-                print("📡 [SessionConnectionManager] Network status: \(message)")
-                statusCallback(ScrcpyStatusConnecting, message, true)
+                let localizedMessage = ScrcpyErrorLocalizer.localizedMessage(for: message)
+                print("📡 [SessionConnectionManager] Network status: \(localizedMessage)")
+                statusCallback(ScrcpyStatusConnecting, localizedMessage, true)
             }
         }
 
@@ -597,8 +717,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                         // Clear the status callback on error
                         SessionNetworking.shared.statusUpdateCallback = nil
                         self.handleConnectionError(
-                            title: "Connection Setup Failed",
-                            message: "Failed to setup connection. Please check your network configuration and try again.",
+                            title: NSLocalizedString("Connection Setup Failed", comment: "Connection setup error title"),
+                            message: NSLocalizedString("Failed to setup connection. Please check your network configuration and try again.", comment: "Connection setup error message"),
                             errorCallback: errorCallback
                         )
                     }
@@ -609,10 +729,66 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                 
                 await MainActor.run {
                     self.setCurrentSession(session, connectionInfo: finalConnectionInfo)
-                    
+                    let resolvedSceneID = sceneID ?? self.activeSceneID
+                    MultiWindowSceneCoordinator.shared.preparePreferredScene(for: resolvedSceneID)
+
                     var sessionDict = session.toDict()
                     sessionDict["hostReal"] = finalConnectionInfo.host
                     sessionDict["port"] = finalConnectionInfo.port
+
+                    // Configure Virtual Desktop (DeX / --new-display) resolution & live window resize adapter
+                    if session.deviceType == .adb && session.adbOptions.startNewDisplay {
+                        let dpiMode = VirtualDisplayDPIMode(rawValue: session.adbOptions.virtualDisplayDPIPreset) ?? .autoTablet
+                        let customDPI = Int(session.adbOptions.displayDPI.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let (winPoints, winScale) = MultiWindowSceneCoordinator.shared.windowBounds(for: resolvedSceneID)
+                        let computedSpec = VirtualDisplayResolutionCalculator.calculateSpec(
+                            forWindowSize: winPoints,
+                            scale: winScale,
+                            dpiMode: dpiMode,
+                            customDPI: customDPI
+                        )
+
+                        var adbDict = (sessionDict["adbOptions"] as? [String: Any]) ?? [:]
+                        let userW = Int(session.adbOptions.displayWidth.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                        let userH = Int(session.adbOptions.displayHeight.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+
+                        let finalSpec: VirtualDisplaySpec
+                        if session.adbOptions.virtualDisplayAutoFitWindow || userW <= 0 || userH <= 0 {
+                            finalSpec = computedSpec
+                        } else {
+                            let alignedW = VirtualDisplayResolutionCalculator.align(CGFloat(userW))
+                            let alignedH = VirtualDisplayResolutionCalculator.align(CGFloat(userH))
+                            let resolvedDPI = VirtualDisplayResolutionCalculator.resolveDPI(
+                                mode: dpiMode,
+                                customDPI: customDPI,
+                                pixelWidth: alignedW,
+                                pixelHeight: alignedH,
+                                isPad: UIDevice.current.userInterfaceIdiom == .pad
+                            )
+                            finalSpec = VirtualDisplaySpec(width: alignedW, height: alignedH, dpi: resolvedDPI)
+                        }
+
+                        adbDict["displayWidth"] = String(finalSpec.width)
+                        adbDict["displayHeight"] = String(finalSpec.height)
+                        adbDict["displayDPI"] = String(finalSpec.dpi)
+                        sessionDict["adbOptions"] = adbDict
+
+                        let hasCropFlag = session.adbOptions.customFlags.keys.contains { $0 == "crop" || $0 == "--crop" }
+                        let flexDisabled = (session.adbOptions.customFlags["flex-display"] == "false" ||
+                                            session.adbOptions.customFlags["--flex-display"] == "false")
+
+                        VirtualDisplayWindowAdapter.shared.configureForSession(
+                            isVirtualDisplay: true,
+                            flexEnabled: !hasCropFlag && !flexDisabled,
+                            autoAdaptWindow: session.adbOptions.virtualDisplayAutoFitWindow,
+                            initialSpec: finalSpec,
+                            dpiMode: dpiMode,
+                            customDPI: customDPI
+                        )
+                        print("🖥️ [SessionConnectionManager] Virtual Desktop spec: \(finalSpec.scrcpyFlagValue) (autoFit=\(session.adbOptions.virtualDisplayAutoFitWindow))")
+                    } else {
+                        VirtualDisplayWindowAdapter.shared.resetSession()
+                    }
                     
                     if finalConnectionInfo.isUsingTailscale {
                         // Carry the real remote target through so a failed local
@@ -638,8 +814,8 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
                     // Clear the status callback on error
                     SessionNetworking.shared.statusUpdateCallback = nil
                     self.handleConnectionError(
-                        title: "Connection Error",
-                        message: "Failed to establish connection: \(error.localizedDescription)",
+                        title: NSLocalizedString("Connection Error", comment: "Connection error title"),
+                        message: String(format: NSLocalizedString("Failed to establish connection: %@", comment: "Connection error with details"), error.localizedDescription),
                         errorCallback: errorCallback
                     )
                 }
@@ -740,6 +916,48 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         }
     }
     
+    /// 返回远程摄像头推流的默认目标主机地址（优先使用当前活跃 Scrcpy 会话的 Android 主机地址）
+    @objc func defaultRemoteCameraHost() -> String? {
+        if let actual = actualHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !actual.isEmpty,
+           actual != "127.0.0.1",
+           actual != "localhost",
+           actual != "::1" {
+            return actual
+        }
+        if let hostReal = currentSession?.hostReal.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hostReal.isEmpty {
+            return hostReal
+        }
+        if let host = currentSession?.host.trimmingCharacters(in: .whitespacesAndNewlines),
+           !host.isEmpty {
+            return host
+        }
+        return nil
+    }
+
+    /// 返回普通投屏 RTT 探测目标（仅非本地回环 ADB 会话返回有效主机；Tailscale 本地回环返回 nil 避免显示虚假 <1ms）。
+    @objc func activeTelemetryHost() -> String? {
+        guard let session = currentSession, session.deviceType == .adb else { return nil }
+        guard let actual = actualHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !actual.isEmpty,
+              actual != "127.0.0.1",
+              actual != "localhost",
+              actual != "::1" else {
+            return nil
+        }
+        return actual
+    }
+
+    @objc func activeTelemetryPort() -> Int {
+        guard let portStr = actualPort?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let port = Int(portStr),
+              port > 0, port <= 65535 else {
+            return 0
+        }
+        return port
+    }
+
     /// 清除当前会话信息
     func clearCurrentSession(clearPendingAction: Bool = true) {
         let wasConnected = currentSession != nil
@@ -755,9 +973,20 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         isConnecting = false
         connectionStartTime = nil
 
-        // Stop the silent-audio keep-alive engine if it was running —
-        // there is nothing left to keep alive once the session is gone.
-        BackgroundKeepAliveManager.shared.sessionDisconnected()
+        // Stop remote camera streaming, SCMC control link, and dismiss PiP overlay cleanly when session disconnects.
+        RemoteCameraOverlayController.shared.handleScrcpySessionDisconnected()
+
+        // Reset Virtual Desktop adapter, cached display layer, and multi-window scene lock.
+        // Keep shared silent-audio keep-alive running if independent virtual app windows remain open.
+        VirtualDisplayWindowAdapter.shared.resetSession()
+        ScrcpyResetDisplayLayer()
+        activeSceneID = nil
+        Task { @MainActor in
+            MultiWindowSceneCoordinator.shared.markStreamingStopped()
+            if NativeVirtualAppWindowTracker.shared.activeCount == 0 {
+                BackgroundKeepAliveManager.shared.sessionDisconnected()
+            }
+        }
 
         // 当没有已连接的session时,清除保存的上次连接session
         // 避免下次重连了上次成功过但已经主动断开过的连接
@@ -882,9 +1111,13 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
             )
         }
         
-        // 清理端口转发
+        // Clean up Tailscale forwarding only if no independent virtual app windows remain active.
         if isUsingTailscale {
-            SessionNetworking.shared.stopAllForwarding()
+            Task { @MainActor in
+                if NativeVirtualAppWindowTracker.shared.activeCount == 0 {
+                    SessionNetworking.shared.stopAllForwarding()
+                }
+            }
         }
 
         // 主动同步 Live Activity 状态并结束（在后台计时器断开时不会收到状态通知）
@@ -893,7 +1126,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
            manager.hasActiveActivity {
             let duration = connectionDuration
             print("🎭 [SessionConnectionManager] Sync Live Activity on background disconnect, duration: \(duration)s")
-            manager.updateActivity(status: ScrcpyStatusDisconnected, statusMessage: "Disconnected in background", connectionDuration: duration)
+            manager.updateActivity(status: ScrcpyStatusDisconnected, statusMessage: NSLocalizedString("Disconnected in background", comment: "Live Activity background disconnect"), connectionDuration: duration)
         }
 
         // 清理当前会话并停止相关资源（其中包含停止 Live Activity 的保障）
@@ -905,7 +1138,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
     /// 获取当前连接的描述信息
     var connectionDescription: String {
         guard let session = currentSession else {
-            return "No active connection"
+            return NSLocalizedString("No active connection", comment: "Connection description when disconnected")
         }
         
         let deviceType = session.deviceType.rawValue.uppercased()
@@ -915,7 +1148,7 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         var description = "[\(deviceType)] \(sessionName)"
         
         if isUsingTailscale {
-            description += " via Tailscale (\(connectionInfo))"
+            description += String(format: NSLocalizedString(" via Tailscale (%@)", comment: "Connection description Tailscale suffix"), connectionInfo)
         } else if actualHost != session.hostReal || actualPort != session.port {
             description += " → \(connectionInfo)"
         }
@@ -1554,9 +1787,10 @@ typealias ActionConfirmationCallback = (ScrcpyAction, @escaping () -> Void) -> V
         print("🚨 [SessionConnectionManager] Showing error alert to user")
         
         // 限制错误消息长度，避免Alert过大
+        let friendlyMessage = ScrcpyErrorLocalizer.localizedMessage(for: errorMessage)
         let maxLength = 500
-        let truncatedMessage = errorMessage.count > maxLength ? 
-            String(errorMessage.prefix(maxLength)) + "..." : errorMessage
+        let truncatedMessage = friendlyMessage.count > maxLength ? 
+            String(friendlyMessage.prefix(maxLength)) + "..." : friendlyMessage
         
         let alert = UIAlertController(
             title: NSLocalizedString("Scrcpy Connection Error", comment: "Alert title when scrcpy connection fails"),

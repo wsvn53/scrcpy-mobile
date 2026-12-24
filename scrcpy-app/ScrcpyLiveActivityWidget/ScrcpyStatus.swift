@@ -17,21 +17,21 @@ import Foundation
     public var description: String {
         switch self {
         case .disconnected:
-            return "Disconnected"
+            return NSLocalizedString("Disconnected", comment: "Connection status")
         case .adbConnected:
-            return "ADB Connected"
+            return NSLocalizedString("ADB Connected", comment: "Connection status")
         case .sdlInited:
-            return "Initializing"
+            return NSLocalizedString("Initializing", comment: "Connection status")
         case .sdlWindowCreated:
-            return "Window Created"
+            return NSLocalizedString("Window Created", comment: "Connection status")
         case .connecting:
-            return "Connecting"
+            return NSLocalizedString("Connecting", comment: "Connection status")
         case .connectingFailed:
-            return "Connection Failed"
+            return NSLocalizedString("Connection Failed", comment: "Connection status")
         case .connected:
-            return "Connected"
+            return NSLocalizedString("Connected", comment: "Connection status")
         case .sdlWindowAppeared:
-            return "Connected"
+            return NSLocalizedString("Connected", comment: "Connection status")
         }
     }
     

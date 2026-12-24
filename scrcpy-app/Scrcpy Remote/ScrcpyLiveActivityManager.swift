@@ -79,7 +79,7 @@ class ScrcpyLiveActivityManager: ObservableObject {
             port: port,
             connectionStatus: initialStatus.description,
             connectionStatusCode: Int(initialStatus.rawValue),
-            isConnected: initialStatus.rawValue >= 3, // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+            isConnected: initialStatus.isFullyConnected,
             startTime: self.connectionStartTime!,
             isUsingTailscale: isUsingTailscale,
             elapsedMinutesText: initialElapsedText
@@ -128,7 +128,7 @@ class ScrcpyLiveActivityManager: ObservableObject {
         
         // Compute new elapsed minutes label if active
         var newElapsedLabel = currentState.elapsedMinutesText
-        if status.rawValue >= 3 { // only compute when connected/active like before
+        if status.isFullyConnected { // only compute when connected/active like before
             let duration: TimeInterval
             if let connectionDuration, connectionDuration > 0 {
                 duration = connectionDuration
@@ -140,9 +140,10 @@ class ScrcpyLiveActivityManager: ObservableObject {
         }
 
         // Skip update if nothing changed materially
+        let resolvedStatusMessage = statusMessage.map { ScrcpyErrorLocalizer.localizedMessage(for: $0) } ?? status.description
         if currentState.elapsedMinutesText == newElapsedLabel,
            currentState.connectionStatusCode == Int(status.rawValue),
-           (statusMessage ?? status.description) == currentState.connectionStatus {
+           resolvedStatusMessage == currentState.connectionStatus {
             logger.debug("⏳ [LiveActivity] No visible change; skip update")
             return
         }
@@ -153,9 +154,9 @@ class ScrcpyLiveActivityManager: ObservableObject {
             deviceType: currentState.deviceType,
             hostAddress: currentState.hostAddress,
             port: currentState.port,
-            connectionStatus: statusMessage ?? status.description,
+            connectionStatus: resolvedStatusMessage,
             connectionStatusCode: Int(status.rawValue),
-            isConnected: status.rawValue >= 3, // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+            isConnected: status.isFullyConnected,
             startTime: currentState.startTime,
             isUsingTailscale: currentState.isUsingTailscale,
             elapsedMinutesText: newElapsedLabel
@@ -247,7 +248,7 @@ class ScrcpyLiveActivityManager: ObservableObject {
     /// 更新当前活动（主要用于更新时长）
     private func updateCurrentActivity() {
         guard let activity = currentActivity,
-              activity.contentState.connectionStatusCode >= 3 else { // sdlWindowCreated = 3, connected = 6, sdlWindowAppeared = 7
+              activity.contentState.isConnectedState else {
             return
         }
         
